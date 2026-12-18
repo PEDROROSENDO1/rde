@@ -1,0 +1,28 @@
+[package]
+name = "rde-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rde"
+path = "src/main.rs"
+
+[features]
+# Profiling opt-in: nunca entra no build de release por padrão.
+profile-dhat = ["dep:dhat"]
+
+[dependencies]
+chrono.workspace = true
+dhat = { version = "0.3.3", optional = true }
+iced.workspace = true
+iced-shadcn.workspace = true
+iced_layershell.workspace = true
+mimalloc.workspace = true
+rde-core.workspace = true
+rde-platform.workspace = true
+rde-ui.workspace = true
+smallvec.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true

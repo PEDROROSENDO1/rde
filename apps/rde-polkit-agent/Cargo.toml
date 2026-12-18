@@ -1,0 +1,21 @@
+[package]
+name = "rde-polkit-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rde-polkit-agent"
+path = "src/main.rs"
+
+[dependencies]
+futures.workspace = true
+iced.workspace = true
+iced_layershell.workspace = true
+mimalloc.workspace = true
+rde-core.workspace = true
+rde-ui.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus.workspace = true
+zeroize.workspace = true

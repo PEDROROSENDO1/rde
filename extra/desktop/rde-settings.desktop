@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Configurações
+Comment=Configurações do sistema e aparência do RocketDesktop
+Exec=rde-settings
+Icon=preferences-system
+StartupWMClass=rde-settings
+Terminal=false
+Type=Application
+Categories=Settings;DesktopSettings;
+Keywords=settings;theme;appearance;desktop;rde;

@@ -1,0 +1,26 @@
+[package]
+name = "rde-files"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rde-files"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+dirs.workspace = true
+iced.workspace = true
+mimalloc.workspace = true
+rde-core.workspace = true
+rde-platform.workspace = true
+rde-ui.workspace = true
+ron.workspace = true
+serde.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

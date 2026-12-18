@@ -1,0 +1,20 @@
+[package]
+name = "rde-wallpaper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rde-wallpaper"
+path = "src/main.rs"
+
+[dependencies]
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rde-core.workspace = true
+rde-platform.workspace = true
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client = "0.31"

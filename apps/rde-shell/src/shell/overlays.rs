@@ -1,0 +1,281 @@
+//! Máquina de estados dos painéis sobrepostos à barra/desktop.
+//!
+//! Em vez de vários booleans independentes (`control_center_open`,
+//! `power_menu_open`, ...), apenas uma superfície pode estar aberta por vez.
+
+use super::*;
+use crate::ui::PowerAction;
+use crate::ui::{DockMenuState, InfoPage, MenuBar};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    None,
+    ControlCenter,
+    AppMenu,
+    MenuBar(MenuBar),
+    DockMenu(DockMenuState),
+    PowerMenu,
+    Calendar { month_offset: i32 },
+    ConfirmPower(PowerAction),
+    Info(InfoPage),
+}
+
+pub struct OverlayState {
+    pub surface: Overlay,
+    /// Fechamento do menu da barra agendado (ponteiro saiu da barra/popup).
+    pub menu_close_pending: bool,
+    pub menu_close_at: Instant,
+}
+
+impl Default for OverlayState {
+    fn default() -> Self {
+        Self {
+            surface: Overlay::None,
+            menu_close_pending: false,
+            menu_close_at: Instant::now(),
+        }
+    }
+}
+
+impl OverlayState {
+    pub fn is_none(&self) -> bool {
+        matches!(self.surface, Overlay::None)
+    }
+
+    pub fn control_center_open(&self) -> bool {
+        matches!(self.surface, Overlay::ControlCenter)
+    }
+
+    pub fn app_menu_open(&self) -> bool {
+        matches!(self.surface, Overlay::AppMenu)
+    }
+
+    pub fn menu_bar_open(&self) -> Option<MenuBar> {
+        match self.surface {
+            Overlay::MenuBar(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    pub fn dock_menu(&self) -> Option<&DockMenuState> {
+        match &self.surface {
+            Overlay::DockMenu(menu) => Some(menu),
+            _ => None,
+        }
+    }
+
+    pub fn power_menu_open(&self) -> bool {
+        matches!(self.surface, Overlay::PowerMenu)
+    }
+
+    pub fn calendar_open(&self) -> bool {
+        matches!(self.surface, Overlay::Calendar { .. })
+    }
+
+    pub fn confirm_power(&self) -> Option<PowerAction> {
+        match self.surface {
+            Overlay::ConfirmPower(action) => Some(action),
+            _ => None,
+        }
+    }
+
+    /// Existe algum painel de overlay aberto (usado pelo runtime layer-shell).
+    pub fn is_open(&self) -> bool {
+        !self.is_none()
+    }
+
+    /// Abre um painel substituindo o anterior. A animação é responsabilidade
+    /// do chamador, que conhece a superfície de origem.
+    pub fn show(&mut self, surface: Overlay) {
+        self.surface = surface;
+        self.menu_close_pending = false;
+    }
+
+    pub fn close(&mut self) {
+        self.surface = Overlay::None;
+        self.menu_close_pending = false;
+    }
+
+    pub fn close_menu_bar(&mut self) {
+        if matches!(self.surface, Overlay::MenuBar(_)) {
+            self.surface = Overlay::None;
+        }
+        self.menu_close_pending = false;
+    }
+}
+
+impl Shell {
+    /// Handler do grupo `overlays`: recebe apenas as mensagens roteadas por
+    /// [`Message::group`](crate::ui::Message::group).
+    pub(super) fn handle_overlays(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ToggleControlCenter => {
+                let open = !self.overlays.control_center_open();
+                self.overlays.surface = if open {
+                    Overlay::ControlCenter
+                } else {
+                    Overlay::None
+                };
+                if open {
+                    self.animations.start(Surface::ControlCenter);
+                }
+                self.launcher.open = false;
+            }
+            Message::ToggleAppMenu => {
+                let open = !self.overlays.app_menu_open() && self.apps.focused_app.is_some();
+                self.overlays.surface = if open {
+                    Overlay::AppMenu
+                } else {
+                    Overlay::None
+                };
+                if open {
+                    self.animations.start(Surface::AppMenu);
+                }
+                self.launcher.open = false;
+            }
+            Message::TogglePowerMenu => {
+                let open = !self.overlays.power_menu_open();
+                self.overlays.surface = if open {
+                    Overlay::PowerMenu
+                } else {
+                    Overlay::None
+                };
+                if open {
+                    self.animations.start(Surface::PowerMenu);
+                }
+                self.launcher.open = false;
+            }
+            Message::ToggleCalendar => {
+                let open = !self.overlays.calendar_open();
+                self.overlays.surface = if open {
+                    Overlay::Calendar { month_offset: 0 }
+                } else {
+                    Overlay::None
+                };
+                if open {
+                    self.animations.start(Surface::Calendar);
+                }
+                self.launcher.open = false;
+            }
+            Message::MenuBarOpen(menu) => {
+                let open = self.overlays.menu_bar_open() != Some(menu);
+                self.overlays.surface = if open {
+                    Overlay::MenuBar(menu)
+                } else {
+                    Overlay::None
+                };
+                self.overlays.menu_close_pending = false;
+                if open {
+                    self.animations.start(Surface::MenuBar);
+                }
+                self.launcher.close();
+            }
+            Message::MenuBarEnter(menu) => {
+                // Só troca quando já há um menu aberto: hover sozinho não abre.
+                self.overlays.menu_close_pending = false;
+                if let Overlay::MenuBar(open) = self.overlays.surface
+                    && open != menu
+                {
+                    self.overlays.surface = Overlay::MenuBar(menu);
+                }
+            }
+            Message::MenuBarHover => {
+                self.overlays.menu_close_pending = false;
+            }
+            Message::MenuBarLeave => {
+                if self.overlays.menu_bar_open().is_some() {
+                    self.overlays.menu_close_pending = true;
+                    self.overlays.menu_close_at = Instant::now() + Duration::from_millis(240);
+                }
+            }
+            Message::MenuCloseTick => {
+                if !self.overlays.menu_close_pending {
+                    return Task::none();
+                }
+                if self.overlays.menu_bar_open().is_none() {
+                    self.overlays.menu_close_pending = false;
+                } else if Instant::now() >= self.overlays.menu_close_at {
+                    self.overlays.close_menu_bar();
+                }
+            }
+            Message::MenuAction(action) => {
+                self.overlays.close_menu_bar();
+                match action {
+                    MenuAction::NewWindow => {
+                        if let Some(id) = self.apps.focused_app.clone() {
+                            self.launch(&id);
+                            self.rebuild_dock();
+                        }
+                    }
+                    MenuAction::CloseWindow => self.window_action(true),
+                    MenuAction::Quit => return iced::exit(),
+                }
+            }
+            Message::DockMenuOpen { id, index } => {
+                self.overlays
+                    .show(Overlay::DockMenu(DockMenuState { id, index }));
+                self.animations.start(Surface::DockMenu);
+                self.launcher.close();
+            }
+            Message::CalendarPrev => {
+                if let Overlay::Calendar { month_offset } = &mut self.overlays.surface {
+                    *month_offset = month_offset.saturating_sub(1);
+                }
+            }
+            Message::CalendarNext => {
+                if let Overlay::Calendar { month_offset } = &mut self.overlays.surface {
+                    *month_offset = month_offset.saturating_add(1);
+                }
+            }
+            Message::CalendarToday => {
+                if let Overlay::Calendar { month_offset } = &mut self.overlays.surface {
+                    *month_offset = 0;
+                }
+            }
+            Message::CloseOverlays => {
+                self.launcher.close();
+                self.overlays.close();
+                self.network.clear_selection();
+                self.dock.drag = None;
+                self.dock.drag_pointer = None;
+            }
+            Message::ShowInfo(page) => {
+                self.overlays.show(Overlay::Info(page));
+                self.animations.start(Surface::Dialog);
+                self.launcher.open = false;
+            }
+            Message::Power(action) => {
+                self.overlays.show(Overlay::ConfirmPower(action));
+                self.animations.start(Surface::Dialog);
+                self.launcher.open = false;
+            }
+            Message::ConfirmPower => {
+                let Some(action) = self.overlays.confirm_power() else {
+                    return Task::none();
+                };
+                self.overlays.close();
+                tracing::info!(?action, "ação de energia confirmada");
+                let mut command = Command::new("systemctl");
+                command
+                    .arg(action.systemctl_arg())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                if let Err(err) = spawn_detached(command) {
+                    tracing::warn!(%err, "falha ao executar systemctl");
+                }
+                // Suspender/hibernar retornam depois de acordar; o shell deve
+                // continuar vivo. Só desligar/reiniciar encerram a sessão.
+                if !matches!(action, PowerAction::Suspend | PowerAction::Hibernate) {
+                    return iced::exit();
+                }
+            }
+            Message::CancelPower if self.overlays.confirm_power().is_some() => {
+                self.overlays.close();
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+}

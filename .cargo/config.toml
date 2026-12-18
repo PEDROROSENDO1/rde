@@ -1,0 +1,8 @@
+[build]
+# Flags de link portáveis. Não use `target-cpu=native` aqui: o binário
+# resultante deixaria de rodar em máquinas diferentes da que compilou.
+rustflags = [
+    "-C", "link-arg=-Wl,--as-needed",
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,-O2",
+]

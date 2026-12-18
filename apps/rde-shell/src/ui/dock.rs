@@ -1,0 +1,353 @@
+//! Dock flutuante do RocketDesktop.
+//!
+//! Comportamento baseado na dock do PenguinDE:
+//! - cada ícone vive num slot de altura constante, com 14 px reservados para o
+//!   deslocamento vertical;
+//! - no hover, uma mola física (stiffness 460 / damping 22) ergue o ícone em
+//!   até 12 px; os vizinhos sobem 32% desse valor, criando a "onda";
+//! - ao lançar um app, o ícone pula em ciclos de 14 px até o compositor
+//!   informar que a janela apareceu (ou até o timeout);
+//! - o ponto de execução fica fixo embaixo; só o ícone se move;
+//! - a área de hover é o slot inteiro (tamanho fixo), então o ícone pode subir
+//!   sem o cursor "sair" dele e causar tremor.
+
+use crate::ui::{DockView, DragSource, LaunchedApp, Message};
+use iced::widget::float::Float;
+use iced::widget::{column, container, mouse_area, row};
+use iced::{Alignment, Border, Element, Length, Padding, Vector, mouse};
+use rde_core::DockConfig;
+use rde_ui::components::DOCK_BOUNCE_ROOM;
+use rde_ui::icons;
+use rde_ui::prelude::*;
+
+/// Altura reservada para o hover/pulo (igual ao `DOCK_BOUNCE_ROOM`).
+const MAX_BOUNCE_PX: f32 = DOCK_BOUNCE_ROOM;
+/// Deslocamento máximo do hover.
+const MAX_HOVER_LIFT_PX: f32 = 12.0;
+/// Espaço entre slots (macOS usa de 8 a 10 px).
+const SLOT_GAP: f32 = 9.0;
+/// Margem horizontal extra do slot em relação ao ícone.
+const SLOT_INSET: f32 = 4.0;
+/// Largura do separador vertical entre o lançador e os apps (1 px + padding).
+const SEPARATOR_WIDTH: f32 = 9.0;
+/// Duração total de um pulo de lançamento (ativo + pausa).
+const LAUNCH_HOP_CYCLE: f32 = 0.78;
+/// Parte ativa do ciclo (o restante é a pausa no chão).
+const LAUNCH_HOP_ACTIVE: f32 = 0.56;
+
+/// Geometria da dock derivada do tamanho do ícone.
+///
+/// Fonte única das medidas usadas pelo layout, pelo alvo de drop, pelo
+/// posicionamento do menu de contexto e pelo auto-hide. Os padding/gaps estão
+/// embutidos para que view e controle nunca divirjam.
+#[derive(Debug, Clone, Copy)]
+pub struct DockMetrics {
+    pub icon_size: f32,
+    pub slot_width: f32,
+}
+
+impl DockMetrics {
+    pub fn new(icon_size: f32) -> Self {
+        let icon_size = icon_size.clamp(36.0, 54.0);
+        Self {
+            icon_size,
+            slot_width: icon_size + SLOT_INSET,
+        }
+    }
+
+    /// Altura do conteúdo do tile (ícone + folga de hover + ponto + espaço).
+    pub fn tile_height(self) -> f32 {
+        self.icon_size + DOCK_BOUNCE_ROOM + 4.0 + 3.0
+    }
+
+    /// Altura da faixa da dock: pílula (topo 2 + tile + base 8) + margem.
+    pub fn layer_height(self, margin: f32) -> f32 {
+        2.0 + self.tile_height() + 8.0 + margin.max(4.0)
+    }
+
+    /// Largura da pílula para `item_count` apps (inclui o lançador).
+    pub fn dock_width(self, item_count: usize) -> f32 {
+        let children = item_count as f32 + 2.0;
+        let content = self.slot_width
+            + SEPARATOR_WIDTH
+            + item_count as f32 * self.slot_width
+            + (children - 1.0) * SLOT_GAP;
+        content + 24.0
+    }
+
+    fn first_center(self) -> f32 {
+        12.0 + self.slot_width + SLOT_GAP + SEPARATOR_WIDTH + SLOT_GAP + self.slot_width / 2.0
+    }
+
+    /// Posição de inserção (0..=n) para um `x` local à pílula da dock.
+    pub fn drop_index(self, x: f32, item_count: usize) -> usize {
+        let step = self.slot_width + SLOT_GAP;
+        let first_center = self.first_center();
+        let mut target = 0;
+        for index in 0..item_count {
+            if x > first_center + index as f32 * step {
+                target = index + 1;
+            } else {
+                break;
+            }
+        }
+        target
+    }
+
+    /// Centro horizontal (em coordenadas da superfície) do slot `index`.
+    pub fn item_center_x(self, index: usize, item_count: usize, surface_width: f32) -> f32 {
+        let content_left = (surface_width - self.dock_width(item_count)) / 2.0 + 12.0;
+        let first_item = content_left + self.slot_width + SLOT_GAP + SEPARATOR_WIDTH + SLOT_GAP;
+        first_item + index as f32 * (self.slot_width + SLOT_GAP) + self.slot_width / 2.0
+    }
+
+    /// Distância da base da superfície até logo acima da pílula da dock.
+    pub fn menu_bottom_offset(self, margin: f32) -> f32 {
+        margin + 2.0 + self.tile_height() + 8.0 + 8.0
+    }
+}
+
+pub fn view<'a>(theme: &'a RdeTheme, data: &DockView<'a>) -> Element<'a, Message> {
+    let metrics = DockMetrics::new(data.config.icon_size);
+    let base = metrics.icon_size;
+    let tile = base;
+    let slot_width = metrics.slot_width;
+
+    let hover = |index: usize| {
+        data.hover_anims
+            .get(index)
+            .map(|spring| spring.value)
+            .unwrap_or(0.0)
+    };
+
+    let mut items = row![].spacing(SLOT_GAP).align_y(Alignment::Center);
+
+    let dragging = data.drag.map(|drag| drag.id.as_str());
+    let drop_target = data.drag.and_then(|drag| drag.over);
+    let item_count = data.items.len();
+    // A posição de inserção (0..=n) afeta o slot que recebe o anel: para
+    // inserir "antes" de um item, destaca o item; para anexar no fim (n),
+    // destaca o último item.
+    let ring_index = drop_target.map(|target| target.min(item_count.saturating_sub(1)));
+
+    let launcher_index = item_count;
+    let launcher_hover = hover(launcher_index);
+    let launcher = app_tile(
+        theme,
+        AppTileProps {
+            icon: icons::icon(
+                icons::grid_apps().clone(),
+                (base * 0.56).round(),
+                theme.text_primary(),
+            ),
+            size: tile,
+            hovered: launcher_hover > 0.5,
+            running: data.launcher_open,
+            focused: data.launcher_open,
+            lift: launcher_hover * MAX_HOVER_LIFT_PX,
+            on_press: Some(Message::ToggleLauncher),
+            on_right_press: None,
+            tooltip: (!data.layer_shell).then_some("Aplicativos"),
+        },
+    );
+    items = items.push(
+        mouse_area(dock_slot(theme, launcher, slot_width, 0.0))
+            .on_enter(Message::DockHover(Some(launcher_index)))
+            .on_exit(Message::DockHover(None)),
+    );
+    items = items.push(vertical_separator(theme, base));
+
+    for (index, item) in data.items.iter().enumerate() {
+        let is_dragged = dragging == Some(item.id.as_str());
+        let factor = if is_dragged { 1.0 } else { hover(index) };
+        let hover_lift = if data.config.magnify || is_dragged {
+            factor * MAX_HOVER_LIFT_PX
+        } else {
+            0.0
+        };
+        let hop = data.launching.get(&item.id).map(launch_hop).unwrap_or(0.0);
+        let lift = hop.max(hover_lift);
+
+        let show_running = item.running && (data.config.show_running_indicators || item.focused);
+        let tile = app_tile(
+            theme,
+            AppTileProps {
+                icon: app_icon_resolved(theme, &item.icon, base - 4.0),
+                size: tile,
+                hovered: factor > 0.5,
+                running: show_running,
+                focused: item.focused,
+                lift,
+                on_press: None,
+                on_right_press: None,
+                tooltip: (!data.layer_shell).then_some(item.name.as_str()),
+            },
+        );
+
+        // O item arrastado "descola" da dock: sobe com a mola e cresce um
+        // pouco, como se estivesse na mão.
+        let tile: Element<'a, Message> = if is_dragged {
+            Float::new(tile).scale(1.08).into()
+        } else {
+            tile
+        };
+
+        // O destino do arrasto é indicado por um anel no slot que receberá o
+        // app (sem inserir um elemento, para não deslocar o layout). O item
+        // arrastado não recebe anel: ele já está "na mão" (levantado e maior).
+        let highlight = if ring_index == Some(index) && !is_dragged {
+            1.0
+        } else {
+            0.0
+        };
+
+        // O `mouse_area` abraça o slot de tamanho fixo (e não o ícone que se
+        // move). Pressionar inicia o arrasto; soltar sobre a dock commita o
+        // movimento (abrir, reordenar ou fixar). O botão direito abre o menu
+        // de contexto do app na superfície de overlay (a dock é baixa demais
+        // para um dropdown próprio).
+        items = items.push(
+            mouse_area(dock_slot(theme, tile, slot_width, highlight))
+                .on_press(Message::DragStart {
+                    id: item.id.clone(),
+                    source: DragSource::Dock(index),
+                })
+                .on_right_press(Message::DockMenuOpen {
+                    id: item.id.clone(),
+                    index,
+                })
+                .on_enter(Message::DockHover(Some(index)))
+                .on_exit(Message::DockHover(None))
+                .interaction(mouse::Interaction::Pointer),
+        );
+    }
+
+    let pill = container(items)
+        .padding(Padding {
+            top: 2.0,
+            right: 12.0,
+            bottom: 8.0,
+            left: 12.0,
+        })
+        .style(move |_| style::dock(theme));
+
+    // A pílula inteira é a área de drop: o ponteiro em qualquer ponto (inclusive
+    // vãos e padding) resolve para a posição de inserção mais próxima. Sair da
+    // pílula cancela o alvo.
+    let pill: Element<'a, Message> = mouse_area(pill)
+        .on_move(move |point| Message::DockDrop(metrics.drop_index(point.x, item_count)))
+        .on_exit(Message::DockDropEnd)
+        .into();
+
+    // A pílula vive numa faixa da altura exata da superfície da dock (ou da
+    // faixa reservada no Launchpad). O auto-hide desloca essa faixa para baixo
+    // com o `Float`; a área de hover continua sendo a faixa inteira.
+    let layer = container(column![pill])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::End)
+        .padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: data.config.margin.max(4.0),
+            left: 0.0,
+        });
+
+    let offset = (1.0 - data.reveal.clamp(0.0, 1.0)) * metrics.layer_height(data.config.margin);
+    let floating = Float::new(layer).translate(move |_, _| Vector::new(0.0, offset));
+
+    let area = container(floating)
+        .width(Length::Fill)
+        .height(Length::Fixed(metrics.layer_height(data.config.margin)));
+
+    let area = if data.interactive {
+        mouse_area(area)
+            .on_enter(Message::DockEnter)
+            .on_exit(Message::DockLeave)
+            .on_release(Message::DragEnd)
+    } else {
+        mouse_area(area).on_release(Message::DragEnd)
+    };
+
+    // No preview a faixa fica ancorada na base do desktop; em layer-shell a
+    // superfície já tem exatamente essa altura.
+    container(area)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::End)
+        .into()
+}
+
+/// Altura da faixa da dock: a pílula (ícone + folga de hover + ponto e
+/// paddings) mais a margem até a borda da tela.
+pub fn layer_height(config: &DockConfig) -> f32 {
+    DockMetrics::new(config.icon_size).layer_height(config.margin)
+}
+
+/// Centro horizontal (em coordenadas da superfície) do slot `index`.
+///
+/// Espelha o layout de [`view`]: a pílula é centralizada, tem 12 px de padding
+/// lateral, um slot do lançador, o separador e os slots dos apps com
+/// `SLOT_GAP` entre eles. Usado para ancorar o menu de contexto sobre o ícone.
+pub fn item_center_x(index: usize, item_count: usize, icon_size: f32, surface_width: f32) -> f32 {
+    DockMetrics::new(icon_size).item_center_x(index, item_count, surface_width)
+}
+
+/// Distância da base da superfície até logo acima da pílula da dock (onde o
+/// menu de contexto deve terminar, com uma folga).
+pub fn menu_bottom_offset(icon_size: f32, margin: f32) -> f32 {
+    DockMetrics::new(icon_size).menu_bottom_offset(margin)
+}
+
+/// Slot de largura fixa; a altura é a do conteúdo + 14 px de folga reservada
+/// dentro do próprio `app_tile`. `highlight` (0..1, vindo da mola de hover)
+/// desenha o anel de destino do arrasto sem alterar o layout.
+fn dock_slot<'a>(
+    theme: &'a RdeTheme,
+    content: impl Into<Element<'a, Message>>,
+    width: f32,
+    highlight: f32,
+) -> iced::widget::container::Container<'a, Message> {
+    let highlight = highlight.clamp(0.0, 1.0);
+    container(content)
+        .width(Length::Fixed(width))
+        .align_x(Alignment::Center)
+        .style(move |_| container::Style {
+            border: if highlight > 0.01 {
+                Border {
+                    color: alpha(theme.accent(), 0.85 * highlight),
+                    width: 1.5 * highlight,
+                    radius: 14.0.into(),
+                }
+            } else {
+                Border::default()
+            },
+            ..container::Style::default()
+        })
+}
+
+/// Pulo contínuo enquanto o app abre: 14 px, ida e volta com desaceleração
+/// suave, seguido de uma pausa curta no chão (ciclo de 0.78 s).
+fn launch_hop(launch: &LaunchedApp) -> f32 {
+    let cycle = launch.started.elapsed().as_secs_f32() % LAUNCH_HOP_CYCLE;
+    if cycle >= LAUNCH_HOP_ACTIVE {
+        return 0.0;
+    }
+    let u = (cycle / LAUNCH_HOP_ACTIVE).clamp(0.0, 1.0);
+    let shaped = u.powf(0.72);
+    (shaped * std::f32::consts::PI).sin() * MAX_BOUNCE_PX
+}
+
+fn vertical_separator<'a>(theme: &'a RdeTheme, icon_size: f32) -> Element<'a, Message> {
+    let height = (icon_size * 0.60).clamp(18.0, 30.0);
+    container(divider_sized(theme, height))
+        .padding(Padding {
+            top: MAX_BOUNCE_PX,
+            bottom: 7.0,
+            left: 2.0,
+            right: 2.0,
+        })
+        .align_y(Alignment::Center)
+        .into()
+}

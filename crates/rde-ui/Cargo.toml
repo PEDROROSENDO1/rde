@@ -1,0 +1,11 @@
+[package]
+name = "rde-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+freedesktop-icons = "0.4.0"
+iced.workspace = true
+iced-shadcn.workspace = true
+rde-core.workspace = true

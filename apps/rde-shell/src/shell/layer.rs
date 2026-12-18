@@ -1,0 +1,401 @@
+//! Estado e integração com as superfícies layer-shell persistentes.
+
+use iced::window;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowKind {
+    Dock,
+    Launcher,
+    Overlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayInput {
+    #[default]
+    None,
+    Full,
+    Popup {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+}
+
+#[derive(Default)]
+pub struct LayerState {
+    pub windows: HashMap<window::Id, WindowKind>,
+    /// Janela principal (a superfície inicial do daemon é a barra superior).
+    pub top_bar_window: Option<window::Id>,
+    pub overlay_window: Option<window::Id>,
+    pub launcher_window: Option<window::Id>,
+    pub launcher_input: bool,
+    pub overlay_input: OverlayInput,
+    pub overlay_keyboard: bool,
+    /// Últimas dimensões aplicadas às superfícies, para não reenviar ações
+    /// idênticas a cada recarga de configuração.
+    pub(super) applied_top_height: Option<u32>,
+    pub(super) applied_dock_height: Option<u32>,
+    pub(super) applied_launcher_top: Option<i32>,
+}
+
+use super::*;
+use iced::widget::{Space, container};
+
+/// Resolve os ícones de todos os apps fora da thread da UI.
+///
+/// `AppIcon` é composto por handles `Arc` do iced, então o mapa pode ser
+/// enviado de volta como mensagem sem decodificar imagem na thread da UI.
+pub(super) fn dock_layer_settings(config: &RdeConfig) -> NewLayerShellSettings {
+    let height = ui::dock::layer_height(&config.dock).ceil() as u32;
+
+    NewLayerShellSettings {
+        size: Some((0, height)),
+        layer: Layer::Top,
+        anchor: Anchor::Bottom | Anchor::Left | Anchor::Right,
+        // `DontCare` (-1) evita que o compositor desloque a dock pela área
+        // reservada da barra; ela é ancorada na borda real do output.
+        exclusive_zone: Some(-1),
+        margin: Some((0, 0, 0, 0)),
+        keyboard_interactivity: KeyboardInteractivity::None,
+        output_option: OutputOption::None,
+        events_transparent: false,
+        namespace: Some("rde-dock".to_string()),
+    }
+}
+
+/// Superfície de overlay persistente (menus, Control Center, dock menu e
+/// diálogos). Criada fechada (sem input/teclado) e reaproveitada; assim o
+/// compositor não anima nem guarda "fantasma" a cada abertura/fechamento.
+pub(super) fn overlay_layer_settings(active: bool) -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: None,
+        layer: Layer::Overlay,
+        anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+        exclusive_zone: Some(-1),
+        margin: Some((0, 0, 0, 0)),
+        keyboard_interactivity: if active {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        },
+        output_option: OutputOption::None,
+        events_transparent: !active,
+        namespace: Some("rde-overlay".to_string()),
+    }
+}
+
+/// Superfície própria do Launchpad: começa abaixo da HeaderBar e desce até a
+/// base (a dock é desenhada dentro dela, então continua visível e clicável).
+/// Persistente, como o overlay; quando fechada não recebe input nem teclado.
+pub(super) fn launcher_layer_settings(config: &RdeConfig, active: bool) -> NewLayerShellSettings {
+    let top = config.top_bar.height.clamp(24.0, 64.0).ceil() as i32;
+    NewLayerShellSettings {
+        size: None,
+        layer: Layer::Overlay,
+        anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+        exclusive_zone: Some(-1),
+        margin: Some((top, 0, 0, 0)),
+        keyboard_interactivity: if active {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        },
+        output_option: OutputOption::None,
+        events_transparent: !active,
+        namespace: Some("rde-launcher".to_string()),
+    }
+}
+
+impl Shell {
+    /// Aplica em tempo real as dimensões que dependem da configuração:
+    /// altura/área exclusiva da barra superior, altura da dock e margem
+    /// superior do Launchpad. Sem isso, mudanças no Settings só valeriam
+    /// depois de reiniciar o shell, pois as superfícies mantêm o tamanho do
+    /// boot.
+    pub(super) fn apply_layer_geometry(&mut self) -> Task<Message> {
+        if !self.layer_shell {
+            return Task::none();
+        }
+
+        let mut tasks = Vec::new();
+        let top_height = self.config.top_bar.height.clamp(24.0, 64.0).ceil() as u32;
+        let dock_height = ui::dock::layer_height(&self.config.dock).ceil() as u32;
+
+        match self.layer.top_bar_window {
+            Some(id) => {
+                if self.layer.applied_top_height != Some(top_height) {
+                    tasks.push(Task::done(Message::SizeChange {
+                        id,
+                        size: (0, top_height),
+                    }));
+                    tasks.push(Task::done(Message::ExclusiveZoneChange {
+                        id,
+                        zone_size: top_height as i32,
+                    }));
+                    self.layer.applied_top_height = Some(top_height);
+                }
+            }
+            None => {
+                // A superfície inicial do daemon precisa do id para receber
+                // ações; o iced o entrega via `oldest()`.
+                tasks.push(iced::window::oldest().map(Message::MainWindowResolved));
+            }
+        }
+
+        let dock_id = self
+            .layer
+            .windows
+            .iter()
+            .find(|(_, kind)| **kind == WindowKind::Dock)
+            .map(|(id, _)| *id);
+        if let Some(id) = dock_id
+            && self.layer.applied_dock_height != Some(dock_height)
+        {
+            tasks.push(Task::done(Message::SizeChange {
+                id,
+                size: (0, dock_height),
+            }));
+            self.layer.applied_dock_height = Some(dock_height);
+        }
+
+        if let Some(id) = self.layer.launcher_window {
+            let top = top_height as i32;
+            if self.layer.applied_launcher_top != Some(top) {
+                tasks.push(Task::done(Message::MarginChange {
+                    id,
+                    margin: (top, 0, 0, 0),
+                }));
+                self.layer.applied_launcher_top = Some(top);
+            }
+        }
+
+        Task::batch(tasks)
+    }
+
+    /// Mantém as superfícies layer-shell e sincroniza input/teclado.
+    ///
+    /// A dock, o Launchpad e o overlay são **persistentes**: fechar um painel
+    /// só limpa o conteúdo e desliga input/teclado. Assim o compositor não
+    /// anima nem deixa um snapshot "fantasma" da superfície a cada abertura.
+    pub(super) fn sync_layer_windows(&mut self) -> Task<Message> {
+        if !self.layer_shell {
+            return Task::none();
+        }
+
+        let mut tasks = Vec::new();
+
+        // Dock (criada no boot ou aqui, se ainda não existir).
+        let dock_id = self
+            .layer
+            .windows
+            .iter()
+            .find(|(_, kind)| **kind == WindowKind::Dock)
+            .map(|(id, _)| *id);
+        let dock_id = match dock_id {
+            Some(id) => Some(id),
+            None => {
+                let id = window::Id::unique();
+                self.layer.windows.insert(id, WindowKind::Dock);
+                self.dock.io_ready = false;
+                self.layer.applied_dock_height =
+                    Some(ui::dock::layer_height(&self.config.dock).ceil() as u32);
+                tasks.push(Task::done(Message::NewLayerShell {
+                    settings: dock_layer_settings(&self.config),
+                    id,
+                }));
+                Some(id)
+            }
+        };
+
+        // Dock escondida: só a faixa inferior revela ao passar o ponteiro. A
+        // região só é trocada depois que a superfície inicializou o
+        // `wl_input_region` (evita a ação ser ignorada no primeiro frame).
+        if let Some(id) = dock_id {
+            if self.dock.io_ready {
+                let reveal = self.animations.dock_reveal.value();
+                // Com o ponteiro sobre a dock a região já é a superfície
+                // inteira: isso evita o ponteiro "sair" da faixa de 8 px
+                // enquanto a dock sobe (que causava subir/descer em loop).
+                let full = self.dock.hovered || reveal > 0.005 || !self.dock.autohide;
+                if full != self.dock.input_full {
+                    let height = ui::dock::layer_height(&self.config.dock).ceil() as i32;
+                    let callback = if full {
+                        full_input_region()
+                    } else {
+                        dock_reveal_region(height)
+                    };
+                    tasks.push(Task::done(Message::SetInputRegion { id, callback }));
+                    self.dock.input_full = full;
+                }
+            } else {
+                self.dock.io_ready = true;
+            }
+        }
+
+        // Launchpad persistente, abaixo da barra.
+        if self.layer.launcher_window.is_none() {
+            let id = window::Id::unique();
+            self.layer.launcher_window = Some(id);
+            self.layer.launcher_input = self.launcher.open;
+            self.layer.applied_launcher_top =
+                Some(self.config.top_bar.height.clamp(24.0, 64.0).ceil() as i32);
+            self.layer.windows.insert(id, WindowKind::Launcher);
+            tasks.push(Task::done(Message::NewLayerShell {
+                settings: launcher_layer_settings(&self.config, self.launcher.open),
+                id,
+            }));
+        } else if let Some(id) = self.layer.launcher_window
+            && self.layer.launcher_input != self.launcher.open
+        {
+            self.layer.launcher_input = self.launcher.open;
+            tasks.push(Task::done(Message::SetInputRegion {
+                id,
+                callback: if self.launcher.open {
+                    full_input_region()
+                } else {
+                    empty_input_region()
+                },
+            }));
+            tasks.push(Task::done(Message::KeyboardInteractivityChange {
+                id,
+                keyboard_interactivity: if self.launcher.open {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::None
+                },
+            }));
+        }
+
+        // Overlay persistente (menus, Control Center, dock menu e diálogos).
+        // Com um menu da barra aberto a região cobre só o retângulo do popup:
+        // a barra continua recebendo hover para trocar de menu.
+        let overlay_active = self.overlays.is_open();
+        if self.layer.overlay_window.is_none() {
+            let id = window::Id::unique();
+            self.layer.overlay_window = Some(id);
+            self.layer.overlay_input = if overlay_active {
+                OverlayInput::Full
+            } else {
+                OverlayInput::None
+            };
+            self.layer.overlay_keyboard = overlay_active;
+            self.layer.windows.insert(id, WindowKind::Overlay);
+            tasks.push(Task::done(Message::NewLayerShell {
+                settings: overlay_layer_settings(overlay_active),
+                id,
+            }));
+        } else if let Some(id) = self.layer.overlay_window {
+            let desired = if let Some(menu) = self.overlays.menu_bar_open() {
+                let (x, y, width, height) =
+                    ui::menu_bar::popup_rect(menu, self.config.top_bar.height);
+                OverlayInput::Popup {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                    width: width.ceil() as i32,
+                    height: height.ceil() as i32,
+                }
+            } else if overlay_active {
+                OverlayInput::Full
+            } else {
+                OverlayInput::None
+            };
+            let desired_keyboard = !matches!(desired, OverlayInput::None);
+
+            if self.layer.overlay_input != desired {
+                let callback = match desired {
+                    OverlayInput::None => empty_input_region(),
+                    OverlayInput::Full => full_input_region(),
+                    OverlayInput::Popup {
+                        x,
+                        y,
+                        width,
+                        height,
+                    } => popup_input_region(x, y, width, height),
+                };
+                tasks.push(Task::done(Message::SetInputRegion { id, callback }));
+                self.layer.overlay_input = desired;
+            }
+            if self.layer.overlay_keyboard != desired_keyboard {
+                self.layer.overlay_keyboard = desired_keyboard;
+                tasks.push(Task::done(Message::KeyboardInteractivityChange {
+                    id,
+                    keyboard_interactivity: if desired_keyboard {
+                        KeyboardInteractivity::Exclusive
+                    } else {
+                        KeyboardInteractivity::None
+                    },
+                }));
+            }
+        }
+
+        // Mantém o alvo do auto-hide coerente com o estado atual.
+        self.sync_dock_reveal();
+
+        Task::batch(tasks)
+    }
+
+    /// Cada superfície layer-shell recebe só o seu pedaço de UI.
+    pub(super) fn view_layer(&self, id: window::Id) -> Element<'_, Message> {
+        match self.layer.windows.get(&id) {
+            Some(WindowKind::Dock) => container(ui::dock::view(
+                &self.theme,
+                &self.dock_view(self.animations.dock_reveal.value(), true),
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            // Superfície persistente: fechada, ela fica transparente e sem
+            // input (a barra continua visível acima dela).
+            Some(WindowKind::Launcher) => {
+                if self.launcher.open {
+                    self.launcher_element()
+                } else {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                }
+            }
+            Some(WindowKind::Overlay) => match self.overlay_content() {
+                Some(overlay) => overlay,
+                None => Space::new().width(Length::Fill).height(Length::Fill).into(),
+            },
+            // A superfície inicial do daemon é a barra superior.
+            None => container(ui::top_bar::view(
+                &self.theme,
+                &self.top_bar_view(),
+                &self.config.top_bar,
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        }
+    }
+}
+
+/// Foca o campo de busca do Launchpad ao abrir.
+pub(super) fn focus_search() -> Task<Message> {
+    iced::widget::operation::focus(ui::launcher::SEARCH_INPUT_ID)
+}
+
+/// Região de input que cobre a superfície inteira (o compositor recorta à
+/// superfície; o retângulo grande evita depender da largura do output).
+pub(super) fn full_input_region() -> ActionCallback {
+    ActionCallback::new(|region| region.add(0, 0, 1_000_000, 1_000_000))
+}
+
+/// Região de input vazia: a superfície fica transparente a cliques.
+pub(super) fn empty_input_region() -> ActionCallback {
+    ActionCallback::new(|_| {})
+}
+
+/// Faixa de 4 px na base da superfície: é o que resta clicável quando a dock
+/// está escondida e serve de gatilho para revelá-la.
+pub(super) fn dock_reveal_region(height: i32) -> ActionCallback {
+    let strip = height.clamp(1, 12).min(8);
+    ActionCallback::new(move |region| region.add(0, height - strip, 1_000_000, strip))
+}
+
+/// Região de input restrita ao popup do menu da barra.
+pub(super) fn popup_input_region(x: i32, y: i32, width: i32, height: i32) -> ActionCallback {
+    ActionCallback::new(move |region| region.add(x, y, width, height))
+}

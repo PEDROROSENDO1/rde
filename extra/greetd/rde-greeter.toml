@@ -1,0 +1,18 @@
+# Configuração mínima do compositor pila/rpila usada apenas enquanto a
+# tela de login do RocketDesktop (rde-greeter) estiver em execução.
+
+default-bindings = false
+autostart = []
+
+[cursor]
+size = 24
+shake-to-find = false
+
+# O greeter é a única janela: tela cheia, sem barra de título, sombra ou animação.
+[[window-rule]]
+app-id = "rde-greeter"
+open-fullscreen = true
+title-bar = false
+corner-radius = 0
+shadow = false
+animations = false

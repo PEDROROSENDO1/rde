@@ -1,0 +1,1471 @@
+//! Instalador do RocketDesktop (RDE).
+//!
+//! Este binário é intencionalmente independente do shell, da UI e do
+//! compositor: não depende de `iced`, `rde-ui` nem de `pila`. Assim ele pode
+//! ser compilado e executado mesmo antes da pilha gráfica estar pronta.
+//!
+//! Build:
+//! ```text
+//! cargo build --release --workspace
+//! ```
+//!
+//! Resultado:
+//! ```text
+//! target/release/install-rde
+//! ```
+
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Binário obrigatório do shell.
+const SHELL_BIN: &str = "rde";
+/// Aplicativos opcionais. O instalador instala apenas os que existirem.
+const OPTIONAL_BINS: &[&str] = &[
+    "rde-settings",
+    "rde-files",
+    "rde-polkit-agent",
+    "rde-greeter",
+    "rde-wallpaper",
+];
+/// Script que inicia a sessão Wayland.
+const SESSION_SCRIPT: &str = "rde-session";
+/// Binário do greeter.
+const GREETER_BIN: &str = "rde-greeter";
+/// Script wrapper do greeter para o greetd.
+const GREETER_SESSION_SCRIPT: &str = "rde-greeter-session";
+/// Configuração do compositor pila/rpila usada apenas pelo greeter.
+const GREETER_COMPOSITOR_CONFIG: &str = "rde-greeter.toml";
+const GREETD_DIR: &str = "/etc/greetd";
+const SYSTEM_RDE_DIR: &str = "/etc/rde";
+/// Entrada de sessão lida por GDM/SDDM/greetd.
+const SESSION_DESKTOP: &str = "rde.desktop";
+/// Entradas .desktop de aplicativos.
+const APP_DESKTOPS: &[(&str, &str)] = &[
+    ("rde-settings", "rde-settings.desktop"),
+    ("rde-files", "rde-files.desktop"),
+];
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "install-rde",
+    version,
+    about = "Instalador do RocketDesktop (RDE)",
+    long_about = "Instala o shell, os aplicativos e os arquivos de sessão do \
+                  RocketDesktop. Por padrão instala em /usr/local e exige root; \
+                  use --user para instalar em ~/.local sem sudo."
+)]
+struct Cli {
+    /// Instala somente para o usuário atual, em ~/.local.
+    #[arg(long, conflicts_with = "prefix")]
+    user: bool,
+
+    /// Prefixo de instalação (ex.: /opt/rde).
+    #[arg(long, value_name = "DIR", conflicts_with = "user")]
+    prefix: Option<PathBuf>,
+
+    /// Raiz do repositório. Detectada automaticamente a partir do binário.
+    #[arg(long, value_name = "DIR")]
+    source: Option<PathBuf>,
+
+    /// Diretório que contém os binários compilados.
+    #[arg(long, value_name = "DIR")]
+    bin_dir: Option<PathBuf>,
+
+    /// Mostra o plano, mas não altera nada no sistema.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Não pede confirmação.
+    #[arg(long, short = 'y')]
+    yes: bool,
+
+    /// Remove os arquivos instalados. Configurações do usuário são preservadas.
+    #[arg(long)]
+    uninstall: bool,
+
+    /// Não instala a sessão Wayland nem arquivos .desktop.
+    #[arg(long)]
+    no_desktop: bool,
+
+    /// Mostra o estado das dependências de tempo de execução e sai.
+    #[arg(long)]
+    check_deps: bool,
+
+    /// Recompila o workspace em release e reinstala todos os arquivos atualizados.
+    #[arg(long, visible_alias = "update", conflicts_with = "uninstall")]
+    reinstall: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    User,
+    SystemDefault,
+    Custom,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::User => "usuário (~/.local)",
+            Self::SystemDefault => "sistema (/usr/local)",
+            Self::Custom => "prefixo customizado",
+        }
+    }
+}
+
+struct InstallPaths {
+    prefix: PathBuf,
+    bin: PathBuf,
+    applications: PathBuf,
+    wayland_sessions: PathBuf,
+    mode: Mode,
+}
+
+impl InstallPaths {
+    fn resolve(cli: &Cli) -> Result<Self> {
+        let mode = if cli.user {
+            Mode::User
+        } else if cli.prefix.is_some() {
+            Mode::Custom
+        } else {
+            Mode::SystemDefault
+        };
+        let home = (mode == Mode::User).then(home_dir).transpose()?;
+        let data_home = home.as_deref().map(xdg_data_home);
+        Self::resolve_with(cli, home, data_home)
+    }
+
+    fn resolve_with(cli: &Cli, home: Option<PathBuf>, data_home: Option<PathBuf>) -> Result<Self> {
+        let mode = if cli.user {
+            Mode::User
+        } else if cli.prefix.is_some() {
+            Mode::Custom
+        } else {
+            Mode::SystemDefault
+        };
+
+        let prefix = match mode {
+            Mode::User => home
+                .ok_or_else(|| anyhow::anyhow!("HOME não definido; use --prefix DIR"))?
+                .join(".local"),
+            Mode::Custom => cli.prefix.clone().expect("prefix validado pelo clap"),
+            Mode::SystemDefault => PathBuf::from("/usr/local"),
+        };
+
+        let (applications, wayland_sessions) = match mode {
+            Mode::User => {
+                // Respeita XDG_DATA_HOME no modo usuário, para o catálogo do
+                // RDE e gerenciadores de apps encontrarem os .desktop.
+                let data = data_home.unwrap_or_else(|| prefix.join("share"));
+                (data.join("applications"), data.join("wayland-sessions"))
+            }
+            Mode::Custom => (
+                prefix.join("share/applications"),
+                prefix.join("share/wayland-sessions"),
+            ),
+            Mode::SystemDefault => (
+                prefix.join("share/applications"),
+                // Gerenciadores de login procuram sessões do sistema em
+                // /usr/share/wayland-sessions, não em /usr/local/share.
+                PathBuf::from("/usr/share/wayland-sessions"),
+            ),
+        };
+
+        Ok(Self {
+            bin: prefix.join("bin"),
+            applications,
+            prefix,
+            wayland_sessions,
+            mode,
+        })
+    }
+}
+
+fn xdg_data_home(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local").join("share"))
+}
+
+#[derive(Debug)]
+struct Action {
+    src: PathBuf,
+    dest: PathBuf,
+    mode: u32,
+    kind: &'static str,
+    /// Conteúdo gerado pelo instalador (ex.: `.desktop` com `Exec=` absoluto).
+    /// Quando `None`, o arquivo de `src` é copiado.
+    contents: Option<String>,
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("\nerro: {err:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = InstallPaths::resolve(&cli)?;
+
+    print_header(&paths, &cli);
+
+    if cli.check_deps {
+        print_dependency_report();
+        return Ok(());
+    }
+
+    // Desinstalar e verificar dependências não precisam do repositório: o
+    // binário instalado pode ser executado de qualquer diretório.
+    if cli.uninstall {
+        return uninstall(&cli, &paths);
+    }
+
+    let repo = resolve_repo(cli.source.as_deref())?;
+    ensure_system_permission(&paths, cli.dry_run)?;
+
+    if cli.reinstall {
+        rebuild_workspace(&repo, cli.dry_run)?;
+    }
+
+    let bin_dir = match &cli.bin_dir {
+        Some(dir) => dir.clone(),
+        None => repo.join("target").join("release"),
+    };
+    let bin_dir = bin_dir.canonicalize().with_context(|| {
+        format!(
+            "diretório de binários não encontrado: {}",
+            bin_dir.display()
+        )
+    })?;
+
+    let configure_greetd = should_configure_greetd(&paths, &bin_dir, cli.no_desktop);
+    let actions = build_plan(&repo, &bin_dir, &paths, cli.no_desktop, configure_greetd)?;
+    if actions.is_empty() {
+        bail!(
+            "nada para instalar: nenhum componente encontrado em {}",
+            bin_dir.display()
+        );
+    }
+
+    print_plan(&actions, cli.dry_run);
+    confirm(&cli, &actions)?;
+    if configure_greetd && !cli.dry_run {
+        backup_greetd_config()?;
+    }
+    install(&actions, &paths, cli.dry_run)?;
+    if configure_greetd && !cli.dry_run {
+        finalize_greeter_system()?;
+    }
+    print_success(&paths, configure_greetd, cli.dry_run);
+    if !cli.dry_run {
+        print_dependency_warnings();
+    }
+    Ok(())
+}
+
+fn print_header(paths: &InstallPaths, cli: &Cli) {
+    println!("RocketDesktop — instalador");
+    println!("  modo:       {}", paths.mode.label());
+    println!("  prefixo:    {}", paths.prefix.display());
+    println!("  binários:   {}", paths.bin.display());
+    println!("  apps:       {}", paths.applications.display());
+    println!("  sessões:    {}", paths.wayland_sessions.display());
+    if cli.dry_run {
+        println!("  modo seco:  nenhuma alteração será feita");
+    }
+    println!();
+}
+
+fn rebuild_workspace(repo: &Path, dry_run: bool) -> Result<()> {
+    if dry_run {
+        println!(
+            "[dry-run] Recompilaria o workspace: cargo build --release --workspace (em {})",
+            repo.display()
+        );
+        return Ok(());
+    }
+
+    println!("Recompilando o workspace em modo release...");
+    let status = if is_root()
+        && let Ok(sudo_user) = std::env::var("SUDO_USER")
+        && !sudo_user.trim().is_empty()
+        && sudo_user != "root"
+    {
+        // Sob sudo, roda o cargo como o usuário original para manter as
+        // permissões de target/ e encontrar o toolchain em ~/.cargo/bin.
+        let mut cmd = Command::new("sudo");
+        cmd.args(["-u", &sudo_user, "-H"]);
+        if let Some(cargo) = find_user_cargo(&sudo_user) {
+            cmd.arg(cargo);
+        } else {
+            cmd.arg("cargo");
+        }
+        cmd.args(["build", "--release", "--workspace"])
+            .current_dir(repo)
+            .status()
+            .context("executando cargo build via sudo -u")?
+    } else {
+        Command::new("cargo")
+            .args(["build", "--release", "--workspace"])
+            .current_dir(repo)
+            .status()
+            .context("executando cargo build --release --workspace")?
+    };
+
+    if !status.success() {
+        bail!("falha ao recompilar o workspace ({status})");
+    }
+    println!();
+    Ok(())
+}
+
+fn find_user_cargo(username: &str) -> Option<PathBuf> {
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        if name != username {
+            continue;
+        }
+        let home = fields.nth(4)?;
+        let candidate = Path::new(home).join(".cargo/bin/cargo");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_repo(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        let path = path
+            .canonicalize()
+            .with_context(|| format!("não encontrei o diretório {}", path.display()))?;
+        if !path.join("Cargo.toml").is_file() {
+            bail!(
+                "{} não parece ser a raiz do repositório (falta Cargo.toml)",
+                path.display()
+            );
+        }
+        return Ok(path);
+    }
+
+    // current_exe() costuma ser <repo>/target/release/install-rde. Subimos até
+    // achar a raiz do workspace.
+    if let Ok(exe) = std::env::current_exe() {
+        let mut current = exe.parent();
+        while let Some(dir) = current {
+            if dir.join("Cargo.toml").is_file() && dir.join("apps").is_dir() {
+                return Ok(dir.to_path_buf());
+            }
+            current = dir.parent();
+        }
+    }
+
+    let cwd = std::env::current_dir().context("obtendo o diretório atual")?;
+    if cwd.join("Cargo.toml").is_file() {
+        Ok(cwd)
+    } else {
+        bail!(
+            "não consegui localizar a raiz do repositório. \
+             Rode a partir do repositório ou use --source DIR"
+        )
+    }
+}
+
+fn home_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    home.ok_or_else(|| anyhow::anyhow!("HOME não definido; use --prefix DIR"))
+}
+
+fn ensure_system_permission(paths: &InstallPaths, dry_run: bool) -> Result<()> {
+    if dry_run {
+        return Ok(());
+    }
+    if paths.mode == Mode::SystemDefault && !is_root() {
+        bail!(
+            "instalação em /usr/local exige root.\n\
+             Use: sudo target/release/install-rde\n\
+             Ou:  target/release/install-rde --user\n\
+             Ou:  target/release/install-rde --prefix /opt/rde"
+        );
+    }
+    Ok(())
+}
+
+/// Detecta automaticamente se o ambiente está pronto para configurar o `greetd`
+/// com o `rde-greeter` por padrão (instalação de sistema + `rde-greeter`
+/// compilado + `greetd` e `pila`/`rpila` instalados + usuário `greeter`).
+fn should_configure_greetd(paths: &InstallPaths, bin_dir: &Path, no_desktop: bool) -> bool {
+    if no_desktop || paths.mode != Mode::SystemDefault {
+        return false;
+    }
+    if !bin_dir.join(GREETER_BIN).is_file() {
+        return false;
+    }
+    if !Path::new(GREETD_DIR).is_dir() || !command_exists("greetd") {
+        eprintln!(
+            "aviso: greetd não detectado no sistema; pulando configuração automática de {GREETD_DIR}"
+        );
+        return false;
+    }
+    if !command_exists("pila") && !command_exists("rpila") {
+        eprintln!(
+            "aviso: compositor pila/rpila não encontrado; pulando configuração automática de {GREETD_DIR}"
+        );
+        return false;
+    }
+    let has_greeter_user = fs::read_to_string("/etc/passwd")
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.split(':').next() == Some("greeter"));
+    if !has_greeter_user {
+        eprintln!(
+            "aviso: usuário 'greeter' não encontrado em /etc/passwd; pulando configuração de {GREETD_DIR}"
+        );
+        return false;
+    }
+    true
+}
+
+fn is_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid() não tem efeitos colaterais e pode ser chamada de
+    // qualquer thread.
+    unsafe { geteuid() == 0 }
+}
+
+fn build_plan(
+    repo: &Path,
+    bin_dir: &Path,
+    paths: &InstallPaths,
+    no_desktop: bool,
+    configure_greetd: bool,
+) -> Result<Vec<Action>> {
+    let mut actions = Vec::new();
+
+    let shell = bin_dir.join(SHELL_BIN);
+    if !shell.is_file() {
+        bail!(
+            "binário obrigatório não encontrado: {}\n\
+             Rode: cargo build --release --workspace",
+            shell.display()
+        );
+    }
+    add_binary(&mut actions, &shell, &paths.bin, SHELL_BIN);
+
+    for name in OPTIONAL_BINS {
+        let src = bin_dir.join(name);
+        if src.is_file() {
+            add_binary(&mut actions, &src, &paths.bin, name);
+        } else {
+            eprintln!(
+                "aviso: {name} não encontrado em {}; pulando",
+                bin_dir.display()
+            );
+        }
+    }
+
+    if no_desktop {
+        return Ok(actions);
+    }
+
+    let extra = repo.join("extra");
+    let session_script = extra.join(SESSION_SCRIPT);
+    if session_script.is_file() {
+        actions.push(Action {
+            src: session_script,
+            dest: paths.bin.join(SESSION_SCRIPT),
+            mode: 0o755,
+            kind: "script de sessão",
+            contents: None,
+        });
+    } else {
+        eprintln!(
+            "aviso: {} não existe; a sessão Wayland não será instalada",
+            session_script.display()
+        );
+    }
+
+    let session_desktop = extra.join("desktop").join(SESSION_DESKTOP);
+    if session_desktop.is_file() {
+        let content = desktop_with_absolute_exec(&session_desktop, SESSION_SCRIPT, &paths.bin)?;
+        actions.push(Action {
+            src: session_desktop,
+            dest: paths.wayland_sessions.join(SESSION_DESKTOP),
+            mode: 0o644,
+            kind: "sessão Wayland",
+            contents: Some(content),
+        });
+    }
+
+    for (binary, desktop) in APP_DESKTOPS {
+        if bin_dir.join(binary).is_file() {
+            let src = extra.join("desktop").join(desktop);
+            if src.is_file() {
+                let content = desktop_with_absolute_exec(&src, binary, &paths.bin)?;
+                actions.push(Action {
+                    src,
+                    dest: paths.applications.join(desktop),
+                    mode: 0o644,
+                    kind: "atalho de aplicativo",
+                    contents: Some(content),
+                });
+            }
+        }
+    }
+
+    let extra_greetd = extra.join("greetd");
+    let has_greeter_bin = bin_dir.join(GREETER_BIN).is_file();
+    if has_greeter_bin {
+        let greeter_session = extra_greetd.join(GREETER_SESSION_SCRIPT);
+        if greeter_session.is_file() {
+            actions.push(Action {
+                src: greeter_session,
+                dest: paths.bin.join(GREETER_SESSION_SCRIPT),
+                mode: 0o755,
+                kind: "sessão do greeter",
+                contents: None,
+            });
+        }
+    }
+
+    if configure_greetd {
+        let greeter_toml = extra_greetd.join(GREETER_COMPOSITOR_CONFIG);
+        if !greeter_toml.is_file() {
+            bail!(
+                "arquivo de configuração do greeter não encontrado: {}",
+                greeter_toml.display()
+            );
+        }
+        actions.push(Action {
+            src: greeter_toml.clone(),
+            dest: Path::new(GREETD_DIR).join(GREETER_COMPOSITOR_CONFIG),
+            mode: 0o644,
+            kind: "config greeter",
+            contents: None,
+        });
+
+        let session_cmd = paths.bin.join(GREETER_SESSION_SCRIPT);
+        let greetd_config = format!(
+            "# Gerenciado pelo install-rde.\n\
+             [terminal]\n\
+             vt = 1\n\
+             switch = true\n\n\
+             [general]\n\
+             source_profile = true\n\n\
+             [default_session]\n\
+             command = \"{}\"\n\
+             user = \"greeter\"\n",
+            session_cmd.display()
+        );
+        actions.push(Action {
+            src: greeter_toml,
+            dest: Path::new(GREETD_DIR).join("config.toml"),
+            mode: 0o644,
+            kind: "config greetd",
+            contents: Some(greetd_config),
+        });
+    }
+
+    Ok(actions)
+}
+
+fn add_binary(actions: &mut Vec<Action>, src: &Path, bin: &Path, name: &str) {
+    actions.push(Action {
+        src: src.to_path_buf(),
+        dest: bin.join(name),
+        mode: 0o755,
+        kind: "binário",
+        contents: None,
+    });
+}
+
+/// Reescreve o `Exec=` de uma entrada `.desktop` para o binário instalado em
+/// `bin_dir` (caminho absoluto). Assim os atalhos funcionam em `--user`,
+/// `--prefix` e em sessões cujo `PATH` não inclui o diretório de instalação.
+fn desktop_with_absolute_exec(source: &Path, binary: &str, bin_dir: &Path) -> Result<String> {
+    let text = fs::read_to_string(source).with_context(|| format!("lendo {}", source.display()))?;
+    let exec_path = desktop_quote(&bin_dir.join(binary).to_string_lossy());
+    let mut found = false;
+    let mut out = String::with_capacity(text.len() + exec_path.len());
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("Exec=") {
+            found = true;
+            let rest = rest.trim();
+            let args = rest
+                .strip_prefix(binary)
+                .map(str::trim_start)
+                .filter(|args| args.is_empty() || args.starts_with('%') || args.starts_with('-'))
+                .unwrap_or("");
+            if args.is_empty() {
+                out.push_str(&format!("Exec={exec_path}\n"));
+            } else {
+                out.push_str(&format!("Exec={exec_path} {args}\n"));
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !found {
+        bail!(
+            "{} não contém uma linha Exec= para reescrever",
+            source.display()
+        );
+    }
+    Ok(out)
+}
+
+/// Aspas seguidas das regras da spec Desktop Entry para o campo `Exec`.
+fn desktop_quote(value: &str) -> String {
+    let mut quoted = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' | '"' | '`' | '$' => {
+                quoted.push('\\');
+                quoted.push(ch);
+            }
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn print_plan(actions: &[Action], dry_run: bool) {
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    println!("{prefix}Plano de instalação:");
+    for action in actions {
+        println!(
+            "  {prefix}+ {:<18} {} -> {}",
+            action.kind,
+            action.src.display(),
+            action.dest.display()
+        );
+    }
+    println!();
+}
+
+fn confirm(cli: &Cli, actions: &[Action]) -> Result<()> {
+    if cli.yes || cli.dry_run {
+        return Ok(());
+    }
+    if !io::stdin().is_terminal() {
+        bail!("entrada não interativa; use --yes para confirmar");
+    }
+
+    print!("Instalar {} arquivo(s)? [s/N] ", actions.len());
+    io::stdout().flush().context("escrevendo pergunta")?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .context("lendo resposta")?;
+    if !matches!(
+        answer.trim().to_lowercase().as_str(),
+        "s" | "sim" | "y" | "yes"
+    ) {
+        bail!("instalação cancelada");
+    }
+    Ok(())
+}
+
+fn install(actions: &[Action], paths: &InstallPaths, dry_run: bool) -> Result<()> {
+    for action in actions {
+        if dry_run {
+            continue;
+        }
+        if let Some(parent) = action.dest.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("criando diretório {}", parent.display()))?;
+        }
+        // Grava num temporário no mesmo diretório e renomeia: evita cópia
+        // parcial e permite substituir binários que estão em execução
+        // (o `rename` troca o inode sem ETXTBSY).
+        let tmp = temp_sibling(&action.dest);
+        let write_result = match &action.contents {
+            Some(contents) => fs::write(&tmp, contents),
+            None => fs::copy(&action.src, &tmp).map(|_| ()),
+        };
+        if let Err(err) = write_result {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| {
+                format!(
+                    "copiando {} para {}",
+                    action.src.display(),
+                    action.dest.display()
+                )
+            });
+        }
+        let permissions = fs::Permissions::from_mode(action.mode);
+        if let Err(err) = fs::set_permissions(&tmp, permissions) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err)
+                .with_context(|| format!("ajustando permissões de {}", action.dest.display()));
+        }
+        if let Err(err) = fs::rename(&tmp, &action.dest) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("instalando {}", action.dest.display()));
+        }
+    }
+
+    if !dry_run {
+        update_desktop_database(&paths.applications);
+    }
+    Ok(())
+}
+
+fn temp_sibling(dest: &Path) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "rde".to_string());
+    dest.with_file_name(format!(".{name}.rde-tmp-{}", std::process::id()))
+}
+
+fn backup_greetd_config() -> Result<()> {
+    let config = Path::new(GREETD_DIR).join("config.toml");
+    if !config.is_file() {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup = Path::new(GREETD_DIR).join(format!("config.toml.bak.{stamp}"));
+    fs::copy(&config, &backup)
+        .with_context(|| format!("fazendo backup de {}", config.display()))?;
+    println!("Backup do greetd: {}", backup.display());
+    Ok(())
+}
+
+fn finalize_greeter_system() -> Result<()> {
+    let rde_dir = Path::new(SYSTEM_RDE_DIR);
+    fs::create_dir_all(rde_dir)
+        .with_context(|| format!("criando diretório {}", rde_dir.display()))?;
+    fs::set_permissions(rde_dir, fs::Permissions::from_mode(0o755))
+        .with_context(|| format!("ajustando permissões de {}", rde_dir.display()))?;
+
+    let passwd = fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let has_greeter_user = passwd
+        .lines()
+        .any(|line| line.split(':').next() == Some("greeter"));
+    if !has_greeter_user {
+        bail!("o usuário 'greeter' não existe; o pacote greetd deveria criá-lo");
+    }
+
+    if command_exists("usermod")
+        && let Ok(output) = Command::new("id").args(["-nG", "greeter"]).output()
+    {
+        let groups = String::from_utf8_lossy(&output.stdout);
+        if !groups.split_whitespace().any(|g| g == "video") {
+            let status = Command::new("usermod")
+                .args(["-aG", "video", "greeter"])
+                .status();
+            if let Ok(s) = status
+                && s.success()
+            {
+                println!("Usuário 'greeter' adicionado ao grupo video.");
+            }
+        }
+    }
+
+    let greeter_toml = Path::new(GREETD_DIR).join(GREETER_COMPOSITOR_CONFIG);
+    if command_exists("pila")
+        && let Ok(status) = Command::new("pila")
+            .args(["--check-config", "--config"])
+            .arg(&greeter_toml)
+            .status()
+        && !status.success()
+    {
+        eprintln!(
+            "aviso: pila --check-config retornou erro para {}",
+            greeter_toml.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn uninstall(cli: &Cli, paths: &InstallPaths) -> Result<()> {
+    ensure_system_permission(paths, cli.dry_run)?;
+
+    let mut files = Vec::new();
+    files.push(paths.bin.join(SHELL_BIN));
+    for name in OPTIONAL_BINS {
+        files.push(paths.bin.join(name));
+    }
+    files.push(paths.bin.join(SESSION_SCRIPT));
+    files.push(paths.bin.join(GREETER_SESSION_SCRIPT));
+    files.push(paths.wayland_sessions.join(SESSION_DESKTOP));
+    for (_, desktop) in APP_DESKTOPS {
+        files.push(paths.applications.join(desktop));
+    }
+    if paths.mode == Mode::SystemDefault {
+        files.push(Path::new(GREETD_DIR).join(GREETER_COMPOSITOR_CONFIG));
+    }
+
+    let prefix = if cli.dry_run { "[dry-run] " } else { "" };
+    println!("{prefix}Removendo arquivos instalados:");
+    let mut removed = 0usize;
+    for file in files {
+        if !file.exists() {
+            continue;
+        }
+        println!("  {prefix}- {}", file.display());
+        if !cli.dry_run {
+            fs::remove_file(&file).with_context(|| format!("removendo {}", file.display()))?;
+        }
+        removed += 1;
+    }
+
+    if removed == 0 {
+        println!("  nada encontrado em {}", paths.prefix.display());
+    }
+
+    if !cli.dry_run {
+        update_desktop_database(&paths.applications);
+    }
+
+    println!();
+    println!(
+        "Configurações em ~/.config/rocket, caches e AppImages instalados pelo rde-files foram preservados."
+    );
+    Ok(())
+}
+
+fn update_desktop_database(applications: &Path) {
+    if !applications.is_dir() {
+        return;
+    }
+    if let Ok(status) = Command::new("update-desktop-database")
+        .arg(applications)
+        .status()
+        && !status.success()
+    {
+        eprintln!("aviso: update-desktop-database retornou {status}");
+    }
+}
+
+fn command_exists(name: &str) -> bool {
+    if let Some(path) = std::env::var_os("PATH")
+        && std::env::split_paths(&path).any(|dir| dir.join(name).is_file())
+    {
+        return true;
+    }
+    [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ]
+    .iter()
+    .any(|dir| Path::new(dir).join(name).is_file())
+}
+
+/// Monta o relatório de dependências usando um predicado de existência de
+/// comando (testável sem alterar o PATH do processo).
+fn dependency_report(has: &dyn Fn(&str) -> bool) -> Vec<(bool, String)> {
+    let has_any = |names: &[&str]| names.iter().any(|name| has(name));
+    let mut lines = Vec::new();
+
+    // Sessão Wayland.
+    if has_any(&["pila", "rpila"]) {
+        lines.push((
+            true,
+            "Sessão Wayland: compositor pila/rpila encontrado".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "Sessão Wayland: pila/rpila não encontrado no PATH — rde-session não inicia"
+                .to_string(),
+        ));
+    }
+
+    // rde-files: abrir arquivos/pastas com aplicativo padrão.
+    if has_any(&["xdg-open", "gio"]) {
+        lines.push((true, "rde-files: abrir arquivos (xdg-open/gio)".to_string()));
+    } else {
+        lines.push((
+            false,
+            "rde-files: instale xdg-utils (xdg-open) ou glib2 (gio) para abrir arquivos"
+                .to_string(),
+        ));
+    }
+
+    // rde-files: discos e partições.
+    let disk_tools = ["lsblk", "mount", "umount", "wipefs", "sh"];
+    let missing_disk: Vec<&str> = disk_tools.into_iter().filter(|tool| !has(tool)).collect();
+    if missing_disk.is_empty() {
+        lines.push((
+            true,
+            "rde-files: discos e partições (lsblk, mount, umount, wipefs)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            format!(
+                "rde-files: faltam ferramentas de disco: {} (instale util-linux)",
+                missing_disk.join(", ")
+            ),
+        ));
+    }
+    let has_udisks2 = has("udisksctl")
+        || Path::new("/usr/share/dbus-1/system-services/org.freedesktop.UDisks2.service").is_file()
+        || Path::new("/usr/lib/systemd/system/udisks2.service").is_file();
+    if has_udisks2 {
+        lines.push((
+            true,
+            "rde-files: montar/desmontar sem senha via UDisks2 (udisks2)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-files: instale udisks2 para montar/desmontar dispositivos sem senha (fallback: pkexec/sudo) — no Arch: sudo pacman -S udisks2".to_string(),
+        ));
+    }
+    if has_any(&["pkexec", "sudo"]) {
+        lines.push((
+            true,
+            "rde-files: elevação para formatar e fallback de montagem (pkexec ou sudo)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-files: formatar/fallback de montagem precisam de pkexec (Polkit) ou sudo"
+                .to_string(),
+        ));
+    }
+    let has_polkit_agent_helper = Path::new("/usr/lib/polkit-1/polkit-agent-helper-1").is_file()
+        || Path::new("/run/polkit/agent-helper.socket").exists();
+    if has_polkit_agent_helper {
+        lines.push((
+            true,
+            "RocketDesktop: diálogo Polkit nativo (rde-polkit-agent + polkit)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "diálogo Polkit: instale polkit (no Arch: sudo pacman -S polkit) para autenticação gráfica de pkexec/UDisks2"
+                .to_string(),
+        ));
+    }
+
+    let format_tools: [(&str, &[&str], &str); 5] = [
+        ("Ext4", &["mkfs.ext4"], "e2fsprogs"),
+        ("Btrfs", &["mkfs.btrfs"], "btrfs-progs"),
+        ("FAT32", &["mkfs.vfat", "mkfs.fat"], "dosfstools"),
+        ("exFAT", &["mkfs.exfat", "mkexfatfs"], "exfatprogs"),
+        ("NTFS", &["mkfs.ntfs"], "ntfs-3g"),
+    ];
+    let mut available = Vec::new();
+    let mut missing_packages = Vec::new();
+    for (label, commands, package) in format_tools {
+        if has_any(commands) {
+            available.push(label);
+        } else {
+            missing_packages.push(format!("{label} ({package})"));
+        }
+    }
+    if missing_packages.is_empty() {
+        lines.push((
+            true,
+            format!("rde-files: formatar discos ({})", available.join(", ")),
+        ));
+    } else {
+        let available_text = if available.is_empty() {
+            "nenhum formato disponível".to_string()
+        } else {
+            format!("disponíveis: {}", available.join(", "))
+        };
+        lines.push((
+            false,
+            format!(
+                "rde-files: formatos de disco — {available_text}; faltam {}",
+                missing_packages.join(", ")
+            ),
+        ));
+    }
+
+    // rde-files: arquivos compactados.
+    if has("bsdtar") {
+        lines.push((
+            true,
+            "rde-files: compactar/extrair tar*, zip e 7z (bsdtar)".to_string(),
+        ));
+    } else {
+        let fallbacks = ["tar", "gzip", "bzip2", "xz", "zstd", "unzip", "zip"];
+        let fallback_ok = fallbacks.iter().all(|tool| has(tool)) && has_any(&["7z", "7zz", "7za"]);
+        if fallback_ok {
+            lines.push((
+                true,
+                "rde-files: compactar/extrair com fallbacks tar/unzip/zip/7z (bsdtar ausente)"
+                    .to_string(),
+            ));
+        } else {
+            lines.push((
+                false,
+                "rde-files: instale libarchive (bsdtar, recomendado) ou os fallbacks tar, gzip, bzip2, xz, zstd, unzip, zip e p7zip"
+                    .to_string(),
+            ));
+        }
+    }
+
+    // rde-files: AppImage.
+    if Path::new("/dev/fuse").exists() && has_any(&["fusermount3", "fusermount"]) {
+        lines.push((
+            true,
+            "rde-files: executar AppImage (/dev/fuse + fusermount)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-files: /dev/fuse ou fusermount ausente — instale fuse2/fuse3 para executar AppImage"
+                .to_string(),
+        ));
+    }
+    lines.push((
+        true,
+        "rde-files: mostrar ícone e instalar AppImage no Launchpad (embutido no app)".to_string(),
+    ));
+
+    // rde-settings: seções de sistema.
+    if has("nmcli") {
+        lines.push((
+            true,
+            "rde-settings: Rede e Wi-Fi via NetworkManager (nmcli)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-settings: instale networkmanager para configurar rede e Wi-Fi".to_string(),
+        ));
+    }
+    if has("bluetoothctl") {
+        lines.push((
+            true,
+            "rde-settings: Bluetooth via BlueZ (bluetoothctl)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-settings: instale bluez e bluez-utils para configurar Bluetooth".to_string(),
+        ));
+    }
+    if has("powerprofilesctl") {
+        lines.push((
+            true,
+            "rde-settings: perfis de energia (powerprofilesctl)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-settings: perfis de energia opcionais — instale power-profiles-daemon".to_string(),
+        ));
+    }
+    if has("xdg-mime") {
+        lines.push((
+            true,
+            "rde-settings: leitura de aplicativos padrão (xdg-mime)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-settings: instale xdg-utils para ler os aplicativos padrão atuais".to_string(),
+        ));
+    }
+    if has("chpasswd") && has("chfn") {
+        lines.push((
+            true,
+            "rde-settings: alterar nome e senha da conta (chfn, chpasswd)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "rde-settings: instale shadow para alterar nome e senha da conta".to_string(),
+        ));
+    }
+
+    lines
+}
+
+fn print_dependency_report() {
+    println!("Dependências de tempo de execução:");
+    for (ok, message) in dependency_report(&command_exists) {
+        println!("  [{}] {message}", if ok { "ok" } else { "aviso" });
+    }
+    println!();
+    println!(
+        "Nota: ferramentas ausentes afetam só o recurso correspondente (rde-files, UDisks2 ou diálogo Polkit)."
+    );
+}
+
+fn print_dependency_warnings() {
+    let warnings: Vec<String> = dependency_report(&command_exists)
+        .into_iter()
+        .filter_map(|(ok, message)| (!ok).then_some(message))
+        .collect();
+    if warnings.is_empty() {
+        return;
+    }
+    println!();
+    println!("Avisos de dependências de tempo de execução:");
+    for warning in warnings {
+        println!("  - {warning}");
+    }
+}
+
+fn print_success(paths: &InstallPaths, greeter: bool, dry_run: bool) {
+    println!();
+    if dry_run {
+        println!("Plano seco concluído. Nada foi alterado.");
+        return;
+    }
+    println!("RocketDesktop instalado em {}.", paths.prefix.display());
+    println!();
+    println!("Próximos passos:");
+    println!(
+        "  1. Inicie a sessão com: {}/{}",
+        paths.bin.display(),
+        SESSION_SCRIPT
+    );
+    println!("     (ou selecione RocketDesktop no gerenciador de login)");
+    if greeter {
+        println!(
+            "  2. Greeter configurado automaticamente no greetd; faça logout ou reinicie para usar a nova tela de login."
+        );
+    } else if paths.mode == Mode::User {
+        println!(
+            "  2. Modo --user: o greetd do sistema não foi alterado (instale como root para configurar /etc/greetd)."
+        );
+    } else {
+        println!(
+            "  2. greetd não configurado automaticamente (verifique se greetd, pila e o usuário 'greeter' estão instalados)."
+        );
+    }
+    println!(
+        "  3. Os atalhos e a sessão foram apontados para os binários em {};",
+        paths.bin.display()
+    );
+    println!("     não dependem do PATH da sessão.");
+    println!(
+        "  4. Opcional: teste o diálogo Polkit com {}/rde-polkit-agent --check",
+        paths.bin.display()
+    );
+    println!("  5. Os apps usam ~/.config/rocket/<app>/config.ron.");
+    println!("  6. Para remover: {}", uninstall_hint(paths));
+}
+
+fn uninstall_hint(paths: &InstallPaths) -> String {
+    match paths.mode {
+        Mode::User => format!("{} --user --uninstall", executable_hint()),
+        Mode::SystemDefault => format!("sudo {} --uninstall", executable_hint()),
+        Mode::Custom => format!(
+            "{} --prefix {} --uninstall",
+            executable_hint(),
+            paths.prefix.display()
+        ),
+    }
+}
+
+fn executable_hint() -> &'static str {
+    "target/release/install-rde"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_cli() -> Cli {
+        Cli {
+            user: false,
+            prefix: None,
+            source: None,
+            bin_dir: None,
+            dry_run: false,
+            yes: true,
+            uninstall: false,
+            no_desktop: false,
+            check_deps: false,
+            reinstall: false,
+        }
+    }
+
+    #[test]
+    fn resolves_paths_for_each_mode() {
+        let system = InstallPaths::resolve_with(&base_cli(), None, None).unwrap();
+        assert_eq!(system.mode, Mode::SystemDefault);
+        assert_eq!(system.bin, PathBuf::from("/usr/local/bin"));
+        assert_eq!(
+            system.applications,
+            PathBuf::from("/usr/local/share/applications")
+        );
+        assert_eq!(
+            system.wayland_sessions,
+            PathBuf::from("/usr/share/wayland-sessions")
+        );
+
+        let mut custom_cli = base_cli();
+        custom_cli.prefix = Some(PathBuf::from("/opt/rde"));
+        let custom = InstallPaths::resolve_with(&custom_cli, None, None).unwrap();
+        assert_eq!(custom.mode, Mode::Custom);
+        assert_eq!(custom.bin, PathBuf::from("/opt/rde/bin"));
+        assert_eq!(
+            custom.applications,
+            PathBuf::from("/opt/rde/share/applications")
+        );
+        assert_eq!(
+            custom.wayland_sessions,
+            PathBuf::from("/opt/rde/share/wayland-sessions")
+        );
+
+        let mut user_cli = base_cli();
+        user_cli.user = true;
+        let home = PathBuf::from("/home/ana");
+        let data = PathBuf::from("/home/ana/.local/share");
+        let user =
+            InstallPaths::resolve_with(&user_cli, Some(home.clone()), Some(data.clone())).unwrap();
+        assert_eq!(user.mode, Mode::User);
+        assert_eq!(user.prefix, home.join(".local"));
+        assert_eq!(user.bin, home.join(".local/bin"));
+        assert_eq!(user.applications, data.join("applications"));
+        assert_eq!(user.wayland_sessions, data.join("wayland-sessions"));
+    }
+
+    #[test]
+    fn user_mode_respects_xdg_data_home() {
+        let mut cli = base_cli();
+        cli.user = true;
+        let home = PathBuf::from("/home/ana");
+        let data = PathBuf::from("/tmp/xdg-data-custom");
+        let paths = InstallPaths::resolve_with(&cli, Some(home), Some(data.clone())).unwrap();
+        assert_eq!(paths.applications, data.join("applications"));
+        assert_eq!(paths.wayland_sessions, data.join("wayland-sessions"));
+    }
+
+    #[test]
+    fn builds_plan_for_binaries_session_and_desktops() {
+        let repo = tempfile::tempdir().unwrap();
+        let extra_desktop = repo.path().join("extra/desktop");
+        fs::create_dir_all(&extra_desktop).unwrap();
+        fs::write(repo.path().join("extra/rde-session"), "#!/bin/sh\n").unwrap();
+        fs::write(
+            extra_desktop.join("rde.desktop"),
+            "[Desktop Entry]\nExec=rde-session\nType=Application\n",
+        )
+        .unwrap();
+        fs::write(
+            extra_desktop.join("rde-settings.desktop"),
+            "[Desktop Entry]\nExec=rde-settings\nType=Application\n",
+        )
+        .unwrap();
+        fs::write(
+            extra_desktop.join("rde-files.desktop"),
+            "[Desktop Entry]\nExec=rde-files %U\nType=Application\n",
+        )
+        .unwrap();
+        let bin_dir = tempfile::tempdir().unwrap();
+        for name in ["rde", "rde-settings", "rde-files", "rde-polkit-agent"] {
+            fs::write(bin_dir.path().join(name), "bin").unwrap();
+        }
+        let paths = InstallPaths {
+            prefix: PathBuf::from("/opt/rde"),
+            bin: PathBuf::from("/opt/rde/bin"),
+            applications: PathBuf::from("/opt/rde/share/applications"),
+            wayland_sessions: PathBuf::from("/opt/rde/share/wayland-sessions"),
+            mode: Mode::Custom,
+        };
+        let actions = build_plan(repo.path(), bin_dir.path(), &paths, false, false).unwrap();
+        let dests: Vec<PathBuf> = actions.iter().map(|action| action.dest.clone()).collect();
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-settings")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-files")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-polkit-agent")));
+        assert!(!dests.contains(&PathBuf::from("/opt/rde/bin/rde-greeter")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-session")));
+        assert!(dests.contains(&PathBuf::from(
+            "/opt/rde/share/wayland-sessions/rde.desktop"
+        )));
+        assert!(dests.contains(&PathBuf::from(
+            "/opt/rde/share/applications/rde-settings.desktop"
+        )));
+        assert!(dests.contains(&PathBuf::from(
+            "/opt/rde/share/applications/rde-files.desktop"
+        )));
+
+        let action_content = |dest: &str| {
+            actions
+                .iter()
+                .find(|action| action.dest == Path::new(dest))
+                .and_then(|action| action.contents.as_deref())
+                .unwrap()
+        };
+        assert!(
+            action_content("/opt/rde/share/wayland-sessions/rde.desktop")
+                .contains("Exec=\"/opt/rde/bin/rde-session\"")
+        );
+        assert!(
+            action_content("/opt/rde/share/applications/rde-files.desktop")
+                .contains("Exec=\"/opt/rde/bin/rde-files\" %U")
+        );
+        assert!(
+            action_content("/opt/rde/share/applications/rde-settings.desktop")
+                .contains("Exec=\"/opt/rde/bin/rde-settings\"")
+        );
+
+        let no_desktop = build_plan(repo.path(), bin_dir.path(), &paths, true, false).unwrap();
+        let dests: Vec<PathBuf> = no_desktop
+            .iter()
+            .map(|action| action.dest.clone())
+            .collect();
+        assert!(!dests.contains(&PathBuf::from("/opt/rde/bin/rde-session")));
+        assert!(!dests.contains(&PathBuf::from(
+            "/opt/rde/share/applications/rde-files.desktop"
+        )));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-files")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-polkit-agent")));
+
+        // Com rde-greeter presente e --greeter (dry_run), inclui sessão,
+        // config do compositor e /etc/greetd/config.toml.
+        fs::create_dir_all(repo.path().join("extra/greetd")).unwrap();
+        fs::write(
+            repo.path().join("extra/greetd/rde-greeter-session"),
+            "#!/bin/sh\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.path().join("extra/greetd/rde-greeter.toml"),
+            "default-bindings = false\n",
+        )
+        .unwrap();
+        fs::write(bin_dir.path().join("rde-greeter"), "bin").unwrap();
+
+        let greeter_plan = build_plan(repo.path(), bin_dir.path(), &paths, false, true).unwrap();
+        let greeter_dests: Vec<PathBuf> = greeter_plan.iter().map(|a| a.dest.clone()).collect();
+        assert!(greeter_dests.contains(&PathBuf::from("/opt/rde/bin/rde-greeter")));
+        assert!(greeter_dests.contains(&PathBuf::from("/opt/rde/bin/rde-greeter-session")));
+        assert!(greeter_dests.contains(&PathBuf::from("/etc/greetd/rde-greeter.toml")));
+        assert!(greeter_dests.contains(&PathBuf::from("/etc/greetd/config.toml")));
+        let greetd_cfg = greeter_plan
+            .iter()
+            .find(|a| a.dest == Path::new("/etc/greetd/config.toml"))
+            .and_then(|a| a.contents.as_deref())
+            .unwrap();
+        assert!(greetd_cfg.contains("/opt/rde/bin/rde-greeter-session"));
+        assert!(greetd_cfg.contains("user = \"greeter\""));
+    }
+
+    #[test]
+    fn quotes_desktop_exec_paths() {
+        assert_eq!(
+            desktop_quote("/opt/rde/bin/rde-files"),
+            "\"/opt/rde/bin/rde-files\""
+        );
+        assert_eq!(desktop_quote("/opt/My Apps/rde"), "\"/opt/My Apps/rde\"");
+        assert_eq!(desktop_quote("/opt/100%/rde"), "\"/opt/100%%/rde\"");
+        assert_eq!(desktop_quote("/opt/a\"b/rde"), "\"/opt/a\\\"b/rde\"");
+    }
+
+    #[test]
+    fn install_replaces_files_atomically_and_writes_generated_content() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src-bin");
+        fs::write(&src, b"novo").unwrap();
+        let dest = root.path().join("bin").join("rde");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::write(&dest, b"antigo").unwrap();
+        let desktop = root.path().join("apps/rde-files.desktop");
+        let paths = InstallPaths {
+            prefix: root.path().to_path_buf(),
+            bin: root.path().join("bin"),
+            applications: root.path().join("apps"),
+            wayland_sessions: root.path().join("sessions"),
+            mode: Mode::Custom,
+        };
+        let actions = vec![
+            Action {
+                src: src.clone(),
+                dest: dest.clone(),
+                mode: 0o755,
+                kind: "binário",
+                contents: None,
+            },
+            Action {
+                src: root.path().join("orig.desktop"),
+                dest: desktop.clone(),
+                mode: 0o644,
+                kind: "atalho de aplicativo",
+                contents: Some("[Desktop Entry]\nExec=\"/x/rde-files\" %U\n".to_string()),
+            },
+        ];
+        install(&actions, &paths, false).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"novo");
+        assert_eq!(
+            fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(&desktop).unwrap(),
+            "[Desktop Entry]\nExec=\"/x/rde-files\" %U\n"
+        );
+        assert_eq!(
+            fs::metadata(&desktop).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let left_over: Vec<_> = fs::read_dir(root.path().join("bin"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".rde-tmp-"))
+            .collect();
+        assert!(left_over.is_empty());
+    }
+
+    #[test]
+    fn dependency_report_reports_ok_and_missing_tools() {
+        let present = [
+            "pila",
+            "gio",
+            "lsblk",
+            "mount",
+            "umount",
+            "wipefs",
+            "sh",
+            "pkexec",
+            "mkfs.ext4",
+            "mkfs.btrfs",
+            "bsdtar",
+            "fusermount3",
+        ];
+        let has = |name: &str| present.contains(&name);
+        let report = dependency_report(&has);
+        let find = |prefix: &str| {
+            report
+                .iter()
+                .find(|(_, line)| line.contains(prefix))
+                .map(|(ok, line)| (*ok, line.clone()))
+                .unwrap()
+        };
+        assert!(find("Sessão Wayland").0);
+        assert!(find("bsdtar").0);
+        let formats = find("formatos de disco");
+        assert!(!formats.0);
+        assert!(formats.1.contains("dosfstools"));
+        assert!(formats.1.contains("disponíveis: Ext4, Btrfs"));
+    }
+}

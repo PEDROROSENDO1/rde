@@ -1,0 +1,41 @@
+//! Integração com o sistema e o compositor.
+//!
+//! Este crate não depende de `iced` nem de estado de UI: só lê `/sys`, conversa
+//! com o `nmcli`/`pila` e expõe streams de eventos. O shell consome esses
+//! eventos e os converte em mensagens da interface.
+
+pub mod account;
+pub mod appimage;
+pub mod archive;
+pub mod audio;
+pub mod battery;
+pub mod bluetooth;
+pub mod clock;
+pub mod cmd;
+pub mod defaults;
+pub mod monitors;
+pub mod network;
+pub mod outputs;
+pub mod power;
+pub mod process;
+pub mod session;
+pub mod status;
+pub mod storage;
+pub mod wallpaper;
+pub mod watch;
+pub mod windows;
+pub mod workspaces;
+
+pub use account::AccountState;
+pub use audio::{AudioDevice, AudioState};
+pub use battery::BatteryHistory;
+pub use bluetooth::{BluetoothDevice, BluetoothState};
+pub use defaults::{DefaultCandidate, DefaultRole, DefaultsState};
+pub use monitors::{Monitor, MonitorMode, MonitorSetting};
+pub use network::{NetworkConnection, NetworkDevice, NetworkOverview};
+pub use outputs::Output;
+pub use power::{PowerAction, PowerProfile, PowerState};
+pub use session::CompositorState;
+pub use status::{HardwareStatus, PowerCapabilities};
+pub use wallpaper::{DerivedWallpaper, InstalledWallpaper, MediaInfo, WallpaperKind};
+pub use workspaces::Workspace;

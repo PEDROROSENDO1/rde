@@ -1,0 +1,38 @@
+#!/bin/sh
+# ==============================================================================
+# Sessão do greeter do RocketDesktop para o greetd
+#
+# O greetd executa este script no VT configurado como usuário `greeter`.
+# Ele sobe o pila/rpila com configuração mínima e executa `rde-greeter`.
+# ==============================================================================
+set -eu
+
+PILA_BIN="${PILA_BIN:-}"
+if [ -z "$PILA_BIN" ]; then
+    if [ -x /usr/local/bin/pila ]; then
+        PILA_BIN=/usr/local/bin/pila
+    elif command -v pila >/dev/null 2>&1; then
+        PILA_BIN=$(command -v pila)
+    elif command -v rpila >/dev/null 2>&1; then
+        PILA_BIN=$(command -v rpila)
+    else
+        echo "[rde-greeter-session] compositor pila não encontrado" >&2
+        exit 1
+    fi
+fi
+
+GREETER_CONFIG="${RDE_GREETER_COMPOSITOR_CONFIG:-/etc/greetd/rde-greeter.toml}"
+GREETER_BIN="${RDE_GREETER_BIN:-rde-greeter}"
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="${TMPDIR:-/tmp}/rde-greeter-runtime-$(id -u)"
+    export XDG_RUNTIME_DIR
+    mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+fi
+
+HOME="$XDG_RUNTIME_DIR/rde-greeter"
+export HOME
+mkdir -p -m 0700 "$HOME"
+
+exec "$PILA_BIN" --config "$GREETER_CONFIG" \
+    -c "$GREETER_BIN; kill -TERM \"\$PPID\""

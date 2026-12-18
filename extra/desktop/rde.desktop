@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=RocketDesktop
+Comment=Sessão RocketDesktop sobre o compositor pila
+Exec=rde-session
+Type=Application
+DesktopNames=RocketDesktop
+Keywords=wayland;compositor;desktop;pila;rpila;

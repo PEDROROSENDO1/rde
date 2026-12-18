@@ -1,0 +1,393 @@
+//! Estado da dock: itens derivados, animações, arrasto e auto-hide.
+
+use crate::system;
+use crate::ui::{DockItem, DragState, SpringValue};
+use iced::Point;
+use smallvec::SmallVec;
+
+use super::layer::dock_layer_settings;
+use std::time::Instant;
+
+pub struct DockState {
+    pub items: SmallVec<[DockItem; 16]>,
+    pub hover_anims: SmallVec<[SpringValue; 16]>,
+    pub drag: Option<DragState>,
+    pub drag_pointer: Option<Point>,
+    pub last_anim_tick: Instant,
+    pub last_outputs: Vec<system::outputs::Output>,
+    pub active_workspace: Option<u32>,
+    pub autohide: bool,
+    pub hovered: bool,
+    pub hide_pending: bool,
+    pub hide_at: Instant,
+    pub input_full: bool,
+    pub io_ready: bool,
+}
+
+impl Default for DockState {
+    fn default() -> Self {
+        Self {
+            items: SmallVec::new(),
+            hover_anims: SmallVec::new(),
+            drag: None,
+            drag_pointer: None,
+            last_anim_tick: Instant::now(),
+            last_outputs: Vec::new(),
+            active_workspace: None,
+            autohide: false,
+            hovered: false,
+            hide_pending: false,
+            hide_at: Instant::now(),
+            input_full: true,
+            io_ready: false,
+        }
+    }
+}
+
+/// Retângulo ocupado pela dock no monitor focado.
+#[derive(Debug, Clone, Copy)]
+struct DockRect {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+}
+
+/// Decide se uma janela cobre a área da dock no workspace/monitor ativos.
+fn window_covers_dock(
+    window: &system::windows::WindowInfo,
+    output: &system::outputs::Output,
+    active_workspace: Option<u32>,
+    area: DockRect,
+) -> bool {
+    if window.minimized {
+        return false;
+    }
+    if !window.all_workspaces
+        && let Some(active) = active_workspace
+        && window
+            .workspace
+            .is_some_and(|workspace| workspace != active)
+    {
+        return false;
+    }
+    if let Some(name) = &window.output
+        && !name.is_empty()
+        && name != &output.name
+    {
+        return false;
+    }
+
+    let left = window.x as f32;
+    let top = window.y as f32;
+    let right = left + window.width as f32;
+    let bottom = top + window.height as f32;
+    right > area.left && left < area.right && bottom > area.top && top < area.bottom
+}
+
+use super::*;
+
+impl Shell {
+    /// Commita um arrasto: clique vira lançamento; soltar em outro slot
+    /// reordena/fixa; soltar na grade sem movimento abre o app.
+    pub(super) fn finish_drag(&mut self) -> Task<Message> {
+        let Some(drag) = self.dock.drag.take() else {
+            return Task::none();
+        };
+        self.dock.drag_pointer = None;
+
+        // Sem movimento é clique: abre/foca o app (não relança um que já roda).
+        if !drag.moved {
+            return self.activate_app(&drag.id);
+        }
+
+        // Soltar sobre a dock usa a posição de inserção (0..=n) calculada pelo
+        // ponteiro; soltar fora (over = None) cancela.
+        if let Some(target) = drag.over {
+            self.place_in_dock(&drag.id, target);
+            self.rebuild_dock();
+            return self.save_config_async();
+        }
+
+        Task::none()
+    }
+
+    /// Move/fixa `id` na posição de inserção `target` da dock (0..=n, vinda do
+    /// ponteiro). Índices depois dos fixados (apps apenas em execução) viram o
+    /// fim da lista de fixados.
+    pub(super) fn place_in_dock(&mut self, id: &str, target: usize) {
+        let existing = self
+            .config
+            .pinned_apps
+            .iter()
+            .position(|pinned| pinned.eq_ignore_ascii_case(id));
+
+        let mut target = target;
+        if let Some(old) = existing {
+            self.config.pinned_apps.remove(old);
+            if old < target {
+                target -= 1;
+            }
+        }
+
+        let pinned_len = self.config.pinned_apps.len();
+        let index = target.min(pinned_len);
+        self.config.pinned_apps.insert(index, id.to_string());
+        tracing::info!(app = %id, index, "app fixado/reordenado na dock");
+    }
+
+    /// Passo da animação da dock: avança as molas de hover e, a cada 250 ms,
+    /// dispara em segundo plano a consulta ao compositor para saber se o app
+    /// lançado já abriu uma janela.
+    pub(super) fn tick_dock_animation(&mut self) -> Task<Message> {
+        let now = Instant::now();
+        let dt = now
+            .duration_since(self.dock.last_anim_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.033);
+        self.dock.last_anim_tick = now;
+
+        for spring in &mut self.dock.hover_anims {
+            spring.step(dt, DOCK_SPRING_STIFFNESS, DOCK_SPRING_DAMPING);
+        }
+
+        if self.apps.launching.is_empty()
+            || self.apps.windows_polling
+            || now.duration_since(self.apps.last_launch_poll).as_millis() < 100
+        {
+            return Task::none();
+        }
+        self.apps.last_launch_poll = now;
+        self.apps.windows_polling = true;
+
+        Task::perform(async { system::windows::list() }, Message::WindowsSnapshot)
+    }
+
+    /// Decide se a dock deve se esconder: só em layer-shell, e quando alguma
+    /// janela visível do workspace ativo cobre o retângulo que a pílula ocupa
+    /// no monitor focado.
+    pub(super) fn update_dock_autohide(&mut self) {
+        if !self.layer_shell {
+            self.dock.autohide = false;
+            return;
+        }
+        let Some(output) = self
+            .dock
+            .last_outputs
+            .iter()
+            .find(|output| output.focused)
+            .or_else(|| self.dock.last_outputs.first())
+        else {
+            self.dock.autohide = false;
+            return;
+        };
+
+        let metrics = ui::dock::DockMetrics::new(self.config.dock.icon_size);
+        let width = metrics.dock_width(self.dock.items.len());
+        let height = metrics.layer_height(self.config.dock.margin);
+        let dock_left = output.x as f32 + (output.width as f32 - width) / 2.0;
+        let dock_right = dock_left + width;
+        let output_bottom = output.y as f32 + output.height as f32;
+        let dock_top = output_bottom - height;
+
+        let active_workspace = self.dock.active_workspace;
+        let area = DockRect {
+            left: dock_left,
+            right: dock_right,
+            top: dock_top,
+            bottom: output_bottom,
+        };
+        self.dock.autohide = self
+            .apps
+            .last_windows
+            .iter()
+            .any(|window| window_covers_dock(window, output, active_workspace, area));
+    }
+
+    /// Leva o tween de revelação da dock para o alvo atual (visível enquanto o
+    /// ponteiro está nela, um menu da dock está aberto ou a dock não precisa
+    /// se esconder).
+    pub(super) fn sync_dock_reveal(&mut self) {
+        let hide = self.layer_shell
+            && self.dock.autohide
+            && !self.dock.hovered
+            && !self.dock.hide_pending
+            && self.dock.drag.is_none()
+            && self.overlays.dock_menu().is_none()
+            // A dock standalone fica coberta pelo Launchpad; mantenha-a pronta
+            // para aparecer quando ele fechar.
+            && !self.launcher.open;
+        self.animations
+            .dock_reveal
+            .set_target(if hide { 0.0 } else { 1.0 }, Instant::now());
+    }
+
+    /// Recalcula apenas o que a dock/headerbar derivam do estado. Chamado
+    /// quando catálogo, configuração, apps em execução ou foco mudam — nunca
+    /// no caminho de `view`.
+    pub(super) fn rebuild_dock(&mut self) {
+        self.apps.focused_name = self
+            .apps
+            .focused_app
+            .as_deref()
+            .map(|id| self.apps.name_for(id));
+
+        self.dock.items = self.apps.dock_items(&self.config);
+
+        // Uma mola por item + o launcher no fim.
+        self.dock
+            .hover_anims
+            .resize_with(self.dock.items.len() + 1, || SpringValue::new(0.0));
+
+        self.rebuild_launcher_results();
+
+        // A largura da dock mudou: pode deixar de caber (ou passar a caber)
+        // atrás de uma janela.
+        self.update_dock_autohide();
+        self.sync_dock_reveal();
+    }
+
+    /// Cria a superfície da dock ancorada na base. Só no modo layer-shell.
+    pub(super) fn create_dock_task(&mut self) -> Task<Message> {
+        if !self.layer_shell {
+            return Task::none();
+        }
+        let id = window::Id::unique();
+        self.layer.windows.insert(id, WindowKind::Dock);
+        self.dock.io_ready = false;
+        self.layer.applied_dock_height =
+            Some(ui::dock::layer_height(&self.config.dock).ceil() as u32);
+        Task::done(Message::NewLayerShell {
+            settings: dock_layer_settings(&self.config),
+            id,
+        })
+    }
+
+    pub(super) fn dock_view(&self, reveal: f32, interactive: bool) -> DockView<'_> {
+        DockView {
+            items: &self.dock.items,
+            config: &self.config.dock,
+            launcher_open: self.launcher.open,
+            hover_anims: &self.dock.hover_anims,
+            launching: &self.apps.launching,
+            drag: self.dock.drag.as_ref(),
+            reveal,
+            interactive,
+            layer_shell: self.layer_shell,
+        }
+    }
+}
+
+impl Shell {
+    /// Handler do grupo `dock`: recebe apenas as mensagens roteadas por
+    /// [`Message::group`](crate::ui::Message::group).
+    pub(super) fn handle_dock(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::DockEnter => {
+                self.dock.hovered = true;
+                self.dock.hide_pending = false;
+                self.sync_dock_reveal();
+            }
+            Message::DockLeave => {
+                self.dock.hovered = false;
+                // Esconde com um atraso curto: encostar/sair da borda não pode
+                // fazer a dock subir e descer em loop.
+                if self.layer_shell
+                    && self.dock.autohide
+                    && self.dock.drag.is_none()
+                    && self.overlays.dock_menu().is_none()
+                    && !self.launcher.open
+                {
+                    self.dock.hide_pending = true;
+                    self.dock.hide_at = Instant::now() + Duration::from_millis(260);
+                } else {
+                    self.sync_dock_reveal();
+                }
+            }
+            Message::DockHideTick => {
+                if !self.dock.hide_pending {
+                    return Task::none();
+                }
+                if self.dock.hovered || !self.dock.autohide {
+                    self.dock.hide_pending = false;
+                } else if Instant::now() >= self.dock.hide_at {
+                    self.dock.hide_pending = false;
+                    self.sync_dock_reveal();
+                }
+            }
+            Message::DockHover(index) => {
+                for (slot, spring) in self.dock.hover_anims.iter_mut().enumerate() {
+                    let target = match index {
+                        Some(hovered) if slot == hovered => 1.0,
+                        Some(hovered) if slot.abs_diff(hovered) == 1 => 0.32,
+                        _ => 0.0,
+                    };
+                    spring.set_target(target);
+                }
+
+                // Ao entrar num slot, usa o índice dele como alvo provisório
+                // (o `DockDrop` refina pela posição exata dentro da pílula).
+                let count = self.dock.items.len();
+                if let Some(drag) = &mut self.dock.drag
+                    && let Some(slot) = index
+                {
+                    let target = slot.min(count);
+                    drag.over = Some(target);
+                    let different = match drag.source {
+                        DragSource::Launcher => true,
+                        DragSource::Dock(origin) => !(target == origin || target == origin + 1),
+                    };
+                    // Sticky: voltar ao ponto de origem não transforma um
+                    // arrasto em clique (evita abrir o app ao cancelar).
+                    if different {
+                        drag.moved = true;
+                    }
+                }
+                self.dock.last_anim_tick = Instant::now();
+            }
+            Message::DockDrop(index) => {
+                let count = self.dock.items.len();
+                let target = index.min(count);
+                if let Some(drag) = &mut self.dock.drag {
+                    drag.over = Some(target);
+                    let different = match drag.source {
+                        DragSource::Launcher => true,
+                        DragSource::Dock(origin) => !(target == origin || target == origin + 1),
+                    };
+                    if different {
+                        drag.moved = true;
+                    }
+                }
+            }
+            Message::DockDropEnd => {
+                if let Some(drag) = &mut self.dock.drag {
+                    drag.over = None;
+                }
+            }
+            Message::DragPointer(position) => {
+                if self.dock.drag.is_some() {
+                    self.dock.drag_pointer = Some(position);
+                }
+            }
+            Message::DragStart { id, source } => {
+                let over = match source {
+                    DragSource::Dock(index) => Some(index),
+                    DragSource::Launcher => None,
+                };
+                self.dock.drag = Some(DragState {
+                    id,
+                    source,
+                    over,
+                    moved: false,
+                });
+                self.dock.drag_pointer = None;
+            }
+            Message::DragEnd => {
+                return self.finish_drag();
+            }
+            Message::DockTick => return self.tick_dock_animation(),
+            _ => {}
+        }
+        Task::none()
+    }
+}

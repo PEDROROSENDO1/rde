@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# RocketDesktop session launcher
+#
+# Starts the pila/rpila compositor and lets it launch the RDE shell. Starting
+# the shell before the Wayland socket exists makes iced_layershell fail with
+# "NoCompositor", so the compositor owns the launch with `-c rde`.
+# ==============================================================================
+set -euo pipefail
+
+export XDG_CURRENT_DESKTOP="RocketDesktop"
+export XDG_SESSION_DESKTOP="RocketDesktop"
+export XDG_SESSION_TYPE="wayland"
+
+# Native Wayland toolkit backends.
+export GDK_BACKEND="wayland,x11,*"
+export QT_QPA_PLATFORM="wayland;xcb"
+export SDL_VIDEODRIVER="wayland"
+export CLUTTER_BACKEND="wayland"
+export MOZ_ENABLE_WAYLAND=1
+export ELECTRON_OZONE_PLATFORM_HINT="auto"
+
+# greetd/PAM normally provides this. Keep a private fallback so pila can always
+# create its Wayland socket.
+if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="${TMPDIR:-/tmp}/rde-runtime-$(id -u)"
+    export XDG_RUNTIME_DIR
+    mkdir -p -m 0700 "$XDG_RUNTIME_DIR"
+fi
+
+# greetd provides the systemd user bus socket but not necessarily
+# DBUS_SESSION_BUS_ADDRESS.
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+    if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    elif command -v dbus-run-session >/dev/null 2>&1; then
+        exec dbus-run-session -- "$0" "$@"
+    fi
+fi
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rde"
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+SESSION_LOG="$STATE_DIR/session.log"
+[ -f "$SESSION_LOG" ] && mv -f "$SESSION_LOG" "$SESSION_LOG.old"
+exec >>"$SESSION_LOG" 2>&1
+printf '=== %s rde-session ===\n' "$(date -Is)"
+printf 'user=%s uid=%s session=%s seat=%s vt=%s runtime=%s\n' \
+    "$(id -un)" "$(id -u)" "${XDG_SESSION_ID:-?}" "${XDG_SEAT:-?}" \
+    "${XDG_VTNR:-?}" "$XDG_RUNTIME_DIR"
+
+COMPOSITOR_BIN=""
+if [ -x /usr/local/bin/pila ]; then
+    COMPOSITOR_BIN=/usr/local/bin/pila
+elif command -v pila >/dev/null 2>&1; then
+    COMPOSITOR_BIN=$(command -v pila)
+elif command -v rpila >/dev/null 2>&1; then
+    COMPOSITOR_BIN=$(command -v rpila)
+else
+    echo "[ERRO] Compositor 'pila' não encontrado." >&2
+    exit 1
+fi
+
+exec "$COMPOSITOR_BIN" -c rde

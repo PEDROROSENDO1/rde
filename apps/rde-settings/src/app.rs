@@ -1,0 +1,1581 @@
+//! Estado e atualização do aplicativo de Configurações.
+//!
+//! A UI altera `RdeConfig` (e, ao trocar o modo do tema, os tokens em
+//! `theme.ron`), além de comandar monitores (wlr-output-management), áudio
+//! (pactl/PipeWire) e papel de parede (cópia do original + cache por
+//! resolução). O shell observa `~/.config/rocket/rde` via `notify` e aplica
+//! as mudanças na hora; as gravações rodam em `Task`, fora da thread da UI,
+//! preservando os apps fixados que o shell tenha alterado nesse meio-tempo.
+
+use crate::view;
+use iced::{Size, Task, window};
+use rde_core::{
+    GreeterConfig, RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ThemeMode, ThemeTokens, WallpaperConfig,
+    WallpaperFit, config_path, greeter_config_path,
+};
+use rde_platform::{
+    AccountState, AudioState, BluetoothState, DefaultRole, DefaultsState, MediaInfo, Monitor,
+    MonitorSetting, NetworkOverview, PowerAction, PowerProfile, PowerState,
+    account as account_platform, audio, bluetooth, defaults, monitors, network as network_platform,
+    power, wallpaper,
+};
+use rde_ui::RdeTheme;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    // Personalização do desktop e da sessão.
+    Appearance,
+    Wallpaper,
+    Greeter,
+    // Conectividade.
+    Network,
+    Bluetooth,
+    // Dispositivos e hardware.
+    Monitors,
+    Audio,
+    Power,
+    // Sistema e conta.
+    DefaultApps,
+    Account,
+    About,
+}
+
+impl Section {
+    /// Grupos exibidos na barra lateral, na ordem em que aparecem.
+    pub(crate) const GROUPS: [(&'static str, &'static [Self]); 4] = [
+        ("Rede e conectividade", &[Self::Network, Self::Bluetooth]),
+        (
+            "Personalização",
+            &[Self::Appearance, Self::Wallpaper, Self::Greeter],
+        ),
+        ("Dispositivos", &[Self::Monitors, Self::Audio, Self::Power]),
+        ("Sistema", &[Self::DefaultApps, Self::Account, Self::About]),
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Aparência",
+            Self::Wallpaper => "Papel de parede",
+            Self::Monitors => "Monitores",
+            Self::Audio => "Áudio",
+            Self::Power => "Energia",
+            Self::Network => "Rede e Wi-Fi",
+            Self::Bluetooth => "Bluetooth",
+            Self::DefaultApps => "Aplicativos padrão",
+            Self::Account => "Conta e usuário",
+            Self::Greeter => "Tela de login",
+            Self::About => "Sobre",
+        }
+    }
+
+    pub(crate) fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "Tema, dock e barra superior",
+            Self::Wallpaper => "Imagens, GIFs, AVIF e vídeos no desktop",
+            Self::Monitors => "Resolução, taxa de atualização e monitores",
+            Self::Audio => "Saída, entrada, volume e dispositivos de som",
+            Self::Power => "Bateria, brilho, perfil de energia e ações de sessão",
+            Self::Network => "Cabo, Wi-Fi, conexões salvas e redes disponíveis",
+            Self::Bluetooth => "Adaptador, dispositivos pareados e conexões",
+            Self::DefaultApps => "Associações padrão para links e tipos de arquivo",
+            Self::Account => "Nome, senha, grupos e informações do usuário",
+            Self::Greeter => "Imagem de fundo, relógio e estilo do login",
+            Self::About => "Informações e arquivos de configuração",
+        }
+    }
+}
+
+/// Abas internas da seção Aparência.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AppearanceTab {
+    Theme,
+    Dock,
+    TopBar,
+}
+
+impl AppearanceTab {
+    pub(crate) const ALL: [Self; 3] = [Self::Theme, Self::Dock, Self::TopBar];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Theme => "Tema",
+            Self::Dock => "Dock",
+            Self::TopBar => "Barra superior",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MonitorDraft {
+    pub enabled: bool,
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+}
+
+impl MonitorDraft {
+    fn from_monitor(monitor: &Monitor) -> Self {
+        let (width, height, refresh_mhz) = monitor
+            .current_mode
+            .or_else(|| {
+                monitor
+                    .modes
+                    .iter()
+                    .find(|mode| mode.preferred)
+                    .map(|mode| (mode.width, mode.height, mode.refresh_mhz))
+            })
+            .or_else(|| {
+                monitor
+                    .modes
+                    .first()
+                    .map(|mode| (mode.width, mode.height, mode.refresh_mhz))
+            })
+            .unwrap_or((640, 480, 60_000));
+        Self {
+            enabled: monitor.enabled,
+            width,
+            height,
+            refresh_mhz,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WallpaperApplyResult {
+    pub source: String,
+    pub original_name: String,
+    pub info: MediaInfo,
+    pub sizes: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum BluetoothCommand {
+    TogglePower(bool),
+    SetDiscoverable(bool),
+    SetPairable(bool),
+    Scan,
+    Pair(String),
+    Connect(String),
+    Disconnect(String),
+    SetTrusted(String, bool),
+    Remove(String),
+}
+
+impl BluetoothCommand {
+    pub(crate) fn busy_label(&self) -> &'static str {
+        match self {
+            Self::TogglePower(_) => "Alterando o adaptador Bluetooth…",
+            Self::SetDiscoverable(_) | Self::SetPairable(_) => "Atualizando o adaptador Bluetooth…",
+            Self::Scan => "Procurando dispositivos Bluetooth próximos…",
+            Self::Pair(_) => "Pareando dispositivo…",
+            Self::Connect(_) => "Conectando dispositivo…",
+            Self::Disconnect(_) => "Desconectando dispositivo…",
+            Self::SetTrusted(..) => "Atualizando confiança do dispositivo…",
+            Self::Remove(_) => "Removendo dispositivo…",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    SelectSection(Section),
+    SelectAppearanceTab(AppearanceTab),
+    SetThemeMode(ThemeMode),
+
+    DockIconSize(u8),
+    DockMargin(u8),
+    TopBarHeight(u8),
+    ToggleDockMagnify,
+    ToggleDockIndicators,
+    ToggleShowClock,
+    ToggleShowSeconds,
+    ToggleShowBattery,
+    ToggleShowVolume,
+    ToggleShowNetwork,
+
+    WallpaperPathChanged(String),
+    ApplyWallpaper,
+    WallpaperApplied(Result<WallpaperApplyResult, String>),
+    ClearWallpaper,
+    SetWallpaperFit(WallpaperFit),
+    WallpaperDaemon(Result<(), String>),
+
+    RefreshMonitors,
+    MonitorsLoaded(Result<Vec<Monitor>, String>),
+    ToggleMonitorEnabled(usize),
+    SetMonitorResolution {
+        index: usize,
+        width: i32,
+        height: i32,
+    },
+    SetMonitorRefresh {
+        index: usize,
+        refresh_mhz: i32,
+    },
+    ApplyMonitors,
+    MonitorsApplied(Result<(), String>),
+
+    RefreshAudio,
+    AudioLoaded(Result<AudioState, String>),
+    SelectOutput(String),
+    SelectInput(String),
+    OutputVolumeSet(u8),
+    OutputVolumeApply,
+    ToggleOutputMute,
+    InputVolumeSet(u8),
+    InputVolumeApply,
+    ToggleInputMute,
+    AudioActionDone(Result<(), String>),
+
+    RefreshPower,
+    PowerLoaded(PowerState),
+    PowerBrightnessSet(u8),
+    PowerBrightnessApply,
+    SetPowerProfile(PowerProfile),
+    PowerActionRequested(PowerAction),
+    ConfirmPowerAction,
+    CancelPowerAction,
+    PowerActionDone(Result<String, String>),
+
+    RefreshNetwork,
+    NetworkLoaded(NetworkOverview),
+    NetworkScan,
+    NetworkToggleWifi(bool),
+    SelectWifiNetwork(String),
+    WifiPasswordChanged(String),
+    CancelWifiSelection,
+    ConnectWifi,
+    DisconnectWifi,
+    DisconnectNetworkDevice(String),
+    ActivateConnection(String),
+    DeactivateConnection(String),
+    ForgetConnectionRequested(String),
+    ConfirmForgetConnection,
+    CancelForgetConnection,
+    NetworkActionDone(Result<NetworkOverview, String>),
+
+    RefreshBluetooth,
+    BluetoothLoaded(BluetoothState),
+    BluetoothRun(BluetoothCommand),
+    BluetoothRemoveRequested(String),
+    ConfirmBluetoothRemove,
+    CancelBluetoothRemove,
+    BluetoothActionDone(Result<BluetoothState, String>),
+
+    RefreshDefaults,
+    DefaultsLoaded(DefaultsState),
+    SetDefaultApp(DefaultRole, String),
+    ClearDefaultApp(DefaultRole),
+    DefaultsActionDone(Result<DefaultsState, String>),
+
+    RefreshAccount,
+    AccountLoaded(AccountState),
+    AccountNameChanged(String),
+    SaveAccountName,
+    AccountNewPasswordChanged(String),
+    AccountConfirmPasswordChanged(String),
+    SaveAccountPassword,
+    AccountNameSaved(Result<AccountState, String>),
+    AccountPasswordSaved(Result<(), String>),
+
+    GreeterBackgroundChanged(String),
+    ClearGreeterBackground,
+    GreeterBackgroundDim(u8),
+    GreeterInputRadius(u8),
+    ToggleGreeterClock,
+    SetGreeterThemeMode(ThemeMode),
+    PreviewGreeter,
+    SyncGreeterToSystem,
+    GreeterSynced(Result<String, String>),
+
+    /// Soltou um slider: persiste o valor que vinha sendo ajustado.
+    Commit,
+    Saved(Result<(), String>),
+}
+
+pub(crate) struct SettingsApp {
+    pub(crate) config: RdeConfig,
+    pub(crate) greeter: GreeterConfig,
+    pub(crate) greeter_bg_input: String,
+    pub(crate) greeter_sync_status: Option<(bool, String)>,
+    pub(crate) theme: RdeTheme,
+    pub(crate) section: Section,
+    pub(crate) appearance_tab: AppearanceTab,
+    /// Revisão monotônica das gravações assíncronas (evita gravação antiga
+    /// sobrescrever uma mais recente).
+    revision: u64,
+    /// Há um slider sendo arrastado com valor ainda não persistido.
+    draft: bool,
+    pub(crate) save_error: Option<String>,
+
+    pub(crate) wallpaper_input: String,
+    pub(crate) wallpaper_info: Option<MediaInfo>,
+    pub(crate) wallpaper_busy: bool,
+    pub(crate) wallpaper_status: Option<(bool, String)>,
+
+    pub(crate) monitors: Vec<Monitor>,
+    pub(crate) monitor_drafts: Vec<MonitorDraft>,
+    pub(crate) monitors_loaded: bool,
+    pub(crate) monitors_busy: bool,
+    pub(crate) monitors_status: Option<(bool, String)>,
+
+    pub(crate) audio: Option<AudioState>,
+    pub(crate) audio_output_volume: u8,
+    pub(crate) audio_output_muted: bool,
+    pub(crate) audio_input_volume: u8,
+    pub(crate) audio_input_muted: bool,
+    pub(crate) audio_status: Option<(bool, String)>,
+
+    pub(crate) power: Option<PowerState>,
+    pub(crate) power_brightness: u8,
+    pub(crate) power_busy: bool,
+    pub(crate) power_confirm: Option<PowerAction>,
+    pub(crate) power_status: Option<(bool, String)>,
+
+    pub(crate) network: Option<NetworkOverview>,
+    pub(crate) network_busy: bool,
+    pub(crate) network_status: Option<(bool, String)>,
+    pub(crate) network_selected_ssid: Option<String>,
+    pub(crate) network_password: String,
+    pub(crate) network_confirm_forget: Option<String>,
+
+    pub(crate) bluetooth: Option<BluetoothState>,
+    pub(crate) bluetooth_busy: bool,
+    pub(crate) bluetooth_status: Option<(bool, String)>,
+    pub(crate) bluetooth_confirm_remove: Option<String>,
+
+    pub(crate) defaults: Option<DefaultsState>,
+    pub(crate) defaults_busy: bool,
+    pub(crate) defaults_status: Option<(bool, String)>,
+
+    pub(crate) account: Option<AccountState>,
+    pub(crate) account_name_input: String,
+    pub(crate) account_password: String,
+    pub(crate) account_password_confirm: String,
+    pub(crate) account_busy: bool,
+    pub(crate) account_status: Option<(bool, String)>,
+}
+
+impl SettingsApp {
+    pub(crate) fn boot() -> (Self, Task<Message>) {
+        let config = RdeConfig::load();
+        let greeter = GreeterConfig::load_user();
+        let greeter_bg_input = greeter.background_image.clone().unwrap_or_default();
+        let theme = RdeTheme::from_tokens(ThemeTokens::load_for(config.theme_mode));
+        let wallpaper_info = config
+            .wallpaper
+            .source
+            .as_deref()
+            .and_then(|source| wallpaper::probe(Path::new(source)).ok());
+        let tasks = Task::batch([
+            Task::perform(async { monitors::list() }, Message::MonitorsLoaded),
+            Task::perform(
+                async {
+                    audio::snapshot().ok_or_else(|| {
+                        "pactl não encontrado (instale pipewire-pulse ou pulseaudio)".to_string()
+                    })
+                },
+                Message::AudioLoaded,
+            ),
+        ]);
+        (
+            Self {
+                config,
+                greeter,
+                greeter_bg_input,
+                greeter_sync_status: None,
+                theme,
+                section: Section::Appearance,
+                appearance_tab: AppearanceTab::Theme,
+                revision: 0,
+                draft: false,
+                save_error: None,
+                wallpaper_input: String::new(),
+                wallpaper_info,
+                wallpaper_busy: false,
+                wallpaper_status: None,
+                monitors: Vec::new(),
+                monitor_drafts: Vec::new(),
+                monitors_loaded: false,
+                monitors_busy: false,
+                monitors_status: None,
+                audio: None,
+                audio_output_volume: 100,
+                audio_output_muted: false,
+                audio_input_volume: 80,
+                audio_input_muted: false,
+                audio_status: None,
+                power: None,
+                power_brightness: 80,
+                power_busy: false,
+                power_confirm: None,
+                power_status: None,
+                network: None,
+                network_busy: false,
+                network_status: None,
+                network_selected_ssid: None,
+                network_password: String::new(),
+                network_confirm_forget: None,
+                bluetooth: None,
+                bluetooth_busy: false,
+                bluetooth_status: None,
+                bluetooth_confirm_remove: None,
+                defaults: None,
+                defaults_busy: false,
+                defaults_status: None,
+                account: None,
+                account_name_input: String::new(),
+                account_password: String::new(),
+                account_password_confirm: String::new(),
+                account_busy: false,
+                account_status: None,
+            },
+            tasks,
+        )
+    }
+
+    pub(crate) fn current_output_name(&self) -> Option<String> {
+        let state = self.audio.as_ref()?;
+        state
+            .default_output
+            .clone()
+            .or_else(|| state.outputs.first().map(|device| device.name.clone()))
+    }
+
+    pub(crate) fn current_input_name(&self) -> Option<String> {
+        let state = self.audio.as_ref()?;
+        state
+            .default_input
+            .clone()
+            .or_else(|| state.inputs.first().map(|device| device.name.clone()))
+    }
+
+    pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::SelectSection(section) => {
+                self.section = section;
+                match section {
+                    Section::Monitors if !self.monitors_loaded => {
+                        return Task::perform(async { monitors::list() }, Message::MonitorsLoaded);
+                    }
+                    Section::Audio if self.audio.is_none() => {
+                        return Task::perform(
+                            async {
+                                audio::snapshot().ok_or_else(|| {
+                                    "pactl não encontrado (instale pipewire-pulse ou pulseaudio)"
+                                        .to_string()
+                                })
+                            },
+                            Message::AudioLoaded,
+                        );
+                    }
+                    Section::Power if self.power.is_none() => {
+                        return Task::perform(async { power::snapshot() }, Message::PowerLoaded);
+                    }
+                    Section::Network if self.network.is_none() => {
+                        return Task::perform(
+                            async { network_platform::overview() },
+                            Message::NetworkLoaded,
+                        );
+                    }
+                    Section::Bluetooth if self.bluetooth.is_none() => {
+                        return Task::perform(
+                            async { bluetooth::snapshot() },
+                            Message::BluetoothLoaded,
+                        );
+                    }
+                    Section::DefaultApps if self.defaults.is_none() => {
+                        return Task::perform(
+                            async { defaults::snapshot() },
+                            Message::DefaultsLoaded,
+                        );
+                    }
+                    Section::Account if self.account.is_none() => {
+                        return Task::perform(
+                            async { account_platform::snapshot() },
+                            Message::AccountLoaded,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Message::SelectAppearanceTab(tab) => {
+                self.appearance_tab = tab;
+            }
+            Message::SetThemeMode(mode) => {
+                if self.config.theme_mode != mode {
+                    self.config.theme_mode = mode;
+                    // Mesma regra do shell: o arquivo `theme.ron` tem
+                    // precedência quando foi personalizado; se ainda for o
+                    // tema embutido do outro modo, ele acompanha `theme_mode`.
+                    self.theme = RdeTheme::from_tokens(ThemeTokens::load_for(mode));
+                    return self.persist();
+                }
+            }
+            Message::DockIconSize(size) => {
+                self.config.dock.icon_size = f32::from(size.clamp(36, 54));
+                self.draft = true;
+            }
+            Message::DockMargin(margin) => {
+                self.config.dock.margin = f32::from(margin.min(64));
+                self.draft = true;
+            }
+            Message::TopBarHeight(height) => {
+                self.config.top_bar.height = f32::from(height.clamp(24, 64));
+                self.draft = true;
+            }
+            Message::ToggleDockMagnify => {
+                self.config.dock.magnify = !self.config.dock.magnify;
+                return self.persist();
+            }
+            Message::ToggleDockIndicators => {
+                self.config.dock.show_running_indicators =
+                    !self.config.dock.show_running_indicators;
+                return self.persist();
+            }
+            Message::ToggleShowClock => {
+                self.config.top_bar.show_clock = !self.config.top_bar.show_clock;
+                return self.persist();
+            }
+            Message::ToggleShowSeconds => {
+                self.config.top_bar.show_seconds = !self.config.top_bar.show_seconds;
+                return self.persist();
+            }
+            Message::ToggleShowBattery => {
+                self.config.top_bar.show_battery = !self.config.top_bar.show_battery;
+                return self.persist();
+            }
+            Message::ToggleShowVolume => {
+                self.config.top_bar.show_volume = !self.config.top_bar.show_volume;
+                return self.persist();
+            }
+            Message::ToggleShowNetwork => {
+                self.config.top_bar.show_network = !self.config.top_bar.show_network;
+                return self.persist();
+            }
+
+            // -- Papel de parede -------------------------------------------
+            Message::WallpaperPathChanged(path) => {
+                self.wallpaper_input = path;
+                self.wallpaper_status = None;
+            }
+            Message::ApplyWallpaper => {
+                if self.wallpaper_busy {
+                    return Task::none();
+                }
+                let input = self.wallpaper_input.trim().to_string();
+                if input.is_empty() {
+                    self.wallpaper_status =
+                        Some((false, "Informe o caminho de uma imagem ou vídeo.".into()));
+                    return Task::none();
+                }
+                let fit = self.config.wallpaper.fit;
+                self.wallpaper_busy = true;
+                self.wallpaper_status = Some((true, "Processando e ajustando à tela…".into()));
+                return Task::perform(install_wallpaper(input, fit), Message::WallpaperApplied);
+            }
+            Message::WallpaperApplied(result) => {
+                self.wallpaper_busy = false;
+                match result {
+                    Ok(result) => {
+                        self.config.wallpaper.source = Some(result.source);
+                        self.config.wallpaper.original_name = Some(result.original_name.clone());
+                        self.wallpaper_info = Some(result.info.clone());
+                        self.wallpaper_input.clear();
+                        let sizes = if result.sizes.is_empty() {
+                            "sem monitores detectados (será ajustado ao abrir a sessão)".to_string()
+                        } else {
+                            result
+                                .sizes
+                                .iter()
+                                .map(|(w, h)| format!("{w}×{h}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        self.wallpaper_status = Some((
+                            true,
+                            format!(
+                                "{} aplicado e original guardado (versões: {sizes}).",
+                                result.info.kind.label()
+                            ),
+                        ));
+                        let save = self.persist();
+                        let restart = Task::perform(
+                            async { wallpaper::restart_daemon() },
+                            Message::WallpaperDaemon,
+                        );
+                        return save.chain(restart);
+                    }
+                    Err(err) => {
+                        self.wallpaper_status = Some((false, err));
+                    }
+                }
+            }
+            Message::ClearWallpaper => {
+                self.config.wallpaper = WallpaperConfig::default();
+                self.wallpaper_info = None;
+                self.wallpaper_input.clear();
+                self.wallpaper_busy = false;
+                self.wallpaper_status = Some((
+                    true,
+                    "Papel de parede personalizado removido. O fundo padrão do Pila volta no próximo login."
+                        .into(),
+                ));
+                let save = self.persist();
+                let stop = Task::perform(
+                    async {
+                        wallpaper::stop_daemon();
+                        Ok(())
+                    },
+                    Message::WallpaperDaemon,
+                );
+                return save.chain(stop);
+            }
+            Message::SetWallpaperFit(fit) => {
+                if self.config.wallpaper.fit != fit {
+                    self.config.wallpaper.fit = fit;
+                    self.wallpaper_status = Some((true, "Ajuste atualizado.".into()));
+                    let source = self.config.wallpaper.source.clone();
+                    let save = self.persist();
+                    let regenerate = Task::perform(
+                        async move {
+                            if let Some(source) = source {
+                                wallpaper::prepare_for_screens(Path::new(&source), fit)?;
+                            }
+                            wallpaper::restart_daemon()
+                        },
+                        Message::WallpaperDaemon,
+                    );
+                    return save.chain(regenerate);
+                }
+            }
+            Message::WallpaperDaemon(result) => {
+                if let Err(err) = result {
+                    self.wallpaper_status = Some((false, err));
+                }
+            }
+
+            // -- Monitores --------------------------------------------------
+            Message::RefreshMonitors => {
+                if !self.monitors_busy {
+                    return Task::perform(async { monitors::list() }, Message::MonitorsLoaded);
+                }
+            }
+            Message::MonitorsLoaded(result) => {
+                self.monitors_loaded = true;
+                match result {
+                    Ok(monitors) => {
+                        self.monitor_drafts =
+                            monitors.iter().map(MonitorDraft::from_monitor).collect();
+                        self.monitors = monitors;
+                        if self.monitors_status.as_ref().is_some_and(|(ok, _)| !ok) {
+                            self.monitors_status = None;
+                        }
+                    }
+                    Err(err) => self.monitors_status = Some((false, err)),
+                }
+            }
+            Message::ToggleMonitorEnabled(index) => {
+                if let Some(draft) = self.monitor_drafts.get_mut(index) {
+                    draft.enabled = !draft.enabled;
+                }
+            }
+            Message::SetMonitorResolution {
+                index,
+                width,
+                height,
+            } => {
+                if let Some(draft) = self.monitor_drafts.get_mut(index) {
+                    draft.width = width;
+                    draft.height = height;
+                    if let Some(monitor) = self.monitors.get(index) {
+                        let refreshes = monitor.refreshes_for(width, height);
+                        if !refreshes.contains(&draft.refresh_mhz)
+                            && let Some(&refresh) = refreshes.first()
+                        {
+                            draft.refresh_mhz = refresh;
+                        }
+                    }
+                }
+            }
+            Message::SetMonitorRefresh { index, refresh_mhz } => {
+                if let Some(draft) = self.monitor_drafts.get_mut(index) {
+                    draft.refresh_mhz = refresh_mhz;
+                }
+            }
+            Message::ApplyMonitors => {
+                if self.monitors_busy {
+                    return Task::none();
+                }
+                if self.monitors.is_empty() {
+                    self.monitors_status = Some((
+                        false,
+                        "Nenhum monitor encontrado (o compositor não oferece wlr-output-management?)."
+                            .into(),
+                    ));
+                    return Task::none();
+                }
+                let settings: Vec<MonitorSetting> = self
+                    .monitors
+                    .iter()
+                    .zip(&self.monitor_drafts)
+                    .map(|(monitor, draft)| MonitorSetting {
+                        name: monitor.name.clone(),
+                        enabled: draft.enabled,
+                        mode: Some((draft.width, draft.height, draft.refresh_mhz)),
+                    })
+                    .collect();
+                self.monitors_busy = true;
+                self.monitors_status = Some((true, "Aplicando configuração dos monitores…".into()));
+                return Task::perform(
+                    async move { monitors::apply(&settings) },
+                    Message::MonitorsApplied,
+                );
+            }
+            Message::MonitorsApplied(result) => {
+                self.monitors_busy = false;
+                match result {
+                    Ok(()) => {
+                        self.monitors_status =
+                            Some((true, "Configuração dos monitores aplicada.".into()));
+                        let refresh =
+                            Task::perform(async { monitors::list() }, Message::MonitorsLoaded);
+                        // Se há papel de parede personalizado, ele é redimensionado
+                        // para a nova resolução do monitor a partir do original.
+                        let wallpaper = Task::perform(
+                            async {
+                                if rde_core::RdeConfig::load().wallpaper.source.is_some() {
+                                    wallpaper::restart_daemon()
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            Message::WallpaperDaemon,
+                        );
+                        return Task::batch([refresh, wallpaper]);
+                    }
+                    Err(err) => self.monitors_status = Some((false, err)),
+                }
+            }
+
+            // -- Áudio ------------------------------------------------------
+            Message::RefreshAudio => {
+                return Task::perform(
+                    async {
+                        audio::snapshot().ok_or_else(|| {
+                            "pactl não encontrado (instale pipewire-pulse ou pulseaudio)"
+                                .to_string()
+                        })
+                    },
+                    Message::AudioLoaded,
+                );
+            }
+            Message::AudioLoaded(result) => match result {
+                Ok(state) => {
+                    if let Some(device) = state.selected_output() {
+                        self.audio_output_volume = device.volume;
+                        self.audio_output_muted = device.muted;
+                    }
+                    if let Some(device) = state.selected_input() {
+                        self.audio_input_volume = device.volume;
+                        self.audio_input_muted = device.muted;
+                    }
+                    self.audio = Some(state);
+                    self.audio_status = None;
+                }
+                Err(err) => {
+                    self.audio = None;
+                    self.audio_status = Some((false, err));
+                }
+            },
+            Message::SelectOutput(name) => {
+                if let Some(state) = self.audio.as_mut() {
+                    state.default_output = Some(name.clone());
+                    for device in &mut state.outputs {
+                        device.is_default = device.name == name;
+                        if device.is_default {
+                            self.audio_output_volume = device.volume;
+                            self.audio_output_muted = device.muted;
+                        }
+                    }
+                }
+                let device = name.clone();
+                return Task::perform(
+                    async move { audio::set_default_output(&device) },
+                    Message::AudioActionDone,
+                );
+            }
+            Message::SelectInput(name) => {
+                if let Some(state) = self.audio.as_mut() {
+                    state.default_input = Some(name.clone());
+                    for device in &mut state.inputs {
+                        device.is_default = device.name == name;
+                        if device.is_default {
+                            self.audio_input_volume = device.volume;
+                            self.audio_input_muted = device.muted;
+                        }
+                    }
+                }
+                let device = name.clone();
+                return Task::perform(
+                    async move { audio::set_default_input(&device) },
+                    Message::AudioActionDone,
+                );
+            }
+            Message::OutputVolumeSet(volume) => {
+                self.audio_output_volume = volume.min(150);
+                if volume > 0 {
+                    self.audio_output_muted = false;
+                }
+                if let Some(name) = self.current_output_name()
+                    && let Some(state) = self.audio.as_mut()
+                    && let Some(device) = state.outputs.iter_mut().find(|d| d.name == name)
+                {
+                    device.volume = self.audio_output_volume;
+                    device.muted = self.audio_output_muted;
+                }
+            }
+            Message::OutputVolumeApply => {
+                if let Some(name) = self.current_output_name() {
+                    let volume = self.audio_output_volume;
+                    let muted = self.audio_output_muted;
+                    return Task::perform(
+                        async move {
+                            audio::set_output_volume(&name, volume)?;
+                            audio::set_output_mute(&name, muted)
+                        },
+                        Message::AudioActionDone,
+                    );
+                }
+            }
+            Message::ToggleOutputMute => {
+                self.audio_output_muted = !self.audio_output_muted;
+                if let Some(name) = self.current_output_name() {
+                    let muted = self.audio_output_muted;
+                    if let Some(state) = self.audio.as_mut()
+                        && let Some(device) = state.outputs.iter_mut().find(|d| d.name == name)
+                    {
+                        device.muted = muted;
+                    }
+                    return Task::perform(
+                        async move { audio::set_output_mute(&name, muted) },
+                        Message::AudioActionDone,
+                    );
+                }
+            }
+            Message::InputVolumeSet(volume) => {
+                self.audio_input_volume = volume.min(150);
+                if volume > 0 {
+                    self.audio_input_muted = false;
+                }
+                if let Some(name) = self.current_input_name()
+                    && let Some(state) = self.audio.as_mut()
+                    && let Some(device) = state.inputs.iter_mut().find(|d| d.name == name)
+                {
+                    device.volume = self.audio_input_volume;
+                    device.muted = self.audio_input_muted;
+                }
+            }
+            Message::InputVolumeApply => {
+                if let Some(name) = self.current_input_name() {
+                    let volume = self.audio_input_volume;
+                    let muted = self.audio_input_muted;
+                    return Task::perform(
+                        async move {
+                            audio::set_input_volume(&name, volume)?;
+                            audio::set_input_mute(&name, muted)
+                        },
+                        Message::AudioActionDone,
+                    );
+                }
+            }
+            Message::ToggleInputMute => {
+                self.audio_input_muted = !self.audio_input_muted;
+                if let Some(name) = self.current_input_name() {
+                    let muted = self.audio_input_muted;
+                    if let Some(state) = self.audio.as_mut()
+                        && let Some(device) = state.inputs.iter_mut().find(|d| d.name == name)
+                    {
+                        device.muted = muted;
+                    }
+                    return Task::perform(
+                        async move { audio::set_input_mute(&name, muted) },
+                        Message::AudioActionDone,
+                    );
+                }
+            }
+            Message::AudioActionDone(result) => match result {
+                Ok(()) => self.audio_status = None,
+                Err(err) => self.audio_status = Some((false, err)),
+            },
+
+            // -- Energia ----------------------------------------------------
+            Message::RefreshPower => {
+                if self.power_busy {
+                    return Task::none();
+                }
+                self.power_busy = true;
+                return Task::perform(async { power::snapshot() }, Message::PowerLoaded);
+            }
+            Message::PowerLoaded(state) => {
+                self.power_brightness = state.brightness.unwrap_or(self.power_brightness);
+                self.power = Some(state);
+                self.power_busy = false;
+                self.power_confirm = None;
+            }
+            Message::PowerBrightnessSet(percent) => {
+                self.power_brightness = percent.min(100);
+                if let Some(state) = self.power.as_mut() {
+                    state.brightness = Some(self.power_brightness);
+                }
+            }
+            Message::PowerBrightnessApply => {
+                if self.power_busy {
+                    return Task::none();
+                }
+                let percent = self.power_brightness;
+                self.power_busy = true;
+                self.power_status = Some((true, "Aplicando brilho…".into()));
+                return Task::perform(
+                    async move {
+                        power::set_brightness(percent)?;
+                        Ok(format!("Brilho ajustado para {percent}%."))
+                    },
+                    Message::PowerActionDone,
+                );
+            }
+            Message::SetPowerProfile(profile) => {
+                if self.power_busy {
+                    return Task::none();
+                }
+                self.power_busy = true;
+                self.power_status = Some((true, "Alterando perfil de energia…".into()));
+                return Task::perform(
+                    async move {
+                        power::set_profile(profile)?;
+                        Ok(format!(
+                            "Perfil de energia alterado para {}.",
+                            profile.label()
+                        ))
+                    },
+                    Message::PowerActionDone,
+                );
+            }
+            Message::PowerActionRequested(action) => {
+                if self.power_busy {
+                    return Task::none();
+                }
+                if action.requires_confirmation() {
+                    self.power_confirm = Some(action);
+                    self.power_status = None;
+                    return Task::none();
+                }
+                self.power_busy = true;
+                self.power_status = Some((true, format!("Executando: {}…", action.label())));
+                return Task::perform(
+                    async move { power::perform_action(action) },
+                    Message::PowerActionDone,
+                );
+            }
+            Message::ConfirmPowerAction => {
+                let Some(action) = self.power_confirm.take() else {
+                    return Task::none();
+                };
+                if self.power_busy {
+                    return Task::none();
+                }
+                self.power_busy = true;
+                self.power_status = Some((true, format!("Executando: {}…", action.label())));
+                return Task::perform(
+                    async move { power::perform_action(action) },
+                    Message::PowerActionDone,
+                );
+            }
+            Message::CancelPowerAction => {
+                self.power_confirm = None;
+            }
+            Message::PowerActionDone(result) => {
+                self.power_busy = false;
+                match result {
+                    Ok(message) => {
+                        self.power_status = Some((true, message));
+                        return Task::perform(async { power::snapshot() }, Message::PowerLoaded);
+                    }
+                    Err(err) => self.power_status = Some((false, err)),
+                }
+            }
+
+            // -- Rede e Wi-Fi -----------------------------------------------
+            Message::RefreshNetwork => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = None;
+                return Task::perform(
+                    async { network_platform::overview() },
+                    Message::NetworkLoaded,
+                );
+            }
+            Message::NetworkLoaded(state) => {
+                self.network = Some(state);
+                self.network_busy = false;
+                self.network_confirm_forget = None;
+            }
+            Message::NetworkScan => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = Some((true, "Procurando redes Wi-Fi próximas…".into()));
+                return Task::perform(
+                    async { Ok(network_platform::scan_wifi()) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::NetworkToggleWifi(enabled) => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = Some((
+                    true,
+                    if enabled {
+                        "Ligando o rádio Wi-Fi…"
+                    } else {
+                        "Desligando o rádio Wi-Fi…"
+                    }
+                    .into(),
+                ));
+                return Task::perform(
+                    async move { network_platform::set_wifi_enabled(enabled) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::SelectWifiNetwork(ssid) => {
+                self.network_selected_ssid = Some(ssid);
+                self.network_password.clear();
+                self.network_status = None;
+            }
+            Message::WifiPasswordChanged(password) => {
+                self.network_password = password;
+            }
+            Message::CancelWifiSelection => {
+                self.network_selected_ssid = None;
+                self.network_password.clear();
+            }
+            Message::ConnectWifi => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                let Some(ssid) = self.network_selected_ssid.clone() else {
+                    self.network_status =
+                        Some((false, "Selecione uma rede Wi-Fi primeiro.".into()));
+                    return Task::none();
+                };
+                let password = if self.network_password.is_empty() {
+                    None
+                } else {
+                    Some(self.network_password.clone())
+                };
+                self.network_password.clear();
+                self.network_busy = true;
+                self.network_status = Some((true, format!("Conectando a {ssid}…")));
+                return Task::perform(
+                    async move { network_platform::connect_wifi(&ssid, password.as_deref()) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::DisconnectWifi => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = Some((true, "Desconectando o Wi-Fi…".into()));
+                return Task::perform(
+                    async { network_platform::disconnect_wifi() },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::DisconnectNetworkDevice(device) => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status =
+                    Some((true, format!("Desconectando o dispositivo {device}…")));
+                return Task::perform(
+                    async move { network_platform::disconnect_device(&device) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::ActivateConnection(name) => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = Some((true, format!("Ativando a conexão {name}…")));
+                return Task::perform(
+                    async move { network_platform::activate_connection(&name) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::DeactivateConnection(name) => {
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = Some((true, format!("Desativando a conexão {name}…")));
+                return Task::perform(
+                    async move { network_platform::deactivate_connection(&name) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::ForgetConnectionRequested(name) => {
+                self.network_confirm_forget = Some(name);
+                self.network_status = None;
+            }
+            Message::ConfirmForgetConnection => {
+                let Some(name) = self.network_confirm_forget.take() else {
+                    return Task::none();
+                };
+                if self.network_busy {
+                    return Task::none();
+                }
+                self.network_busy = true;
+                self.network_status = Some((true, format!("Removendo a conexão salva {name}…")));
+                return Task::perform(
+                    async move { network_platform::delete_connection(&name) },
+                    Message::NetworkActionDone,
+                );
+            }
+            Message::CancelForgetConnection => {
+                self.network_confirm_forget = None;
+            }
+            Message::NetworkActionDone(result) => {
+                self.network_busy = false;
+                match result {
+                    Ok(state) => {
+                        self.network = Some(state);
+                        self.network_status = None;
+                        self.network_confirm_forget = None;
+                    }
+                    Err(err) => self.network_status = Some((false, err)),
+                }
+            }
+
+            // -- Bluetooth --------------------------------------------------
+            Message::RefreshBluetooth => {
+                if self.bluetooth_busy {
+                    return Task::none();
+                }
+                self.bluetooth_busy = true;
+                self.bluetooth_status = None;
+                return Task::perform(async { bluetooth::snapshot() }, Message::BluetoothLoaded);
+            }
+            Message::BluetoothLoaded(state) => {
+                self.bluetooth = Some(state);
+                self.bluetooth_busy = false;
+                self.bluetooth_confirm_remove = None;
+            }
+            Message::BluetoothRun(command) => {
+                if self.bluetooth_busy {
+                    return Task::none();
+                }
+                self.bluetooth_busy = true;
+                self.bluetooth_status = Some((true, command.busy_label().into()));
+                return Task::perform(run_bluetooth_command(command), Message::BluetoothActionDone);
+            }
+            Message::BluetoothRemoveRequested(address) => {
+                self.bluetooth_confirm_remove = Some(address);
+                self.bluetooth_status = None;
+            }
+            Message::ConfirmBluetoothRemove => {
+                let Some(address) = self.bluetooth_confirm_remove.take() else {
+                    return Task::none();
+                };
+                if self.bluetooth_busy {
+                    return Task::none();
+                }
+                self.bluetooth_busy = true;
+                self.bluetooth_status = Some((true, "Removendo dispositivo Bluetooth…".into()));
+                return Task::perform(
+                    run_bluetooth_command(BluetoothCommand::Remove(address)),
+                    Message::BluetoothActionDone,
+                );
+            }
+            Message::CancelBluetoothRemove => {
+                self.bluetooth_confirm_remove = None;
+            }
+            Message::BluetoothActionDone(result) => {
+                self.bluetooth_busy = false;
+                match result {
+                    Ok(state) => {
+                        self.bluetooth = Some(state);
+                        self.bluetooth_status = None;
+                        self.bluetooth_confirm_remove = None;
+                    }
+                    Err(err) => self.bluetooth_status = Some((false, err)),
+                }
+            }
+
+            // -- Aplicativos padrão -----------------------------------------
+            Message::RefreshDefaults => {
+                if self.defaults_busy {
+                    return Task::none();
+                }
+                self.defaults_busy = true;
+                self.defaults_status = None;
+                return Task::perform(async { defaults::snapshot() }, Message::DefaultsLoaded);
+            }
+            Message::DefaultsLoaded(state) => {
+                self.defaults = Some(state);
+                self.defaults_busy = false;
+            }
+            Message::SetDefaultApp(role, app_id) => {
+                if self.defaults_busy {
+                    return Task::none();
+                }
+                self.defaults_busy = true;
+                self.defaults_status = Some((true, format!("Definindo {}…", role.label())));
+                return Task::perform(
+                    async move { defaults::set_default(role, &app_id) },
+                    Message::DefaultsActionDone,
+                );
+            }
+            Message::ClearDefaultApp(role) => {
+                if self.defaults_busy {
+                    return Task::none();
+                }
+                self.defaults_busy = true;
+                self.defaults_status = Some((
+                    true,
+                    format!("Removendo associação personalizada de {}…", role.label()),
+                ));
+                return Task::perform(
+                    async move { defaults::clear_default(role) },
+                    Message::DefaultsActionDone,
+                );
+            }
+            Message::DefaultsActionDone(result) => {
+                self.defaults_busy = false;
+                match result {
+                    Ok(state) => {
+                        self.defaults = Some(state);
+                        self.defaults_status = Some((true, "Aplicativo padrão atualizado.".into()));
+                    }
+                    Err(err) => self.defaults_status = Some((false, err)),
+                }
+            }
+
+            // -- Conta e usuário --------------------------------------------
+            Message::RefreshAccount => {
+                if self.account_busy {
+                    return Task::none();
+                }
+                self.account_busy = true;
+                self.account_status = None;
+                return Task::perform(
+                    async { account_platform::snapshot() },
+                    Message::AccountLoaded,
+                );
+            }
+            Message::AccountLoaded(state) => {
+                self.account_name_input = state.full_name.clone();
+                self.account = Some(state);
+                self.account_busy = false;
+            }
+            Message::AccountNameChanged(name) => {
+                self.account_name_input = name;
+            }
+            Message::SaveAccountName => {
+                if self.account_busy {
+                    return Task::none();
+                }
+                let name = self.account_name_input.trim().to_string();
+                self.account_busy = true;
+                self.account_status = Some((true, "Salvando nome completo…".into()));
+                return Task::perform(
+                    async move { account_platform::set_full_name(&name) },
+                    Message::AccountNameSaved,
+                );
+            }
+            Message::AccountNameSaved(result) => {
+                self.account_busy = false;
+                match result {
+                    Ok(state) => {
+                        self.account_name_input = state.full_name.clone();
+                        self.account = Some(state);
+                        self.account_status = Some((true, "Nome completo atualizado.".into()));
+                    }
+                    Err(err) => self.account_status = Some((false, err)),
+                }
+            }
+            Message::AccountNewPasswordChanged(password) => {
+                self.account_password = password;
+            }
+            Message::AccountConfirmPasswordChanged(password) => {
+                self.account_password_confirm = password;
+            }
+            Message::SaveAccountPassword => {
+                if self.account_busy {
+                    return Task::none();
+                }
+                let password = std::mem::take(&mut self.account_password);
+                let confirm = std::mem::take(&mut self.account_password_confirm);
+                if password != confirm {
+                    self.account_status =
+                        Some((false, "A nova senha e a confirmação não coincidem.".into()));
+                    return Task::none();
+                }
+                if password.is_empty() {
+                    self.account_status = Some((false, "Informe a nova senha.".into()));
+                    return Task::none();
+                }
+                self.account_busy = true;
+                self.account_status = Some((true, "Alterando senha…".into()));
+                return Task::perform(
+                    async move { account_platform::change_password(&password) },
+                    Message::AccountPasswordSaved,
+                );
+            }
+            Message::AccountPasswordSaved(result) => {
+                self.account_busy = false;
+                match result {
+                    Ok(()) => {
+                        self.account_status = Some((true, "Senha alterada com sucesso.".into()))
+                    }
+                    Err(err) => self.account_status = Some((false, err)),
+                }
+            }
+
+            // -- Tela de login ---------------------------------------------
+            Message::GreeterBackgroundChanged(path) => {
+                self.greeter_bg_input = path.clone();
+                let trimmed = path.trim();
+                self.greeter.background_image = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+                self.greeter_sync_status = None;
+                return self.persist_greeter();
+            }
+            Message::ClearGreeterBackground => {
+                self.greeter_bg_input.clear();
+                self.greeter.background_image = None;
+                self.greeter_sync_status = None;
+                return self.persist_greeter();
+            }
+            Message::GreeterBackgroundDim(percent) => {
+                self.greeter.background_dim = f32::from(percent.min(85)) / 100.0;
+                self.draft = true;
+            }
+            Message::GreeterInputRadius(radius) => {
+                self.greeter.input_radius = f32::from(radius.clamp(6, 28));
+                self.draft = true;
+            }
+            Message::ToggleGreeterClock => {
+                self.greeter.show_clock = !self.greeter.show_clock;
+                self.greeter_sync_status = None;
+                return self.persist_greeter();
+            }
+            Message::SetGreeterThemeMode(mode) => {
+                if self.greeter.theme_mode != mode {
+                    self.greeter.theme_mode = mode;
+                    self.greeter_sync_status = None;
+                    return self.persist_greeter();
+                }
+            }
+            Message::PreviewGreeter => {
+                let mut cmd = std::process::Command::new(find_greeter_bin());
+                if let Some(path) = greeter_config_path() {
+                    cmd.env("RDE_GREETER_CONFIG", path);
+                }
+                if let Err(err) = cmd.spawn() {
+                    self.greeter_sync_status =
+                        Some((false, format!("Não foi possível abrir o preview: {err}")));
+                }
+            }
+            Message::SyncGreeterToSystem => {
+                let greeter = self.greeter.clone();
+                self.greeter_sync_status =
+                    Some((true, "Aplicando configuração do sistema…".into()));
+                return Task::perform(sync_greeter_system(greeter), Message::GreeterSynced);
+            }
+            Message::GreeterSynced(result) => match result {
+                Ok(msg) => self.greeter_sync_status = Some((true, msg)),
+                Err(err) => self.greeter_sync_status = Some((false, err)),
+            },
+            Message::Commit => {
+                if self.draft {
+                    self.draft = false;
+                    return Task::batch([self.persist(), self.persist_greeter()]);
+                }
+            }
+            Message::Saved(result) => match result {
+                Ok(()) => self.save_error = None,
+                Err(err) => {
+                    tracing::warn!(%err, "não foi possível salvar as configurações");
+                    self.save_error = Some(err);
+                }
+            },
+        }
+        Task::none()
+    }
+
+    fn persist(&mut self) -> Task<Message> {
+        self.revision += 1;
+        let revision = self.revision;
+        let config = self.config.clone();
+
+        Task::perform(save_config(config, revision), Message::Saved)
+    }
+
+    fn persist_greeter(&self) -> Task<Message> {
+        let greeter = self.greeter.clone();
+        Task::perform(save_greeter_config(greeter), Message::Saved)
+    }
+}
+
+async fn run_bluetooth_command(command: BluetoothCommand) -> Result<BluetoothState, String> {
+    match command {
+        BluetoothCommand::TogglePower(powered) => bluetooth::set_powered(powered),
+        BluetoothCommand::SetDiscoverable(enabled) => bluetooth::set_discoverable(enabled),
+        BluetoothCommand::SetPairable(enabled) => bluetooth::set_pairable(enabled),
+        BluetoothCommand::Scan => bluetooth::scan(),
+        BluetoothCommand::Pair(address) => bluetooth::pair(&address),
+        BluetoothCommand::Connect(address) => bluetooth::connect(&address),
+        BluetoothCommand::Disconnect(address) => bluetooth::disconnect(&address),
+        BluetoothCommand::SetTrusted(address, trusted) => bluetooth::set_trusted(&address, trusted),
+        BluetoothCommand::Remove(address) => bluetooth::remove(&address),
+    }
+}
+
+async fn install_wallpaper(
+    input: String,
+    fit: WallpaperFit,
+) -> Result<WallpaperApplyResult, String> {
+    let installed = wallpaper::install(Path::new(&input))?;
+    let derived = wallpaper::prepare_for_screens(&installed.source, fit)?;
+    Ok(WallpaperApplyResult {
+        source: installed.source.to_string_lossy().to_string(),
+        original_name: installed.original_name,
+        info: installed.info,
+        sizes: derived
+            .iter()
+            .map(|item| (item.width, item.height))
+            .collect(),
+    })
+}
+
+async fn save_greeter_config(greeter: GreeterConfig) -> Result<(), String> {
+    greeter.save_user().map_err(|err| err.to_string())
+}
+
+fn find_greeter_bin() -> std::path::PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("rde-greeter");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    std::path::PathBuf::from("rde-greeter")
+}
+
+/// Grava a configuração do greeter em `/etc/rde/greeter.ron` (e copia a imagem
+/// de fundo para `/etc/rde/` com leitura pública) para que o usuário `greeter`
+/// do `greetd` possa lê-la durante o boot.
+async fn sync_greeter_system(mut greeter: GreeterConfig) -> Result<String, String> {
+    greeter.normalize();
+    greeter.save_user().map_err(|err| err.to_string())?;
+
+    let mut copy_bg: Option<(std::path::PathBuf, String)> = None;
+    if let Some(ref bg_path) = greeter.background_image {
+        let src = Path::new(bg_path);
+        if !src.is_file() {
+            return Err(format!("Imagem não encontrada: {bg_path}"));
+        }
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("png");
+        let dest = format!("/etc/rde/greeter-bg.{ext}");
+        copy_bg = Some((src.to_path_buf(), dest.clone()));
+        greeter.background_image = Some(dest);
+    }
+
+    let ron_text = greeter.to_ron_pretty().map_err(|err| err.to_string())?;
+    let tmp_ron = tempfile::NamedTempFile::new().map_err(|err| err.to_string())?;
+    std::fs::write(tmp_ron.path(), ron_text.as_bytes()).map_err(|err| err.to_string())?;
+
+    let mut script = String::from("set -e\ninstall -d -m 755 /etc/rde\n");
+    script.push_str(&format!(
+        "install -m 644 {} {}\n",
+        shlex::try_quote(&tmp_ron.path().to_string_lossy()).map_err(|e| e.to_string())?,
+        SYSTEM_GREETER_CONFIG_PATH
+    ));
+    if let Some((src, dest)) = &copy_bg {
+        script.push_str(&format!(
+            "install -m 644 {} {}\n",
+            shlex::try_quote(&src.to_string_lossy()).map_err(|e| e.to_string())?,
+            shlex::try_quote(dest).map_err(|e| e.to_string())?,
+        ));
+    }
+
+    let output = std::process::Command::new("pkexec")
+        .args(["sh", "-c", &script])
+        .output()
+        .map_err(|err| format!("Falha ao executar pkexec: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "Autorização cancelada ou falhou ao gravar em /etc/rde.".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    Ok("Configuração aplicada em /etc/rde/greeter.ron.".to_string())
+}
+
+/// Grava somente as seções editadas pelo Settings, relendo `config.ron` antes
+/// para não sobrescrever `pinned_apps` alterados pelo shell enquanto o app
+/// estava aberto.
+async fn save_config(config: RdeConfig, revision: u64) -> Result<(), String> {
+    let path = config_path()
+        .ok_or_else(|| "não foi possível localizar o diretório de configuração".to_string())?;
+
+    let mut merged = RdeConfig::load_from(&path).unwrap_or_else(|_| config.clone());
+    merged.theme_mode = config.theme_mode;
+    merged.dock = config.dock;
+    merged.top_bar = config.top_bar;
+    merged.wallpaper = config.wallpaper;
+
+    merged
+        .save_to_revision(&path, revision)
+        .map_err(|err| err.to_string())
+}
+
+pub fn run() -> iced::Result {
+    let mut application = iced::application(SettingsApp::boot, SettingsApp::update, view::view)
+        .title("Configurações — RocketDesktop")
+        .theme(|_: &SettingsApp| iced::Theme::Dark)
+        .window(window::Settings {
+            size: Size::new(980.0, 640.0),
+            min_size: Some(Size::new(760.0, 520.0)),
+            position: window::Position::Centered,
+            ..window::Settings::default()
+        });
+
+    for font in rde_ui::fonts::BUNDLED_FONTS {
+        application = application.font(font);
+    }
+
+    application.run()
+}

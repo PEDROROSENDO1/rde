@@ -1,0 +1,314 @@
+# Arquitetura do RocketDesktop (RDE)
+
+## Visão geral
+
+O RDE é um ambiente desktop modular em Rust, executado sobre o compositor
+`pila`/`rpila` (Wayland). O workspace separa dados, design system, integração
+com o sistema e aplicativos, para que shell e apps compartilhem o máximo de
+código sem acoplar UI a estado global.
+
+```text
+RocketDesktop/
+├── apps/
+│   ├── rde-shell/        # shell (headerbar, dock, launcher, control center)
+│   ├── install-rde/      # instalador CLI
+│   ├── rde-settings/     # Configurações: tema, papel de parede, monitores, áudio, energia, rede/Wi-Fi, Bluetooth, apps padrão, conta, dock, barra e greeter
+│   ├── rde-wallpaper/    # daemon de papel de parede por monitor (layer-shell + wl_shm + ffmpeg)
+│   ├── rde-files/        # arquivos (locais, lixeira, discos, arquivos compactados, AppImage)
+│   ├── rde-polkit-agent/ # agente Polkit nativo (diálogo gráfico de autenticação)
+│   └── rde-greeter/      # planejado (stub, ainda fora do workspace)
+├── crates/
+│   ├── rde-core/         # dados/config/IPC — sem iced
+│   ├── rde-ui/           # design system — sem lógica de OS
+│   └── rde-platform/     # integração com compositor/OS — sem iced
+├── extra/                # assets de sessão, .desktop, greetd, systemd
+├── docs/
+└── Cargo.toml            # workspace + perfis
+```
+
+## Camadas e dependências
+
+### `rde-core` — domínio
+
+Não depende de `iced` nem do compositor. Contém:
+
+- `theme`: `ThemeTokens` (cores, raios, espaçamento, tipografia);
+- `config`: `RdeConfig` (dock, headerbar, apps fixados, tema) com escrita
+  atômica em `~/.config/rocket/rde/config.ron`;
+- `app`: catálogo de aplicativos `.desktop` (descoberta via `xdg`, parsing,
+  field codes de `Exec`, lançamento, truncamento com `unicode-width`).
+
+Regra: qualquer lógica que possa ser testada sem GPU fica aqui.
+
+### `rde-ui` — design system
+
+Depende de `iced` e `iced-shadcn`, nunca do compositor. Contém:
+
+- `theme::RdeTheme`: converte `ThemeTokens` na paleta do `iced-shadcn`;
+- `fonts`: fontes empacotadas (Inter/Geist) e helpers;
+- `icons`: ícones SVG + resolução de ícones reais via `freedesktop-icons`
+  (cache em memória);
+- `style`: estilos de superfície (barra, dock, popover, card, tile);
+- `components/`: submódulos `controls` (botões, pílulas, divisores, cards,
+  sliders), `app_tile` (tile/ícone de app), `menu` (`menu_item`,
+  `menu_divider`, `popover_header`). API pública: `bar_pill`, `status_pill`,
+  `icon_pill`, `workspace_pill`, `app_tile`, `app_icon_resolved`,
+  `divider`/`divider_sized`, `metric`, `subtle_card`, `icon_badge`,
+  `text_button`, `wide_action_button`, `progress_bar`, `scrim`,
+  `text`/`strong`, `menu_item`/`menu_divider`/`popover_header`.
+
+Regra: shell e apps **não** criam botões/tooltips crus; usam os componentes.
+
+### `rde-platform` — sistema/compositor
+
+Integração com `pila`, hardware e utilitários do sistema, sem `iced` para
+permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
+
+- `battery` — leitura de `/sys/class/power_supply` e histórico;
+- `network` — dispositivos, conexões salvas e Wi-Fi via `nmcli` (senha por
+  stdin); liga/desliga rádio, escaneia, conecta/desconecta/ativa/desativa e
+  esquece conexões;
+- `bluetooth` — adaptador e dispositivos via `bluetoothctl` (BlueZ): ligar,
+  detectável, pareável, varredura, parear/confiar, conectar/desconectar e
+  remover;
+- `power` — bateria, brilho (`/sys/class/backlight` ou `brightnessctl`),
+  perfis (`powerprofilesctl`) e ações de sessão/energia (`systemctl --no-block`
+  e `loginctl lock-session`);
+- `defaults` — aplicativos padrão XDG: lê o padrão via `xdg-mime` e atualiza
+  `~/.config/mimeapps.list` de forma atômica preservando as demais seções;
+- `account` — dados da conta atual (`getent passwd`/`id`), nome completo via
+  `chfn` e senha via `chpasswd` por stdin, com elevação por `pkexec`;
+- `cmd` — execução de comandos externos com timeout e captura de saída;
+- `storage` — discos/pendrives/partições via `lsblk -J`; montagem e
+  desmontagem via UDisks2 (`zbus`, sem senha para dispositivos removíveis no
+  usuário local ativo graças à política Polkit do UDisks2), com fallback por
+  `mount`/`umount` via `pkexec` e senha de `sudo` (stdin, sem armazenar senha);
+  formatação (`wipefs`/`mkfs.*`) com elevação via `pkexec`/`sudo`;
+- `archive` — compactação/extração de `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
+  `.tar.zst`, `.zip` e `.7z` via `bsdtar`/libarchive com nível de compressão,
+  e fallbacks `tar`/`unzip`/`zip`/`7z`;
+- `appimage` — leitura do `.desktop`/ícone embutidos (com cache em
+  `~/.cache/rocket/rde/rde-files/appimages`), instalação em `~/.local/bin` +
+  `~/.local/share/applications` + ícone no tema e execução com `chmod +x`;
+- `status` — volume/brilho e capacidades de hardware;
+- `windows` — janelas via IPC do `pila`, com timeout;
+- `workspaces` — lista/troca de workspaces via `pila msg`;
+- `process` — executável/casamento de janela e encerramento best-effort;
+- `clock`/`watch` — streams de ticks e de mudanças de config/apps, da pasta
+  aberta e de nós de dispositivos em `/dev`.
+
+O shell consome esses streams e os converte em mensagens do iced; os módulos
+`system/clock.rs` e `system/watch.rs` do shell são apenas adaptadores.
+
+### `rde-shell` — superfícies
+
+Processo único do shell. As superfícies são módulos independentes:
+
+- `ui/top_bar.rs` — headerbar;
+- `ui/dock.rs` — dock;
+- `ui/launcher.rs` — grade de aplicativos;
+- `ui/app_menu.rs` — menu do app focado;
+- `ui/menu_bar.rs` — menus tradicionais (Arquivo/Editar/Exibir/Ajuda);
+- `ui/dock_menu.rs` — menu de contexto dos apps da dock;
+- `ui/animation.rs` — transições de abertura das superfícies;
+- `ui/control_center.rs` — volume, bateria, rede, energia;
+- `system/` — leitura de `/sys`, watcher de configuração.
+
+`ui/` contém apenas views e DTOs: `message.rs` define `Message`/`MessageGroup`,
+`model.rs` os tipos passivos (`TopBarView`, `DockView`, itens da dock, ações),
+`text.rs` a formatação de data/hora. Estado e efeitos vivem em `shell/`
+(`main.rs` só configura o alocador e chama `shell::run`):
+
+- `shell/mod.rs` — fachada `Shell` (boot, subscription, roteamento de
+  `update` por `MessageGroup` e visão geral);
+- `shell/apps.rs` + `shell/identity.rs` — catálogo, ícones, execução/foco,
+  identidade de app e lançamento/reconciliação;
+- `shell/dock.rs` — itens, hover, arrasto, auto-hide (geometria única em
+  `ui::dock::DockMetrics`);
+- `shell/launcher.rs`, `shell/overlays.rs`, `shell/network.rs`,
+  `shell/hardware.rs`, `shell/windows.rs`, `shell/runtime.rs` — estado e
+  handlers do respectivo componente; os overlays usam a máquina de estados
+  `Overlay` (apenas uma superfície aberta por vez);
+- `shell/layer.rs` — superfícies layer-shell persistentes, input e teclado.
+
+O modo padrão (`cargo run -p rde-shell`) é uma janela de preview. Com
+`rde --layershell` (ou `RDE_LAYERSHELL=1`), o mesmo estado é montado em três
+tipos de superfície via `iced_layershell::daemon`: barra superior, dock
+ancorada e overlay/launcher persistentes (reaproveitados, com input e teclado
+ligados só enquanto abertos).
+
+## Design system e `iced-shadcn`
+
+`iced-shadcn = "=0.5.1"` é usado para:
+
+- tema (`Theme::from_parts`), botões (`button_content`, `icon_button`),
+  tooltips, separadores e cards;
+- estados de hover/pressed/foco consistentes em todos os apps.
+
+O que é específico do RDE (pílulas da barra, tiles da dock, barras de
+métrica, superfícies translúcidas) fica em `rde-ui`, sempre em cima do tema do
+shadcn. Detalhes em [`UI.md`](UI.md).
+
+## Configuração e robustez
+
+- `config.ron` (em `~/.config/rocket/rde`) e `theme.ron` usam
+  `temp + fsync + rename`; ambos são criados no primeiro boot para edição.
+  O temporário tem nome único por processo/chamada, então shell e Settings
+  podem gravar ao mesmo tempo sem colidir.
+- Os dois arquivos têm `schema_version`. Arquivos antigos (sem o campo) são
+  tratados como versão 0 e passam por `normalize()`: valores `NaN`/infinitos
+  caem no padrão e tamanhos/margens/raios são limitados a faixas seguras.
+- Gravações disparadas pela UI (histórico da bateria e apps fixados) rodam em
+  `Task`, fora da thread da UI.
+- `notify` observa `~/.config/rocket/rde` **e** os diretórios `applications` dos
+  `XDG_DATA_HOME/DIRS`; instalar/remover um `.desktop` atualiza dock e launcher
+  na hora, sem polling. O debounce tem teto de 1 s para não adiar uma rajada
+  contínua indefinidamente.
+- O catálogo de aplicativos é cacheado em `~/.cache/rocket/rde/apps.postcard`
+  (`postcard`). O fingerprint inclui caminho, tamanho e `mtime` de cada
+  `.desktop`, então o cache é invalidado sozinho quando algo muda. Entradas
+  vazias e caches acima do limite são descartados.
+- O catálogo é recarregado fora da thread da UI (`Task`) e os ícones são
+  resolvidos em background com uma revisão monotônica; resultados de um
+  catálogo antigo são descartados. O `view` só clona handles já prontos.
+- O gráfico da bateria é reduzido uma vez por mudança do histórico (revisão
+  monotônica), não a cada frame com o popover aberto.
+- O relógio acorda alinhado ao limite do segundo (com segundos visíveis) ou do
+  minuto (padrão): 1.440 wakeups/dia em vez de 86.400.
+- A dock é derivada uma vez por mudança de estado (`catalog`/`config`/
+  `running`/foco) e não a cada frame.
+- A cada 1 s o shell consulta janelas, monitores e o workspace ativo do `pila`
+  (`session::snapshot`); a reconciliação atualiza `running`, foco (`focused`) e
+  o auto-hide da dock (uma janela visível do workspace atual cobrindo a área da
+  dock a esconde; a faixa inferior de 8 px a revela, com atraso curto para não
+  piscar).
+- Quando o shell ganha foco (menu aberto) nenhuma janela aparece como focada;
+  o app atual é mantido enquanto ainda estiver em execução.
+- No modo layer-shell, a barra e a dock são superfícies layer-shell separadas;
+  o Launchpad tem superfície própria abaixo da barra (com a dock desenhada
+  dentro) e o overlay atende menus, Control Center, dock menu e diálogos.
+- As superfícies da dock, do Launchpad e do overlay são persistentes: fechar
+  um painel só limpa o conteúdo e desliga input/teclado via `SetInputRegion` e
+  `KeyboardInteractivityChange`, evitando animação/ghost do compositor na
+  remoção. A zona exclusiva é `DontCare` para o compositor não deslocar as
+  superfícies pela área reservada da barra.
+- As transições de abertura usam `ui/animation.rs`: curvas e durações
+  diferentes por superfície, avançadas por um único `AnimTick` apenas enquanto
+  alguma está ativa.
+- Apps com `Terminal=true` são abertos em `$TERMINAL` (ou no primeiro emulador
+  encontrado no `PATH`).
+- `tracing` com `RUST_LOG` (ex.: `RUST_LOG=rde=debug`).
+- Tokens são `serde` + `ron`, com testes de round-trip em `rde-core`.
+
+## Agente Polkit (`rde-polkit-agent`)
+
+O shell sobe `rde-polkit-agent` (binário irmão ou no `PATH`) no início da
+sessão. O agente se registra no polkitd como `unix-session` (via
+`$XDG_SESSION_ID`/logind) no objeto `org.freedesktop.PolicyKit1.AuthenticationAgent`
+e, a cada `BeginAuthentication`, mostra o diálogo de senha numa superfície
+`Layer::Overlay` full-screen do iced_layershell (sem decoração, sem aparecer na
+dock como app; em X11/sem layer-shell cai para uma janela sem bordas).
+A senha vai para o helper oficial `polkit-agent-helper-1` pelo socket
+`/run/polkit/agent-helper.socket` (PAM + resposta ao polkitd), com fallback
+para o helper setuid em versões antigas. Assim `pkexec`, UDisks2 e qualquer
+outro cliente Polkit exibem o diálogo gráfico do RDE; `rde-polkit-agent --check`
+testa o registro sem abrir janela. `RDE_DISABLE_POLKIT_AGENT=1` desliga o
+auto-start no shell.
+
+## Instalador
+
+`apps/install-rde` gera exatamente `target/release/install-rde`.
+
+Características:
+
+- independente de iced/compositor (`clap` + `anyhow`) e com testes unitários
+  de resolução de caminhos, plano de instalação e relatório de dependências;
+- modos: usuário (`~/.local`, respeitando `XDG_DATA_HOME`), sistema
+  (`/usr/local`, exige root) e `--prefix`;
+- instala binários presentes (`rde`, `rde-settings`, `rde-files`,
+  `rde-polkit-agent`, ...) de forma atômica (temporário no mesmo diretório +
+  permissões + rename), permitindo sobrescrever binários em execução sem
+  `ETXTBSY`;
+- instala sessão Wayland (`extra/rde-session`, `extra/desktop/rde.desktop`) e
+  os `.desktop` de apps presentes, reescrevendo o `Exec=` para o caminho
+  absoluto do binário instalado (essencial em `--user`/`--prefix`);
+- `--dry-run`, `--yes`, `--uninstall`, `--no-desktop` e `--check-deps`;
+- `--uninstall` e `--check-deps` não exigem o repositório; desinstalar preserva
+  `~/.config/rocket`, caches e AppImages instalados pelo `rde-files`;
+- o daemon `rde-wallpaper` é instalado junto e iniciado pelo shell quando há
+  papel de parede personalizado configurado;
+- relatório de dependências de runtime (`pila`, `polkit`/helper do agente,
+  `udisks2`, `bsdtar`/libarchive ou tar/zip/7z, `lsblk`/`mount`/`umount`,
+  `pkexec`/`sudo`, `mkfs.*`, FUSE/AppImage, `xdg-open`/`gio`), exibido em
+  `--check-deps` e como avisos após instalar; no Arch Linux os pacotes
+  correspondentes são `polkit`, `udisks2`, `util-linux`, `libarchive`,
+  `unzip`, `zip`, `p7zip`, `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `dosfstools`,
+  `exfatprogs`, `ntfs-3g`, `e2fsprogs`, `btrfs-progs`, `fuse2`/`fuse3`,
+  `xdg-utils` e `glib2`.
+
+Build completo:
+
+```bash
+cargo build --release --workspace
+```
+
+Saídas esperadas:
+
+```text
+target/release/rde
+target/release/rde-polkit-agent
+target/release/rde-settings
+target/release/rde-wallpaper
+target/release/install-rde
+```
+
+## Papel de parede, monitores e áudio
+
+- **Papel de parede** (`rde-platform::wallpaper` + `apps/rde-wallpaper`): o
+  arquivo escolhido é copiado para
+  `~/.local/share/rocket/rde/wallpapers/originals/` e nunca é modificado.
+  Versões derivadas para o tamanho físico de cada monitor ficam em
+  `~/.cache/rocket/rde/wallpapers/<hash>/<LxA>-<modo>.*`. O daemon abre uma
+  superfície layer-shell `Background` (exclusive zone `-1`) por output e
+  desenha pixels via `wl_shm`; animações (GIF/AVIF animados, WebM/MP4) são
+  reproduzidas por um `ffmpeg` por saída. Ao mudar a resolução, o configure da
+  superfície gera o cache novamente a partir do original.
+- **Monitores** (`rde-platform::monitors` + `outputs`): cliente curto de
+  `wlr-output-management` v4 para listar modos/taxas e aplicar resolução, taxa e
+  liga/desliga. A página de Configurações envia a configuração e reinicia o
+  daemon de papel de parede para redimensioná-lo.
+- **Áudio** (`rde-platform::audio`): consulta e altera dispositivos/volumes via
+  `pactl` (PipeWire-Pulse/PulseAudio); o Control Center também usa
+  `rde-platform::status` para volume do sink e do microfone, com botões
+  rápidos de volume do microfone no card de volume.
+- **Energia, rede, Bluetooth, apps padrão e conta**: páginas próprias em
+  `rde-settings` apoiadas em `rde-platform::{power, network, bluetooth,
+  defaults, account}`. Ações destrutivas (energia, esquecer conexão, remover
+  dispositivo Bluetooth) pedem confirmação na própria página; operações que
+  exigem root usam `pkexec` e o agente Polkit do RDE.
+
+## Perfis de build
+
+- `release`: `opt-level = 3`, LTO fat, 1 CGU, `panic = "abort"`, `strip`;
+- `profiling`: herda release, LTO thin e símbolos para `dhat`/`perf`;
+- `dev`: `opt-level = 1` no workspace e `3` nas dependências.
+
+O toolchain é fixado em `rust-toolchain.toml` (Rust 1.100.1). O CI em
+`.github/workflows/ci.yml` roda `fmt --check`, `clippy -D warnings`,
+`test --workspace` e `build --release --workspace`.
+
+## Próximos passos
+
+1. ✅ Barra/dock layer-shell e workspaces via `pila`.
+2. Control Center event-driven (`zbus`: UPower, NetworkManager, logind) no
+   lugar de polling e subprocessos.
+3. Multi-monitor no layer-shell (hoje usa o output ativo).
+4. ✅ `rde-settings` (tema, dock e barra superior) e ✅ `rde-files`
+   (navegação por mouse e teclado, locais XDG/Lixeira, busca, grade/lista,
+   criar/renomear, copiar/recortar/colar, lixeira freedesktop, watcher da pasta,
+   página de dispositivos com discos/partições/pendrives, montar/desmontar e
+   formatação em vários sistemas de arquivos, compactação/extração com nível
+   de compressão e suporte a AppImage com ícone, execução e instalação no
+   Launchpad), ambos usando `rde-ui` e `rde-platform`. Falta `rde-greeter`
+   (ainda stub sem `Cargo.toml`).
+5. Cache persistente de ícones e benchmarks contínuos.

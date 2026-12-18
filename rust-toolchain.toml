@@ -1,0 +1,6 @@
+[toolchain]
+# Edition 2024 exige Rust >= 1.85; fixamos a versão usada no projeto para que
+# CI e máquinas locais compilam com o mesmo compilador.
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
