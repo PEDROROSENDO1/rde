@@ -1,4 +1,5 @@
 mod apps;
+mod capture;
 mod dock;
 mod hardware;
 mod identity;
@@ -14,6 +15,7 @@ use layer::*;
 use views::resolve_icons;
 
 pub use apps::AppRuntime;
+pub use capture::CaptureState;
 pub use dock::DockState;
 pub use hardware::HardwareState;
 pub use launcher::LauncherState;
@@ -35,9 +37,7 @@ use iced_layershell::reexport::{
     Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
 };
 use iced_layershell::settings::{LayerShellSettings, Settings as LayerSettings, StartMode};
-use rde_core::{
-    AppCatalog, DesktopAction, RdeConfig, ThemeTokens, spawn_detached, spawn_detached_with_pid,
-};
+use rde_core::{AppCatalog, RdeConfig, ThemeTokens, spawn_detached, spawn_detached_with_pid};
 use rde_ui::RdeTheme;
 use rde_ui::icons::{self, AppIcon};
 use rde_ui::prelude::*;
@@ -163,8 +163,13 @@ fn run_layershell() -> iced_layershell::Result {
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("rde=info,warn"));
+    // `wgpu_hal` loga um aviso inofensivo quando o Vulkan não expõe
+    // `VK_EXT_physical_device_drm`; `layershellev` loga "mouse hasn't entered."
+    // em eventos de ponteiro fora da superfície (comportamento normal ao
+    // alternar entre barra/overlay). Mantemos `error` para essas crates e
+    // preservamos os avisos do restante do sistema.
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("rde=info,warn,wgpu_hal=error,layershellev=error"));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -189,6 +194,8 @@ pub struct Shell {
     layer: LayerState,
     /// Transições de abertura das superfícies.
     animations: UiAnimations,
+    /// Estado visual/ações de captura de tela e gravação.
+    capture: CaptureState,
     /// O shell está rodando como superfícies layer-shell.
     layer_shell: bool,
 }
@@ -235,6 +242,7 @@ impl Shell {
             network,
             layer,
             animations: UiAnimations::default(),
+            capture: CaptureState::bootstrap(),
             layer_shell,
         };
         shell.ensure_pinned_icons();
@@ -295,6 +303,9 @@ impl Shell {
             // A dock precisa refletir o fechamento de janelas quase na hora:
             // `pila msg windows` é barato e roda fora da thread da UI.
             iced::time::every(Duration::from_secs(1)).map(|_| Message::WindowsTick),
+            // Indicador de gravação em andamento (inclusive as iniciadas pelo
+            // atalho global do Pila em outro processo).
+            iced::time::every(Duration::from_millis(500)).map(|_| Message::CaptureStatusTick),
             iced::window::close_events().map(Message::WindowClosed),
             system::watch::config_watch(),
             system::watch::apps_watch(),
@@ -350,6 +361,7 @@ impl Shell {
             MessageGroup::Windows => self.handle_windows(message),
             MessageGroup::Hardware => self.handle_hardware(message),
             MessageGroup::Network => self.handle_network(message),
+            MessageGroup::Capture => self.handle_capture(message),
         }
     }
 }

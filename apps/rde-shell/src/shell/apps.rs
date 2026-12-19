@@ -242,53 +242,6 @@ impl Shell {
         }
     }
 
-    /// Executa uma ação do `.desktop` sem fechar o app principal.
-    pub(super) fn launch_action(&mut self, id: &str, action_id: &str) {
-        let Some(app) = self.apps.catalog.find(id).cloned() else {
-            tracing::warn!(app = %id, "ação pedida para app fora do catálogo");
-            return;
-        };
-        let known_ids: HashSet<String> = self
-            .apps
-            .last_windows
-            .iter()
-            .map(|window| window.id.clone())
-            .collect();
-        let identity = AppIdentity::from_app(&app);
-        let (program, name) = (identity.program, identity.name);
-        let pid = match app.launch_action(action_id) {
-            Ok(pid) => pid,
-            Err(err) => {
-                tracing::warn!(app = %app.id, action = %action_id, %err, "falha ao executar ação");
-                return;
-            }
-        };
-        tracing::info!(app = %app.id, action = %action_id, pid, "ação iniciada");
-        if !self.apps.running.contains(&app.id) {
-            self.apps.launching.insert(
-                app.id.clone(),
-                LaunchedApp {
-                    started: Instant::now(),
-                    program,
-                    name,
-                    known_ids,
-                    pid: Some(pid),
-                },
-            );
-            self.apps.last_launch_poll = Instant::now();
-            self.dock.last_anim_tick = Instant::now();
-        }
-        self.apps.running.insert(app.id.clone());
-        self.apps.focused_app = Some(app.id);
-        self.launcher.open = false;
-        if matches!(
-            self.overlays.surface,
-            Overlay::MenuBar(_) | Overlay::DockMenu(_) | Overlay::AppMenu
-        ) {
-            self.overlays.close();
-        }
-    }
-
     /// Ativa um app a partir da dock/Launchpad: se ele já está aberto, foca a
     /// janela existente; só lança um processo novo quando ele não está rodando.
     pub(super) fn activate_app(&mut self, id: &str) -> Task<Message> {
@@ -304,7 +257,7 @@ impl Shell {
             self.launcher.close();
             if matches!(
                 self.overlays.surface,
-                Overlay::AppMenu | Overlay::MenuBar(_) | Overlay::DockMenu(_)
+                Overlay::MenuBar(_) | Overlay::DockMenu(_)
             ) {
                 self.overlays.close();
             }
@@ -342,16 +295,6 @@ impl Shell {
             };
             self.apps.icons.insert(id, icon);
         }
-    }
-
-    /// Ações declaradas pelo `.desktop` do app focado.
-    pub(super) fn focused_actions(&self) -> &[DesktopAction] {
-        self.apps
-            .focused_app
-            .as_deref()
-            .and_then(|id| self.apps.catalog.find(id))
-            .map(|app| app.actions.as_slice())
-            .unwrap_or(&[])
     }
 
     pub(super) fn is_pinned(&self, id: &str) -> bool {
@@ -403,11 +346,6 @@ impl Shell {
                 self.launch(&id);
                 self.rebuild_dock();
             }
-            Message::LaunchAppAction { app, action } => {
-                self.overlays.close();
-                self.launch_action(&app, &action);
-                self.rebuild_dock();
-            }
             Message::TogglePin(id) => {
                 self.overlays.close();
                 self.toggle_pin(&id);
@@ -420,12 +358,6 @@ impl Shell {
                 // Foca a janela existente se o Settings já estiver aberto;
                 // caso contrário, inicia o binário irmão de `rde`.
                 return self.activate_app("rde-settings");
-            }
-            Message::MinimizeFocused => {
-                self.window_action(false);
-            }
-            Message::CloseFocused => {
-                self.window_action(true);
             }
             Message::CloseApp(id) => {
                 self.close_app(&id);

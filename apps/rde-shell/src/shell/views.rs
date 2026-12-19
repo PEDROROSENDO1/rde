@@ -11,9 +11,7 @@ impl Shell {
             active_app: self.apps.focused_name.as_deref(),
             hardware: &self.hardware.status,
             control_center_open: self.overlays.control_center_open(),
-            app_menu_open: self.overlays.app_menu_open(),
             menu_bar_open: self.overlays.menu_bar_open(),
-            power_menu_open: self.overlays.power_menu_open(),
             calendar_open: self.overlays.calendar_open(),
             wifi: &self.network.wifi,
             wifi_selected: self.network.selected.as_deref(),
@@ -21,6 +19,9 @@ impl Shell {
             battery_history: &self.hardware.battery_history,
             battery_graph: &self.hardware.battery_graph,
             layer_shell: self.layer_shell,
+            recording: self.capture.recording,
+            recording_starting: self.capture.recording_starting,
+            screenshot_pending: self.capture.screenshot_pending,
         }
     }
 
@@ -30,15 +31,19 @@ impl Shell {
             Overlay::ControlCenter => Some(ui::control_center::view(
                 &self.theme,
                 &self.hardware.status,
-                &self.network.wifi,
                 &self.config.top_bar,
                 self.config.theme_mode,
                 self.config.top_bar.height,
                 self.animations.control_center.value(),
+                self.capture.recording,
+                self.capture.recording_starting,
+                self.capture.record_pending,
+                self.capture.screenshot_pending,
             )),
             Overlay::MenuBar(menu) => Some(ui::menu_bar::overlay(
                 &self.theme,
                 *menu,
+                self.apps.focused_name.as_deref(),
                 self.apps.focused_app.is_some(),
                 self.config.top_bar.height,
                 self.animations.menu_bar.value(),
@@ -64,20 +69,6 @@ impl Shell {
                     self.animations.dock_menu.value(),
                 ))
             }
-            Overlay::AppMenu => {
-                let app_id = self.apps.focused_app.as_deref()?;
-                let name = self.apps.focused_name.as_deref().unwrap_or("Aplicativo");
-                Some(ui::app_menu::view(
-                    &self.theme,
-                    name,
-                    app_id,
-                    self.focused_actions(),
-                    self.is_pinned(app_id),
-                    self.apps.focused_window.is_some(),
-                    self.config.top_bar.height,
-                    self.animations.app_menu.value(),
-                ))
-            }
             Overlay::PowerMenu => Some(ui::dialogs::power_menu(
                 &self.theme,
                 &self.hardware.status,
@@ -98,6 +89,11 @@ impl Shell {
             Overlay::Info(page) => Some(ui::dialogs::view(
                 &self.theme,
                 *page,
+                self.animations.dialog.value(),
+            )),
+            Overlay::CaptureOptions => Some(ui::capture_dialog::view(
+                &self.theme,
+                &self.capture,
                 self.animations.dialog.value(),
             )),
         }

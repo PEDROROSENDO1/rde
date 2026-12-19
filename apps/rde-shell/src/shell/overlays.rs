@@ -5,20 +5,20 @@
 
 use super::*;
 use crate::ui::PowerAction;
-use crate::ui::{DockMenuState, InfoPage, MenuBar};
+use crate::ui::{CaptureDialogMode, DockMenuState, InfoPage, MenuBar};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
 pub enum Overlay {
     None,
     ControlCenter,
-    AppMenu,
     MenuBar(MenuBar),
     DockMenu(DockMenuState),
     PowerMenu,
     Calendar { month_offset: i32 },
     ConfirmPower(PowerAction),
     Info(InfoPage),
+    CaptureOptions,
 }
 
 pub struct OverlayState {
@@ -45,10 +45,6 @@ impl OverlayState {
 
     pub fn control_center_open(&self) -> bool {
         matches!(self.surface, Overlay::ControlCenter)
-    }
-
-    pub fn app_menu_open(&self) -> bool {
-        matches!(self.surface, Overlay::AppMenu)
     }
 
     pub fn menu_bar_open(&self) -> Option<MenuBar> {
@@ -119,18 +115,6 @@ impl Shell {
                 };
                 if open {
                     self.animations.start(Surface::ControlCenter);
-                }
-                self.launcher.open = false;
-            }
-            Message::ToggleAppMenu => {
-                let open = !self.overlays.app_menu_open() && self.apps.focused_app.is_some();
-                self.overlays.surface = if open {
-                    Overlay::AppMenu
-                } else {
-                    Overlay::None
-                };
-                if open {
-                    self.animations.start(Surface::AppMenu);
                 }
                 self.launcher.open = false;
             }
@@ -244,6 +228,14 @@ impl Shell {
                 self.overlays.show(Overlay::Info(page));
                 self.animations.start(Surface::Dialog);
                 self.launcher.open = false;
+            }
+            Message::OpenCaptureOptions => {
+                self.overlays.show(Overlay::CaptureOptions);
+                self.animations.start(Surface::Dialog);
+                self.launcher.close();
+                self.capture.dialog_mode = CaptureDialogMode::Screenshot;
+                self.capture.begin_windows_load();
+                return super::capture::windows_task();
             }
             Message::Power(action) => {
                 self.overlays.show(Overlay::ConfirmPower(action));

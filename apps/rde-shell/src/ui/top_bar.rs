@@ -1,8 +1,9 @@
 //! Headerbar do RocketDesktop.
 //!
 //! Estrutura (esquerda → direita):
-//! - marca (foguete, abre o menu de energia) + nome do app em foco (abre o
-//!   menu do app) + menus tradicionais (Arquivo, Editar, Exibir, Ajuda);
+//! - marca (foguete, abre o menu de energia) + nome do app em foco (apenas
+//!   texto informativo, sem menu) + menus tradicionais (Arquivo, Editar,
+//!   Exibir, Ajuda);
 //! - relógio centralizado;
 //! - status do sistema (Wi-Fi, volume, bateria) + Control Center.
 //!
@@ -15,7 +16,7 @@ use crate::ui::{MenuBar, Message, TopBarView, menu_bar, popups};
 use iced::widget::{Space, column, container, mouse_area, row};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use iced_shadcn::{PopoverProps, PopoverSize, popover};
-use rde_core::{TopBarConfig, truncate_label};
+use rde_core::TopBarConfig;
 use rde_ui::icons;
 use rde_ui::prelude::*;
 
@@ -62,8 +63,7 @@ pub fn view<'a>(
 }
 
 fn left_group<'a>(theme: &'a RdeTheme, data: &TopBarView<'a>) -> Element<'a, Message> {
-    let label = data.active_app.unwrap_or("Desktop");
-    let (app, _) = truncate_label(label, 16);
+    let app = menu_bar::app_label(data.active_app);
 
     let mark = container(icons::icon(icons::rocket().clone(), 13.0, theme.accent()))
         .width(Length::Fixed(menu_bar::MARK_WIDTH))
@@ -87,34 +87,8 @@ fn left_group<'a>(theme: &'a RdeTheme, data: &TopBarView<'a>) -> Element<'a, Mes
         }
     });
 
-    let content = row![
-        strong(theme, app, 12.5, theme.text_primary()),
-        Space::new().width(5),
-        icons::icon(icons::chevron_down().clone(), 12.0, theme.text_muted()),
-    ]
-    .align_y(Alignment::Center)
-    .spacing(0);
-
-    // Largura fixa: a posição dos menus (e do popup) é calculada a partir
-    // dela, então ela não pode variar com o nome do app.
-    let content = container(content)
-        .width(Length::Fixed(menu_bar::NAME_WIDTH))
-        .align_y(Alignment::Center);
-
-    // O nome abre o menu do app focado; sem app (Desktop), cai no menu de
-    // energia para não deixar a área sem ação.
-    let (message, active) = match data.active_app {
-        Some(_) => (Message::ToggleAppMenu, data.app_menu_open),
-        None => (Message::TogglePowerMenu, data.power_menu_open),
-    };
-
-    let name = bar_content_button(
-        theme,
-        content,
-        active,
-        Some(message),
-        menu_bar::NAME_PADDING,
-    );
+    // Apenas exibe o nome do app focado; sem botão, chevron ou menu.
+    let name = strong(theme, app, menu_bar::NAME_FONT_SIZE, theme.text_primary());
 
     let mut group = row![mark, Space::new().width(menu_bar::MARK_GAP), name]
         .align_y(Alignment::Center)
@@ -264,6 +238,14 @@ fn right_group<'a>(
         }
     }
 
+    if data.recording || data.recording_starting {
+        group = group.push(recording_pill(theme, data.recording));
+    }
+
+    if data.screenshot_pending {
+        group = group.push(capturing_pill(theme));
+    }
+
     group = group.push(divider(theme));
     group = group.push(icon_pill(
         theme,
@@ -278,6 +260,86 @@ fn right_group<'a>(
         .align_x(Alignment::End)
         .align_y(Alignment::Center)
         .into()
+}
+
+fn recording_pill<'a>(theme: &'a RdeTheme, active: bool) -> Element<'a, Message> {
+    let foreground = if active {
+        theme.danger()
+    } else {
+        alpha(theme.danger(), 0.72)
+    };
+    let dot = container(Space::new())
+        .width(Length::Fixed(7.0))
+        .height(Length::Fixed(7.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if active {
+                theme.danger()
+            } else {
+                alpha(theme.danger(), 0.55)
+            })),
+            border: Border {
+                radius: 999.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        });
+    let content = row![
+        dot,
+        Space::new().width(5),
+        strong(theme, if active { "REC" } else { "REC…" }, 10.5, foreground),
+    ]
+    .align_y(Alignment::Center);
+
+    let pill = container(content)
+        .height(Length::Fixed(BAR_CONTROL_HEIGHT))
+        .padding(Padding::from([0.0, 9.0]))
+        .align_y(Alignment::Center);
+
+    pressable(pill, Some(Message::ToggleRecording), move |hover, press| {
+        container::Style {
+            background: Some(Background::Color(alpha(
+                theme.danger(),
+                0.13 + 0.07 * hover + 0.05 * press,
+            ))),
+            text_color: Some(foreground),
+            border: Border {
+                color: alpha(theme.danger(), 0.30 + 0.15 * hover),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        }
+    })
+}
+
+fn capturing_pill<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
+    let content = row![
+        icons::icon(icons::image().clone(), 13.0, theme.accent()),
+        Space::new().width(5),
+        text(theme, "Capturando…", 10.5, theme.accent()),
+    ]
+    .align_y(Alignment::Center);
+
+    let pill = container(content)
+        .height(Length::Fixed(BAR_CONTROL_HEIGHT))
+        .padding(Padding::from([0.0, 9.0]))
+        .align_y(Alignment::Center);
+
+    pressable(pill, Some(Message::TakeScreenshot), move |hover, press| {
+        container::Style {
+            background: Some(Background::Color(alpha(
+                theme.accent(),
+                0.13 + 0.05 * hover + 0.04 * press,
+            ))),
+            text_color: Some(theme.accent()),
+            border: Border {
+                color: alpha(theme.accent(), 0.32 + 0.12 * hover),
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..container::Style::default()
+        }
+    })
 }
 
 fn wifi_pill<'a>(theme: &'a RdeTheme, data: &TopBarView<'a>) -> Element<'a, Message> {

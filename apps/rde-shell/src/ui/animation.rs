@@ -109,7 +109,6 @@ pub struct UiAnimations {
     pub launcher: Tween,
     pub control_center: Tween,
     pub power_menu: Tween,
-    pub app_menu: Tween,
     pub menu_bar: Tween,
     pub dock_menu: Tween,
     /// 0 = dock escondida abaixo da borda, 1 = visível (auto-hide).
@@ -124,7 +123,6 @@ impl Default for UiAnimations {
             launcher: Tween::new(Duration::from_millis(260), Curve::Quint),
             control_center: Tween::new(Duration::from_millis(230), Curve::Back),
             power_menu: Tween::new(Duration::from_millis(190), Curve::Back),
-            app_menu: Tween::new(Duration::from_millis(190), Curve::Back),
             menu_bar: Tween::new(Duration::from_millis(180), Curve::Back),
             dock_menu: Tween::new(Duration::from_millis(170), Curve::Back),
             dock_reveal: Tween::new(Duration::from_millis(220), Curve::Quint),
@@ -140,7 +138,6 @@ pub enum Surface {
     Launcher,
     ControlCenter,
     PowerMenu,
-    AppMenu,
     MenuBar,
     DockMenu,
     Calendar,
@@ -155,7 +152,6 @@ impl UiAnimations {
             Surface::Launcher => &mut self.launcher,
             Surface::ControlCenter => &mut self.control_center,
             Surface::PowerMenu => &mut self.power_menu,
-            Surface::AppMenu => &mut self.app_menu,
             Surface::MenuBar => &mut self.menu_bar,
             Surface::DockMenu => &mut self.dock_menu,
             Surface::Calendar => &mut self.calendar,
@@ -169,20 +165,18 @@ impl UiAnimations {
         let a = self.launcher.step(now);
         let b = self.control_center.step(now);
         let c = self.power_menu.step(now);
-        let d = self.app_menu.step(now);
-        let d2 = self.menu_bar.step(now);
-        let d3 = self.dock_menu.step(now);
-        let d4 = self.dock_reveal.step(now);
+        let d = self.menu_bar.step(now);
+        let d2 = self.dock_menu.step(now);
+        let d3 = self.dock_reveal.step(now);
         let e = self.calendar.step(now);
         let f = self.dialog.step(now);
-        a || b || c || d || d2 || d3 || d4 || e || f
+        a || b || c || d || d2 || d3 || e || f
     }
 
     pub fn is_active(&self, now: Instant) -> bool {
         self.launcher.is_active(now)
             || self.control_center.is_active(now)
             || self.power_menu.is_active(now)
-            || self.app_menu.is_active(now)
             || self.menu_bar.is_active(now)
             || self.dock_menu.is_active(now)
             || self.dock_reveal.is_active(now)

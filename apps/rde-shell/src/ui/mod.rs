@@ -4,8 +4,8 @@
 //! efeitos e reconciliação vivem no módulo `shell`.
 
 pub mod animation;
-pub mod app_menu;
 pub mod calendar;
+pub mod capture_dialog;
 pub mod control_center;
 pub mod dialogs;
 pub mod dock;

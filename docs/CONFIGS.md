@@ -61,6 +61,77 @@ superfície layer-shell `Background` por monitor. Se a resolução mudar, o cach
   usam a crate `image`.
 - Sem `wallpaper.source`, o fundo padrão do compositor continua valendo.
 
+## Captura de tela e gravação (`capture.ron`)
+
+As preferências de screenshot/gravação ficam em um arquivo separado,
+`~/.config/rocket/rde/capture.ron` (ou `$XDG_CONFIG_HOME/rocket/rde/capture.ron`),
+para que os comandos `rde capture ...` funcionem sem iniciar o shell. Ausente
+ou inválido, os padrões abaixo são usados; os valores são normalizados ao
+carregar (qualidade WebP 0–100, fps 1–120, CRF 0–63 etc.):
+
+```ron
+(
+    screenshot: (
+        lossless: false,       // true = WebP sem perdas (VP8L, ignora quality)
+        quality: 90,           // WebP com perdas (0–100)
+        include_cursor: true,  // grim -c
+    ),
+    recording: (
+        video_codec: Vp9,      // Vp9 (libvpx-vp9) ou Vp8 (libvpx)
+        audio_codec: Opus,     // Opus (libopus) ou Vorbis (libvorbis)
+        source: Monitor,       // Monitor (tela/região) ou Window (janela) no portal
+        audio: true,           // áudio do monitor padrão via pactl/.monitor
+        fps: 30,               // 1–120
+        quality: 32,           // CRF 0–63 (menor = melhor)
+        video_bitrate_kbps: 6000,
+        audio_bitrate_kbps: 128,
+        include_cursor: true,  // CursorMode::EMBEDDED no portal ScreenCast
+    ),
+    hotkeys: (
+        screenshot: "Print",       // tecla desejada no Pila
+        recording: "Mod+Shift+R",  // tecla desejada no Pila
+    ),
+)
+```
+
+- Destinos: `~/Pictures/screenshot_<timestamp>.webp` (ou `XDG_PICTURES_DIR`) e
+  `~/Videos/recording_<timestamp>.webm` (ou `XDG_VIDEOS_DIR`), com timestamp
+  local `AAAAMMDD-HHMMSS` e sufixo numérico se o arquivo já existir.
+- Alvos de screenshot: tela inteira (`grim`), região interativa
+  (`rde capture screenshot --region` ou o diálogo do Control Center, usando
+  `slurp` + `grim -g`) ou janela (`--window <id>` / lista de janelas do Pila,
+  usando `grim -T <id>`). `recording.source` define a origem padrão pedida ao
+  portal (`Monitor` = tela/monitor/região, `Window` = janela); o seletor do
+  portal do Pila escolhe o alvo concreto a cada início.
+- `rde capture config show|init|path` mostra/cria o caminho e o conteúdo
+  padrão.
+- Os atalhos globais **não** são lidos do `capture.ron` pelo compositor: o
+  instalador `rde capture hotkeys install` lê `hotkeys.screenshot`/`hotkeys.recording`
+  e grava em `~/.config/pila/config.toml` (`[bindings]`) comandos
+  `spawn <caminho-do-rde> capture screenshot` e
+  `spawn <caminho-do-rde> capture record toggle`.
+- O instalador lê primeiro o `config.toml` do Pila, detecta as teclas já
+  mapeadas (config do usuário + padrões do Pila quando `default-bindings = true`)
+  e **nunca sobrescreve** um binding existente; em conflito ele lista quem
+  ocupa a tecla e não grava nada. Use `hotkeys inspect`/`hotkeys plan` para
+  conferir, `--dry-run` para simular e `--screenshot-key`/`--recording-key`
+  (ou edite `hotkeys` no `capture.ron`) para escolher outra combinação.
+- O Pila recarrega o `config.toml` ao salvar; valide com
+  `pila --check-config --config ~/.config/pila/config.toml`.
+- A gravação usa o portal ScreenCast do compositor (`xdg-desktop-portal`; no
+  Pila, backend nativo), PipeWire e `ffmpeg`; o screenshot usa `grim`
+  (`wlr-screencopy`) e `ffmpeg`/`image` para WebP. Não há fallback X11.
+- Estado da gravação em andamento fica em `$XDG_RUNTIME_DIR/rde/recording.state`
+  (PID/caminho) e a parada cooperativa em `recording.stop`; o indicador `REC`
+  do shell lê esse estado periodicamente.
+- No Control Center, o cartão **Captura** reúne os atalhos **Capturar tela** e
+  **Gravar tela** e o botão **Tela inteira, região ou janela…**, que abre o
+  diálogo de opções (`Overlay::CaptureOptions`) em duas abas (Captura de tela /
+  Gravar tela). A aba de captura lista tela inteira, região e janelas abertas
+  do Pila (com botão **Atualizar** e destaque da janela em foco); a de gravação
+  oferece tela/região ou janela e, com gravação ativa, o botão **Parar
+  gravação**. O overlay é fechado antes da captura para não entrar no arquivo.
+
 ## Outras configurações do sistema
 
 As páginas **Energia**, **Rede e Wi-Fi**, **Bluetooth**, **Aplicativos padrão**

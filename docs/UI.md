@@ -63,27 +63,27 @@ Estilos de superfície em `rde-ui::style`:
 
 ## Headerbar (`apps/rde-shell/src/ui/top_bar.rs`)
 
-- esquerda: marca (menu de energia) + nome do app em foco (menu do app) +
-  menus tradicionais (Arquivo, Editar, Exibir, Ajuda);
+- esquerda: marca (menu de energia) + nome do app em foco (apenas texto
+  informativo, sem clique/menu) + menus tradicionais (Arquivo, Editar, Exibir,
+  Ajuda);
 - centro: relógio;
 - direita: rede, volume, bateria e Control Center.
 
 O nome acompanha a janela focada, reconciliada a partir de `pila msg windows`
-(`focused`). O menu do nome combina as ações de `[Desktop Action …]` do próprio
-`.desktop` com ações reais de janela (minimizar/fechar), além de fixar na dock e
-abrir uma nova janela. Os menus tradicionais (em `ui/menu_bar.rs`) trazem
-Arquivo (nova/fechar janela, preferências, sair), Editar (itens desabilitados,
-pois não há integração com o app focado), Exibir (Launchpad, Control Center,
-recarregar config) e Ajuda.
+(`focused`), sem abrir menu ao clicar. Os menus tradicionais (em
+`ui/menu_bar.rs`) trazem Arquivo (nova/fechar janela, preferências, sair),
+Editar (itens desabilitados, pois não há integração com o app focado), Exibir
+(Launchpad, Control Center, recarregar config) e Ajuda.
 
-O nome e os rótulos têm largura fixa; a posição do popup é calculada a partir
-dessa geometria, então ele abre exatamente sob o rótulo clicado e os itens ficam
-alinhados. Com um menu aberto, passar o ponteiro por outro rótulo troca para
-aquele menu. Sair da barra ou do popup agenda o fechamento (~240 ms, com
-cancelamento se o ponteiro voltar). Em **layer-shell** a barra é uma superfície
-pequena: os status abrem o Control Center e os menus da barra/menu do app usam a
-superfície de overlay (com a região de input limitada ao popup para os rótulos
-continuarem hoveráveis).
+O nome do app ocupa apenas a largura do texto (medida com as métricas da fonte
+do tema), então não há espaço vazio entre ele e o primeiro menu. A posição do
+popup é calculada a partir dessa mesma geometria, então ele abre sob o rótulo
+clicado e os itens ficam alinhados. Com um menu aberto, passar o ponteiro por
+outro rótulo troca para aquele menu. Sair da barra ou do popup agenda o
+fechamento (~240 ms, com cancelamento se o ponteiro voltar). Em **layer-shell**
+a barra é uma superfície pequena: os status abrem o Control Center e os menus
+da barra usam a superfície de overlay (com a região de input limitada ao popup
+para os rótulos continuarem hoveráveis).
 
 ## Dock (`apps/rde-shell/src/ui/dock.rs`)
 
@@ -158,8 +158,8 @@ posição do ponteiro sem interferir no clique esquerdo/scroll.
 - dock: `NewLayerShell` ancorada embaixo;
 - launcher: superfície própria ancorada abaixo da barra (a barra continua
   visível; a dock é desenhada dentro dela);
-- Control Center, menus da barra/menu do app/menu de contexto da dock e
-  diálogos: superfície overlay persistente, reaproveitada entre aberturas.
+- Control Center, menus da barra/menu de contexto da dock e diálogos:
+  superfície overlay persistente, reaproveitada entre aberturas.
 
 As superfícies da dock, do Launchpad e do overlay são **persistentes**: fechar
 um painel só limpa o conteúdo e desliga input/teclado (`SetInputRegion` +

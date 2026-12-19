@@ -30,6 +30,14 @@ impl InfoPage {
     }
 }
 
+/// Aba escolhida no diálogo de captura/gravação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptureDialogMode {
+    #[default]
+    Screenshot,
+    Record,
+}
+
 /// Menus tradicionais da barra, como em um app de desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuBar {
@@ -231,12 +239,8 @@ pub struct TopBarView<'a> {
     pub active_app: Option<&'a str>,
     pub hardware: &'a HardwareStatus,
     pub control_center_open: bool,
-    /// O menu do app focado está aberto.
-    pub app_menu_open: bool,
     /// Menu tradicional da barra aberto (layer-shell).
     pub menu_bar_open: Option<MenuBar>,
-    /// O menu de energia da marca está aberto.
-    pub power_menu_open: bool,
     /// O calendário do relógio está aberto.
     pub calendar_open: bool,
     pub wifi: &'a WifiState,
@@ -247,6 +251,11 @@ pub struct TopBarView<'a> {
     pub battery_graph: &'a [crate::system::battery::BatterySample],
     /// Em layer-shell os popovers da barra são substituídos pelo Control Center.
     pub layer_shell: bool,
+    /// Gravação de tela ativa (indicador REC clicável).
+    pub recording: bool,
+    pub recording_starting: bool,
+    /// Captura em andamento (feedback visual breve na barra).
+    pub screenshot_pending: bool,
 }
 
 pub struct DockView<'a> {

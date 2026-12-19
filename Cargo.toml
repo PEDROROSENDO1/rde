@@ -22,10 +22,12 @@ rust-version = "1.100"
 
 [workspace.dependencies]
 anyhow = "1.0.105"
+ashpd = { version = "0.14.0", default-features = false, features = ["tokio", "screencast"] }
 chrono = { version = "0.4.42", default-features = false, features = ["clock"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "7.0.0"
 futures = "0.3.31"
+lamco-pipewire = "0.13.0"
 # Somente wgpu; o resto dos backends/extras do default fica de fora.
 # Obs.: o iced-shadcn ainda habilita canvas/highlighter/lazy/tiny-skia/tokio
 # por conta própria (features do Cargo são unificadas no grafo).
@@ -55,8 +57,11 @@ shlex = "2.0.1"
 smallvec = "1.16.6"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
+tokio = { version = "1.54.2", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time"] }
+toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ttf-parser = "0.25.1"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
 xdg = "3.0.0"

@@ -16,9 +16,6 @@ impl Shell {
             system::windows::minimize(&window_id)
         };
         tracing::info!(window = %window_id, close, ok, "ação de janela");
-        if self.overlays.app_menu_open() {
-            self.overlays.close();
-        }
     }
 
     pub(super) fn apply_windows_snapshot(
@@ -104,9 +101,6 @@ impl Shell {
         {
             self.apps.focused_app = None;
             self.apps.focused_window = None;
-            if self.overlays.app_menu_open() {
-                self.overlays.close();
-            }
         }
         self.rebuild_dock();
     }
@@ -221,11 +215,6 @@ impl Shell {
         {
             self.apps.focused_app = None;
             self.apps.focused_window = None;
-            // O menu ficaria sem app de referência (e a superfície de overlay
-            // sem conteúdo bloquearia o restante da tela).
-            if self.overlays.app_menu_open() {
-                self.overlays.close();
-            }
             focus_changed = true;
         }
 

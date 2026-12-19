@@ -59,7 +59,15 @@ cargo build --release --workspace
   `power-profiles-daemon` (`powerprofilesctl`, opcional) para perfis de
   energia, `xdg-utils` (`xdg-mime`) para ler os aplicativos padrão, e
   `shadow` (`chfn`/`chpasswd`) com `polkit`/`pkexec` para alterar nome e senha
-  da conta.
+  da conta;
+- para captura de tela e gravação (Wayland, sem X11): `grim` (captura via
+  `wlr-screencopy`), `slurp` para selecionar uma região interativamente,
+  `ffmpeg` com `libwebp`/`libvpx`/`libopus`/`libvorbis`,
+  `pipewire`/`libpipewire-0.3` + `xdg-desktop-portal` com backend ScreenCast
+  (no Pila, o portal nativo `pila`), e opcionalmente `pactl`
+  (`pipewire-pulse`/PulseAudio) para o áudio do monitor padrão e
+  `notify-send` (`libnotify`) para os avisos — veja [Captura de tela e
+  gravação](#captura-de-tela-e-gravação).
 
 ### Dependências no Arch Linux
 
@@ -218,6 +226,138 @@ A escrita é atômica (`tmp + fsync + rename`) e o shell recarrega sozinho quand
 os arquivos mudam (watcher `notify`, sem polling). O índice de aplicativos usa
 `postcard` + fingerprint de caminho/tamanho/`mtime`, então editar, instalar ou
 remover um `.desktop` invalida o cache automaticamente.
+
+## Captura de tela e gravação
+
+O RDE captura a tela (WebP) e grava a tela em vídeo (WebM com VP8/VP9 +
+Opus/Vorbis) **somente em Wayland**, sem `x11grab`, `XRecord` ou `xdotool`:
+
+- **Screenshot** — `grim` (protocolo Wayland `wlr-screencopy`; quando chamado
+  por um atalho do Pila, respeita `PILA_OUTPUT` e captura o monitor sob o
+  ponteiro) gera PNG em memória; o RDE converte para WebP usando o encoder
+  WebP nativo (`image`, VP8L sem perdas) ou `ffmpeg`/`libwebp` com qualidade
+  configurável. Os arquivos vão para
+  `~/Pictures/screenshot_<AAAAMMDD-HHMMSS>.webp` (respeitando
+  `XDG_PICTURES_DIR`), sem sobrescrever capturas do mesmo segundo. O alvo pode
+  ser a **tela inteira**, uma **região** (`slurp` + `grim -g`, cancelar com
+  Esc não gera erro) ou uma **janela** específica da lista do Pila
+  (`grim -T <id>` via IPC de janelas do compositor).
+- **Gravação** — portal `org.freedesktop.portal.ScreenCast` (no Pila, o backend
+  nativo `portal`; funciona também em outros compositores via
+  `xdg-desktop-portal-wlr`, GNOME ou KDE) entrega um FD do PipeWire e o stream
+  escolhido; `lamco-pipewire` lê os quadros em thread dedicada; o RDE
+  normaliza para BGRA e envia por stdin ao `ffmpeg`, que codifica vídeo
+  (`libvpx`/`libvpx-vp9`) e, opcionalmente, o áudio do monitor padrão
+  (`pactl get-default-sink` + `.monitor`, `libopus` ou `libvorbis`) em
+  `~/Videos/recording_<AAAAMMDD-HHMMSS>.webm` (respeitando `XDG_VIDEOS_DIR`).
+  A origem padrão fica em `recording.source` do `capture.ron`
+  (`Monitor` = tela inteira/monitor/região ou `Window` = janela, conforme o
+  seletor do portal do Pila).
+
+Os atalhos globais são registrados pelo compositor Pila em
+`~/.config/pila/config.toml` (`[bindings]`), sem exigir `evdev`, `xbindkeys`
+ou permissão em `/dev/input`. O RDE lê esse arquivo, identifica as teclas já
+ocupadas (inclusive os padrões do Pila quando `default-bindings = true`) e o
+instalador **nunca sobrescreve** bindings existentes, como
+`Mod+Shift+S`/`Mod+Ctrl+S`.
+
+Configuração e comandos:
+
+```bash
+# Cria ~/.config/rocket/rde/capture.ron (opcional; ausente usa os padrões)
+./target/release/rde capture config init
+
+# Captura e gravação (também disponíveis no Control Center)
+./target/release/rde capture screenshot                    # tela inteira
+./target/release/rde capture screenshot --region           # slurp + grim
+./target/release/rde capture screenshot --window <id-pila> # janela específica
+./target/release/rde capture record toggle                 # inicia/para
+./target/release/rde capture record start --source monitor # portal: tela/região
+./target/release/rde capture record start --source window  # portal: janela
+./target/release/rde capture record status
+
+# Atalhos globais: inspeciona/planeja/instala sem sobrescrever nada
+./target/release/rde capture hotkeys inspect
+./target/release/rde capture hotkeys plan
+./target/release/rde capture hotkeys install
+./target/release/rde capture hotkeys install --screenshot-key Print --recording-key Mod+Shift+R
+pila --check-config --config ~/.config/pila/config.toml
+```
+
+Exemplo do que o instalador grava em `~/.config/pila/config.toml` (o Pila
+recarrega automaticamente ao salvar; o caminho do binário é o `current_exe`):
+
+```toml
+[bindings]
+"Print" = "spawn /caminho/absoluto/rde capture screenshot"
+"Mod+Shift+R" = "spawn /caminho/absoluto/rde capture record toggle"
+```
+
+As teclas desejadas ficam em `~/.config/rocket/rde/capture.ron` (`[hotkeys]`)
+ou podem ser passadas com `--screenshot-key`/`--recording-key`. Se a tecla
+escolhida já estiver mapeada (no config do usuário ou nos padrões do Pila), o
+instalador aborta com os conflitos listados e **não altera o arquivo**.
+
+No Control Center, os cartões **Capturar tela** e **Gravar tela** enviam
+`Message::TakeScreenshot` / `Message::ToggleRecording`, que executam a
+captura/gravação em `Task::perform` fora da thread da UI; o botão **Tela
+inteira, região ou janela…** e o cartão **Captura** abrem o diálogo de opções.
+Na barra, o indicador `REC` (pílula vermelha clicável) também reflete
+gravações iniciadas pelo atalho global em outro processo, e a pílula
+**Capturando…** dá feedback durante o screenshot.
+
+O diálogo **Capturar e gravar** tem duas abas no estilo GNOME:
+**Captura de tela** (Tela inteira, Região e lista de janelas do Pila, com
+atualização e destaque da janela em foco) e **Gravar tela** (Tela ou região /
+Janela, que abrem o seletor do portal ScreenCast; com uma gravação ativa,
+mostra o estado, a pílula `REC` e o botão **Parar gravação**). O diálogo fecha
+antes de capturar/gravar para não aparecer no PNG/WebM.
+
+### Dependências e permissões (captura/gravação)
+
+```bash
+# Arch Linux: captura, codificação, portal e áudio do sistema
+sudo pacman -S --needed grim slurp ffmpeg pipewire pipewire-pulse   xdg-desktop-portal xdg-desktop-portal-wlr libnotify
+
+# Para compilar (além de base-devel/pkgconf/rustup/wayland/libxkbcommon)
+sudo pacman -S --needed pipewire pkgconf clang
+```
+
+- `grim` é usado para screenshots (tela/janela) e `slurp` para a opção
+  interativa de região (`slurp` + `grim -g`); `wl-clipboard` é opcional se o
+  usuário quiser copiar para o clipboard (existe no config do Pila).
+- `ffmpeg` precisa dos encoders `libwebp`, `libvpx`, `libvpx-vp9`, `libopus` e
+  `libvorbis` (pacote do Arch inclui todos).
+- `libpipewire-0.3`/headers (`pkg-config libpipewire-0.3`, `libspa-0.2`) são
+  necessários no build para `lamco-pipewire`; o runtime usa PipeWire (ou
+  PipeWire-Pulse) e `xdg-desktop-portal` com um backend que implemente
+  ScreenCast (`pila`, `xdg-desktop-portal-wlr`, GNOME ou KDE). Para conferir o
+  backend no Pila:
+
+  ```bash
+  cat ~/.config/xdg-desktop-portal/portals.conf   # ScreenCast=pila
+  pila msg captures                              # capturas ativas
+  ```
+
+- **Nenhuma permissão em `/dev/input` é necessária**: os atalhos são do Pila,
+  não há leitura de eventos de teclado (`evdev`) nem grupo `input`.
+- `grim` usa a captura direta do compositor; no Pila, `[permissions] enforce =
+  false` (padrão) permite a captura; com `enforce = true`, adicione uma regra
+  `[[permission]]` permitindo `grim`/o binário `rde` conforme a documentação do
+  Pila. O ScreenCast do portal mostra o seletor de monitor do compositor a
+  cada início (o RDE usa `PersistMode::DoNot`).
+- **Verificação**: o fluxo Wayland foi validado nesta máquina no **Pila
+  0.12.1** (compositor + backend nativo `pila` do `xdg-desktop-portal`):
+  `rde capture screenshot` pelo `grim`/`ext-image-copy-capture` e
+  `rde capture record toggle` pelo Portal ScreenCast + PipeWire + `ffmpeg`
+  (WebM VP9 + Opus com áudio do monitor e `-shortest`), conferido com
+  `ffprobe`. O código foi desenhado para qualquer compositor Wayland com
+  `xdg-desktop-portal` ScreenCast e `wlr-screencopy`/`ext-image-copy-capture`;
+  **Sway/wlroots**, **GNOME/Mutter** e **KDE/KWin** não estavam instalados
+  nesta máquina e devem ser verificados com o backend de portal correspondente
+  (`xdg-desktop-portal-wlr`/`-gnome`/`-kde`) usando os mesmos comandos
+  `rde capture screenshot` / `rde capture record toggle`, `status` e
+  `ffprobe` no `.webm`.
 
 ## Logs
 

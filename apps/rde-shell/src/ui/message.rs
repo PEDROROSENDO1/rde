@@ -1,12 +1,13 @@
 //! Mensagens (intenções) enviadas pelas views ao controlador do shell.
 
-use super::model::{DragSource, InfoPage, MenuAction, MenuBar, PowerAction};
+use super::model::{CaptureDialogMode, DragSource, InfoPage, MenuAction, MenuBar, PowerAction};
 use crate::system::network::WifiState;
 use crate::system::session::CompositorState;
 use crate::system::windows::WindowInfo;
 use iced::Point;
 use iced::window;
 use rde_core::AppCatalog;
+use rde_platform::capture_config::RecordingSource;
 use rde_ui::icons::AppIcon;
 use std::collections::HashMap;
 
@@ -33,24 +34,13 @@ pub enum Message {
     },
 
     /// Abre uma nova janela do app, mesmo que ele já esteja em execução (usado
-    /// pelo "Nova janela" do menu da HeaderBar).
+    /// pelo "Abrir nova instância" do menu da dock).
     LaunchNewWindow(String),
-    /// Executa uma ação declarada no `.desktop` do app focado.
-    LaunchAppAction {
-        app: String,
-        action: String,
-    },
     TogglePin(String),
     LaunchSettings,
     OpenLauncher,
     ToggleLauncher,
     ToggleControlCenter,
-    /// Abre/fecha o menu de contexto do app focado, ancorado no nome da
-    /// headerbar.
-    ToggleAppMenu,
-    /// Minimiza/fecha a janela que está em foco no compositor.
-    MinimizeFocused,
-    CloseFocused,
     /// Abre/fecha o menu de energia ancorado na marca da headerbar.
     TogglePowerMenu,
     /// Abre/fecha o calendário ancorado no relógio da headerbar.
@@ -155,6 +145,31 @@ pub enum Message {
     Power(PowerAction),
     ConfirmPower,
     CancelPower,
+
+    /// Abre o diálogo de opções de captura/gravação (tela, região ou janela).
+    OpenCaptureOptions,
+    /// Alterna a aba do diálogo entre captura de tela e gravação.
+    CaptureDialogModeChanged(CaptureDialogMode),
+    /// Recarrega a lista de janelas abertas do diálogo de captura.
+    RefreshCaptureWindows,
+    /// Captura de tela inteira (WebP) pelo Control Center / atalho Pila.
+    TakeScreenshot,
+    /// Captura uma região escolhida com `slurp`.
+    TakeScreenshotRegion,
+    /// Captura uma janela específica pelo ID do toplevel do Pila.
+    TakeScreenshotWindow(String),
+    /// Lista de janelas carregada para o diálogo de captura.
+    CaptureWindowsLoaded(Option<Vec<WindowInfo>>),
+    /// Resultado assíncrono da captura: caminho salvo ou erro.
+    ScreenshotFinished(Result<String, String>),
+    /// Inicia ou para a gravação WebM (VP8/VP9 + Opus/Vorbis).
+    ToggleRecording,
+    /// Inicia a gravação escolhendo a origem no portal (tela/região ou janela).
+    StartRecordingSource(RecordingSource),
+    /// Resultado assíncrono do toggle de gravação.
+    RecordingToggled(Result<String, String>),
+    /// Atualiza o indicador visual com o estado lido do processo de gravação.
+    CaptureStatusTick,
 }
 
 /// Grupo de responsabilidade de uma mensagem, usado pelo roteador do shell
@@ -169,6 +184,7 @@ pub enum MessageGroup {
     Windows,
     Hardware,
     Network,
+    Capture,
 }
 
 impl Message {
@@ -186,13 +202,7 @@ impl Message {
             | Redraw
             | AnimTick => MessageGroup::Runtime,
 
-            LaunchNewWindow(_)
-            | LaunchAppAction { .. }
-            | TogglePin(_)
-            | LaunchSettings
-            | MinimizeFocused
-            | CloseFocused
-            | CloseApp(_) => MessageGroup::Apps,
+            LaunchNewWindow(_) | TogglePin(_) | LaunchSettings | CloseApp(_) => MessageGroup::Apps,
 
             OpenLauncher
             | ToggleLauncher
@@ -202,7 +212,6 @@ impl Message {
             | LauncherPage(_) => MessageGroup::Launcher,
 
             ToggleControlCenter
-            | ToggleAppMenu
             | TogglePowerMenu
             | ToggleCalendar
             | MenuBarOpen(_)
@@ -216,6 +225,7 @@ impl Message {
             | CalendarNext
             | CalendarToday
             | CloseOverlays
+            | OpenCaptureOptions
             | ShowInfo(_)
             | Power(_)
             | ConfirmPower
@@ -239,6 +249,18 @@ impl Message {
             ToggleMute | VolumeSet(_) | VolumeApply | VolumeQuick(_) | ToggleMicMute
             | MicVolumeSet(_) | MicVolumeStep(_) | MicVolumeApply | BrightnessSet(_)
             | BrightnessApply => MessageGroup::Hardware,
+
+            CaptureDialogModeChanged(_)
+            | RefreshCaptureWindows
+            | TakeScreenshot
+            | TakeScreenshotRegion
+            | TakeScreenshotWindow(_)
+            | CaptureWindowsLoaded(_)
+            | ScreenshotFinished(_)
+            | ToggleRecording
+            | StartRecordingSource(_)
+            | RecordingToggled(_)
+            | CaptureStatusTick => MessageGroup::Capture,
 
             ToggleWifi
             | WifiRefresh

@@ -288,8 +288,12 @@ impl Shell {
             }));
         } else if let Some(id) = self.layer.overlay_window {
             let desired = if let Some(menu) = self.overlays.menu_bar_open() {
-                let (x, y, width, height) =
-                    ui::menu_bar::popup_rect(menu, self.config.top_bar.height);
+                let (x, y, width, height) = ui::menu_bar::popup_rect(
+                    &self.theme,
+                    menu,
+                    self.apps.focused_name.as_deref(),
+                    self.config.top_bar.height,
+                );
                 OverlayInput::Popup {
                     x: x.round() as i32,
                     y: y.round() as i32,

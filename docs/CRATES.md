@@ -34,7 +34,14 @@
 | `wayland-client` / `wayland-protocols-wlr` | `rde-platform`, `rde-wallpaper` | `wlr-output-management` (monitores) e `wlr-layer-shell` + `wl_shm` (papel de parede) |
 | `image` | `rde-platform` | Decodificação/geração de PNG, JPEG, WebP, BMP, TIFF e GIF dos papéis de parede (AVIF via `ffmpeg`) |
 | `fast_image_resize` | `rde-platform` | Redimensionamento de imagens estáticas para a resolução exata do monitor |
-| `libc` | `rde-platform` | Sinalizar/verificar o PID do daemon `rde-wallpaper`, UID atual e checagem de root em `account` |
+| `libc` | `rde-platform` | Sinalizar/verificar o PID do daemon `rde-wallpaper`, UID atual e checagem de root em `account`, runtime de gravação |
+| `ashpd` 0.14 | `rde-platform::recording` | Portal `org.freedesktop.portal.ScreenCast` (D-Bus/zbus): seleção de monitor e FD do PipeWire |
+| `lamco-pipewire` 0.13 | `rde-platform::recording` | Leitura dos quadros do stream PipeWire em thread dedicada (`PipeWireThreadManager`, conversão BGRA) |
+| `tokio` | `rde-platform::recording` | Runtime assíncrono do cliente D-Bus/portal durante a gravação |
+| `toml` | `rde-platform::hotkeys` | Leitura/validação e inserção preservando formato de `~/.config/pila/config.toml` (`[bindings]`) |
+| `ffmpeg` (externo) | `rde-platform::capture/recording` | Encoder WebP com perdas (`libwebp`) e gravador WebM (`libvpx`/`libvpx-vp9` + `libopus`/`libvorbis`) |
+| `grim` (externo) | `rde-platform::capture` | Captura Wayland `wlr-screencopy` (`PILA_OUTPUT` para monitor sob o ponteiro, `-g` para região e `-T` para janela) |
+| `slurp` (externo) | `rde-platform::capture` | Seleção interativa de região (geometria para `grim -g`) |
 
 ## `iced_layershell` e o patch local
 
@@ -54,13 +61,14 @@ remove um import não usado. Remova o patch quando upstream corrigir.
 | `criterion` / `divan` | Benchmarks de catálogo, busca e reconciliação de janelas. |
 | `cargo-audit` / `cargo-deny` | Podem entrar no CI. |
 | `ignore` / `rayon` | `rde-files` usa `std::fs`, cacheia os índices filtrados/ordenados e lê diretórios fora da UI thread; reavaliar `rayon` se a leitura de pastas gigantes virar gargalo e `ignore` se a busca recursiva crescer. |
-| `toml_edit` | Não se aplica: o RDE usa RON, não TOML. |
+| `toml_edit` | Não adotado: `rde` usa RON e, para o `config.toml` do Pila, insere linhas preservando o texto com `toml` sem reformatar o arquivo. |
 | `jwalk` | Não adicionar; a própria crate recomenda alternativas. |
 | `mpris`, `networkmanager`, `bluez-async` | Evitar a stack D-Bus antiga; usar `zbus`. |
 | `notify-rust` | Só faz sentido quando houver servidor de notificações. |
 | `sys-mount` | Evitar privilégio; `rde-platform::storage` usa UDisks2 via `zbus` para montar/desmontar (política Polkit do UDisks2 não pede senha para dispositivos removíveis no usuário ativo) e mantém `lsblk`/`mount`/`umount`/`wipefs`/`mkfs.*` com `pkexec`/`sudo` para formatação e fallback. |
 | `zip`, `tar`, `sevenz-rust` | Não adotados: `rde-platform::archive` usa `bsdtar`/libarchive (com fallbacks `tar`/`unzip`/`zip`/`7z`), cobrindo tar/tar.*/zip/7z e níveis de compressão sem aumentar o binário. |
-| `ashpd`, `rfd`, `regex`, `sysinfo`, `kamadak-exif`, `blake3`, `wl-clipboard-rs`, `tokio-util`, `rkyv` | Thumbnails e integrações futuras; ainda não usados por Settings/Files. |
+| `ashpd` | Adotado em `rde-platform::recording` (ScreenCast); ainda candidato para notificações/UPower no futuro. |
+| `rfd`, `regex`, `sysinfo`, `kamadak-exif`, `blake3`, `wl-clipboard-rs`, `tokio-util`, `rkyv` | Thumbnails e integrações futuras; ainda não usados por Settings/Files. |
 
 ## Estado do layer-shell
 

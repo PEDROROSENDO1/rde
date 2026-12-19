@@ -9,3 +9,4 @@ freedesktop-icons = "0.4.0"
 iced.workspace = true
 iced-shadcn.workspace = true
 rde-core.workspace = true
+ttf-parser.workspace = true

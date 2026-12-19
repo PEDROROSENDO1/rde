@@ -92,6 +92,18 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
   `~/.local/share/applications` + ícone no tema e execução com `chmod +x`;
 - `status` — volume/brilho e capacidades de hardware;
 - `windows` — janelas via IPC do `pila`, com timeout;
+- `capture` — screenshot Wayland (`grim` + WebP via `image`/`ffmpeg`) em
+  `~/Pictures/screenshot_<timestamp>.webp`; alvos: tela inteira, região
+  (`slurp` + `grim -g`) e janela (`grim -T <id>`);
+- `recording` — gravação WebM VP8/VP9 + Opus/Vorbis via portal ScreenCast,
+  PipeWire (`lamco-pipewire`) e `ffmpeg`, com estado/toggle cooperativo em
+  `$XDG_RUNTIME_DIR/rde/` (`~/Videos/recording_<timestamp>.webm`); origem
+  `Monitor` (tela/região) ou `Window` (janela) no `SelectSources`;
+- `capture_config` — `~/.config/rocket/rde/capture.ron` (qualidade WebP,
+  codecs, origem da gravação, fps, áudio, cursor e teclas desejadas);
+- `hotkeys` — leitura/inspeção de `~/.config/pila/config.toml` (`[bindings]`),
+  detecção de conflitos (inclusive padrões do Pila) e instalação sem
+  sobrescrever bindings existentes;
 - `workspaces` — lista/troca de workspaces via `pila msg`;
 - `process` — executável/casamento de janela e encerramento best-effort;
 - `clock`/`watch` — streams de ticks e de mudanças de config/apps, da pasta
@@ -107,11 +119,11 @@ Processo único do shell. As superfícies são módulos independentes:
 - `ui/top_bar.rs` — headerbar;
 - `ui/dock.rs` — dock;
 - `ui/launcher.rs` — grade de aplicativos;
-- `ui/app_menu.rs` — menu do app focado;
 - `ui/menu_bar.rs` — menus tradicionais (Arquivo/Editar/Exibir/Ajuda);
 - `ui/dock_menu.rs` — menu de contexto dos apps da dock;
 - `ui/animation.rs` — transições de abertura das superfícies;
-- `ui/control_center.rs` — volume, bateria, rede, energia;
+- `ui/control_center.rs` — sliders de dispositivos (volume, microfone, brilho, bateria) e captura/gravação;
+- `ui/capture_dialog.rs` — diálogo em abas de captura/gravação (tela inteira, região, janelas do Pila, origem do portal);
 - `system/` — leitura de `/sys`, watcher de configuração.
 
 `ui/` contém apenas views e DTOs: `message.rs` define `Message`/`MessageGroup`,
@@ -126,9 +138,11 @@ Processo único do shell. As superfícies são módulos independentes:
 - `shell/dock.rs` — itens, hover, arrasto, auto-hide (geometria única em
   `ui::dock::DockMetrics`);
 - `shell/launcher.rs`, `shell/overlays.rs`, `shell/network.rs`,
-  `shell/hardware.rs`, `shell/windows.rs`, `shell/runtime.rs` — estado e
-  handlers do respectivo componente; os overlays usam a máquina de estados
-  `Overlay` (apenas uma superfície aberta por vez);
+  `shell/hardware.rs`, `shell/windows.rs`, `shell/runtime.rs`,
+  `shell/capture.rs` — estado e handlers do respectivo componente; os overlays
+  usam a máquina de estados `Overlay` (apenas uma superfície aberta por vez);
+- `capture_cli.rs` — subcomandos `rde capture screenshot|record|hotkeys|config`
+  (atalhos do Pila e scripts), sem iniciar o iced;
 - `shell/layer.rs` — superfícies layer-shell persistentes, input e teclado.
 
 O modo padrão (`cargo run -p rde-shell`) é uma janela de preview. Com
