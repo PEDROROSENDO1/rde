@@ -5,12 +5,13 @@
 //! mensagens continuam sendo definidos por cada app.
 
 use crate::icons;
+use crate::style;
 use crate::theme::{RdeTheme, alpha};
-use iced::widget::{Space, column, container, row, scrollable, svg};
+use iced::widget::{Space, column, container, mouse_area, row, scrollable, svg};
 use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
 use std::borrow::Cow;
 
-use super::controls::{icon_badge, pressable, section_label, strong, text};
+use super::controls::{pressable, section_label, text};
 
 /// Largura fixa do painel da barra lateral (sem o separador de 1 px).
 pub const SIDEBAR_WIDTH: f32 = 224.0;
@@ -27,6 +28,10 @@ pub struct SidebarItem<'a, Message> {
     pub trailing: Option<Element<'a, Message>>,
     /// Empurra o `trailing` para a borda direita com um espaço flexível.
     pub trailing_align_end: bool,
+    /// Mensagem opcional ao entrar com o ponteiro (usada por arrasto/drop).
+    pub on_enter: Option<Message>,
+    /// Mensagem opcional ao sair com o ponteiro.
+    pub on_exit: Option<Message>,
 }
 
 impl<'a, Message> SidebarItem<'a, Message> {
@@ -44,7 +49,21 @@ impl<'a, Message> SidebarItem<'a, Message> {
             on_press,
             trailing: None,
             trailing_align_end: false,
+            on_enter: None,
+            on_exit: None,
         }
+    }
+
+    /// Dispara uma mensagem quando o ponteiro entra no item.
+    pub fn on_enter(mut self, message: Message) -> Self {
+        self.on_enter = Some(message);
+        self
+    }
+
+    /// Dispara uma mensagem quando o ponteiro sai do item.
+    pub fn on_exit(mut self, message: Message) -> Self {
+        self.on_exit = Some(message);
+        self
     }
 
     /// Exibe o item em tom esmaecido quando não está ativo.
@@ -78,40 +97,18 @@ impl<'a, Message> SidebarGroup<'a, Message> {
 
 /// Propriedades do componente [`sidebar`].
 pub struct SidebarProps<'a, Message> {
-    pub icon: svg::Handle,
-    pub title: &'a str,
-    pub subtitle: &'a str,
     pub groups: Vec<SidebarGroup<'a, Message>>,
-    pub footer: Element<'a, Message>,
+    /// Rodapé opcional (atalhos, status etc.). Não use para branding do app.
+    pub footer: Option<Element<'a, Message>>,
 }
 
 /// Barra lateral padrão dos apps: painel de 224 px, separador vertical,
-/// cabeçalho com badge, navegação rolável agrupada e rodapé.
+/// navegação rolável agrupada e rodapé opcional.
 pub fn sidebar<'a, Message: Clone + 'a>(
     theme: &'a RdeTheme,
     props: SidebarProps<'a, Message>,
 ) -> Element<'a, Message> {
-    let SidebarProps {
-        icon,
-        title,
-        subtitle,
-        groups,
-        footer,
-    } = props;
-
-    let header = row![
-        icon_badge(theme, icon, true, 34.0),
-        Space::new().width(10),
-        column![
-            strong(theme, title, 14.0, theme.text_primary()),
-            text(theme, subtitle, 10.5, theme.text_muted()),
-        ]
-        .spacing(1),
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    let header = container(header).padding(Padding::from([14.0, 12.0]));
+    let SidebarProps { groups, footer } = props;
 
     let mut nav = column![].spacing(2).width(Length::Fill);
     for (index, group) in groups.into_iter().enumerate() {
@@ -135,22 +132,23 @@ pub fn sidebar<'a, Message: Clone + 'a>(
         bottom: 8.0,
         left: 8.0,
     }))
+    .direction(style::thin_scrollbar())
+    .style(style::scrollbar(theme))
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let footer = container(footer).padding(Padding::from([10.0, 14.0]));
+    let mut body = column![nav].width(Length::Fill).height(Length::Fill);
+    if let Some(footer) = footer {
+        body = body.push(container(footer).padding(Padding::from([10.0, 14.0])));
+    }
 
-    let panel = container(
-        column![header, nav, footer]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fixed(SIDEBAR_WIDTH))
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(alpha(theme.text_primary(), 0.035))),
-        ..container::Style::default()
-    });
+    let panel = container(body)
+        .width(Length::Fixed(SIDEBAR_WIDTH))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(alpha(theme.text_primary(), 0.035))),
+            ..container::Style::default()
+        });
 
     let separator = container(Space::new())
         .width(Length::Fixed(1.0))
@@ -167,6 +165,8 @@ fn sidebar_item<'a, Message: Clone + 'a>(
     theme: &'a RdeTheme,
     item: SidebarItem<'a, Message>,
 ) -> Element<'a, Message> {
+    let on_enter = item.on_enter;
+    let on_exit = item.on_exit;
     let fg = if item.active {
         theme.accent()
     } else if item.muted {
@@ -195,7 +195,7 @@ fn sidebar_item<'a, Message: Clone + 'a>(
         .width(Length::Fill);
 
     let active = item.active;
-    pressable(content, Some(item.on_press), move |hover, press| {
+    let base = pressable(content, Some(item.on_press), move |hover, press| {
         container::Style {
             background: Some(Background::Color(if active {
                 alpha(theme.accent(), 0.14 + hover * 0.05)
@@ -214,5 +214,16 @@ fn sidebar_item<'a, Message: Clone + 'a>(
             },
             ..container::Style::default()
         }
-    })
+    });
+    if on_enter.is_none() && on_exit.is_none() {
+        return base;
+    }
+    let mut area = mouse_area(base);
+    if let Some(message) = on_enter {
+        area = area.on_enter(message);
+    }
+    if let Some(message) = on_exit {
+        area = area.on_exit(message);
+    }
+    area.into()
 }

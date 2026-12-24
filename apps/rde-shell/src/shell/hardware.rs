@@ -10,6 +10,10 @@ pub struct HardwareState {
     /// Pontos do gráfico reduzidos uma vez por mudança do histórico.
     pub battery_graph: Vec<BatterySample>,
     pub battery_graph_revision: u64,
+    /// Perfis de energia (power-profiles-daemon) exibidos no popup da bateria.
+    pub power: Option<rde_platform::power::PowerState>,
+    pub power_busy: bool,
+    pub power_error: Option<String>,
 }
 
 impl HardwareState {
@@ -21,6 +25,9 @@ impl HardwareState {
             battery_history,
             battery_graph,
             battery_graph_revision,
+            power: None,
+            power_busy: false,
+            power_error: None,
         }
     }
 }
@@ -76,6 +83,34 @@ impl Shell {
             Message::BrightnessSet(value) => self.hardware.status.brightness = value.min(100),
             Message::BrightnessApply => {
                 system::status::apply_brightness(self.hardware.status.brightness);
+            }
+            Message::PowerStateLoaded(state) => {
+                self.hardware.power = Some(state);
+                self.hardware.power_error = None;
+            }
+            Message::SetPowerProfile(profile) => {
+                if self.hardware.power_busy {
+                    return Task::none();
+                }
+                self.hardware.power_busy = true;
+                self.hardware.power_error = None;
+                return Task::perform(
+                    async move { rde_platform::power::set_profile(profile) },
+                    Message::PowerProfileApplied,
+                );
+            }
+            Message::PowerProfileApplied(result) => {
+                self.hardware.power_busy = false;
+                match result {
+                    Ok(()) => {
+                        self.hardware.power_error = None;
+                        return Task::perform(
+                            async { rde_platform::power::snapshot() },
+                            Message::PowerStateLoaded,
+                        );
+                    }
+                    Err(err) => self.hardware.power_error = Some(err),
+                }
             }
             _ => {}
         }

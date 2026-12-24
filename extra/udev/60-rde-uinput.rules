@@ -1,0 +1,3 @@
+# Permite ao usuário ativo da sessão acessar /dev/uinput, usado pelo mouse
+# virtual do AutoClick do RDE (funciona em Wayland sem depender do compositor).
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess"

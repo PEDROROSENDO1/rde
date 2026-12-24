@@ -177,8 +177,10 @@ pub fn text_button<'a, Message: Clone + 'a>(
         }
     };
 
-    let content =
-        container(text(theme, label, 12.0, foreground)).padding(Padding::from([6.0, 12.0]));
+    let content = container(text(theme, label, 12.0, foreground))
+        .height(Length::Fixed(style::CONTROL_HEIGHT))
+        .padding(Padding::from([0.0, 12.0]))
+        .align_y(Alignment::Center);
 
     pressable(content, on_press, move |hover, press| {
         if !enabled {

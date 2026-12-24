@@ -106,9 +106,41 @@ def_icon!(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#
 );
 
+// Glifos dos controles de janela no mesmo desenho dos botões do Pila
+// (`rpila/src/decoration.rs`): traço fino, viewBox 12×12, desenhados no hover
+// dentro das "bolinhas" coloridas.
+
+def_icon!(
+    window_minimize,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round"><path d="M3 6h6"/></svg>"#
+);
+
+def_icon!(
+    window_maximize,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"><path d="M6.6 3.4h2v2"/><path d="m6.7 5.3 1.9-1.9"/><path d="M5.4 8.6h-2v-2"/><path d="m5.3 6.7-1.9 1.9"/></svg>"#
+);
+
+def_icon!(
+    window_close,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="white" stroke-width="1.3" stroke-linecap="round"><path d="m3.2 3.2 5.6 5.6"/><path d="M8.8 3.2 3.2 8.8"/></svg>"#
+);
+
+def_icon!(
+    plus,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></svg>"#
+);
+
+def_icon!(
+    save,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7"/><path d="M7 3v4a1 1 0 0 0 1 1h7"/></svg>"#
+);
+
+// Pastas em duas camadas (aba/traseira translúcida + frente sólida), no mesmo
+// estilo preenchido dos arquivos. O tint do iced preserva o alfa, então a
+// opacidade cria o contraste duotone sem precisar de cores fixas.
 def_icon!(
     folder,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path fill-opacity=".5" d="M2.5 7.5A2.5 2.5 0 0 1 5 5h4.1c.66 0 1.28.3 1.7.82l1.02 1.26c.33.4.82.64 1.34.64H19a2.5 2.5 0 0 1 2.5 2.5v6.78A2.5 2.5 0 0 1 19 19.5H5A2.5 2.5 0 0 1 2.5 17z"/><path d="M2.5 11.25a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v5.5A2.75 2.75 0 0 1 18.75 19.5H5a2.5 2.5 0 0 1-2.5-2.5z"/></svg>"#
 );
 
 def_icon!(
@@ -173,47 +205,95 @@ def_icon!(
 
 def_icon!(
     image,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="3"/><circle cx="8.5" cy="8.5" r="1.6"/><path d="m20.5 14.5-3.2-3.2a2 2 0 0 0-2.8 0L5.5 20.5"/></svg>"#
 );
 
 def_icon!(
     music,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="15" r="2.5"/></svg>"#
 );
 
 def_icon!(
     video,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m16 12.5 5-3v7l-5-3z"/><rect x="2.5" y="5.5" width="13.5" height="13" rx="3"/></svg>"#
 );
 
+// Conjunto de arquivos: página preenchida com canto dobrado em duotone e
+// símbolo vazado por máscara (o tint do iced preserva o alfa, então o vazado
+// fica transparente sobre qualquer fundo). Todos usam a mesma silhueta 24×24.
 def_icon!(
     file,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
 );
 
 def_icon!(
     file_text,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><g fill="none" stroke="black" stroke-width="1.55" stroke-linecap="round"><path d="M8.4 12.6h7.2M8.4 15.6h7.2M8.4 18.6h4.4"/></g></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
 );
 
 def_icon!(
     file_code,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="m10 13-2 2 2 2"/><path d="m14 17 2-2-2-2"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><g fill="none" stroke="black" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="m10 12.9-2.5 2.5 2.5 2.5M14 12.9l2.5 2.5-2.5 2.5"/></g></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
+);
+
+def_icon!(
+    file_pdf,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><g fill="none" stroke="black" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M8 18.6v-5.5h1.25a1.35 1.35 0 0 1 0 2.7H8M12.1 18.6v-5.5h.9a1.45 1.45 0 0 1 1.45 1.45v2.6a1.45 1.45 0 0 1-1.45 1.45zM17.7 13.1h-1.9v5.5M15.8 15.8h1.6"/></g></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
+);
+
+def_icon!(
+    file_image,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><circle cx="9.6" cy="13.5" r="1.25" fill="black"/><path d="m7.8 18.8 2.6-2.6 1.7 1.7 1.5-1.4 2.2 2.3z" fill="black" stroke="black" stroke-width=".6" stroke-linejoin="round"/></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
+);
+
+def_icon!(
+    file_video,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><path d="m10.2 12.7 4.8 2.5-4.8 2.5z" fill="black" stroke="black" stroke-width=".8" stroke-linejoin="round"/></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
+);
+
+def_icon!(
+    file_audio,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><g fill="black" stroke="black" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"><path d="M10.1 18.1v-4.9l5.3-1.1v4.7" fill="none"/><ellipse cx="8.7" cy="18.1" rx="1.45" ry="1.1" stroke="none"/><ellipse cx="14" cy="17" rx="1.45" ry="1.1" stroke="none"/></g></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
+);
+
+def_icon!(
+    file_archive,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><g fill="none" stroke="black" stroke-width="1.35" stroke-linejoin="round"><rect x="10.2" y="11.4" width="3.6" height="8.2" rx="1.2"/><path d="M10.2 13.7h3.6M10.2 16h3.6M10.2 18.3h3.6" stroke-width="1.2"/></g></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
+);
+
+def_icon!(
+    file_sheet,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><defs><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24"><rect width="24" height="24" fill="white"/><g fill="none" stroke="black" stroke-width="1.35" stroke-linejoin="round"><rect x="8.3" y="12.2" width="7.8" height="7" rx="1.2"/><path d="M8.3 15.7h7.8M12.2 12.2v7"/></g></mask></defs><path mask="url(#m)" d="M6.5 3h7.4v3.8A2 2 0 0 0 15.9 8.8H20V19a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 19V5.5A2.5 2.5 0 0 1 6.5 3z"/><path fill-opacity=".45" d="M13.9 3L20 8.8h-4.1a2 2 0 0 1-2-2z"/></svg>"#
 );
 
 def_icon!(
     archive,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="19" height="5" x="2.5" y="3.5" rx="1.5"/><path d="M4.5 8.5v10A2.5 2.5 0 0 0 7 21h10a2.5 2.5 0 0 0 2.5-2.5v-10"/><path d="M10 12.5h4"/></svg>"#
 );
 
 def_icon!(
     folder_open,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path fill-opacity=".5" d="M2.5 7.5A2.5 2.5 0 0 1 5 5h4.1c.66 0 1.28.3 1.7.82l1.02 1.26c.33.4.82.64 1.34.64H19a2.5 2.5 0 0 1 2.5 2.5v2.3h-19z"/><path d="M18.2 10.5a1.35 1.35 0 0 1 1.31 1.68l-1.56 6.33a2 2 0 0 1-1.94 1.49H2.8a1.45 1.45 0 0 1-1.41-1.85l1.57-6.35a2.2 2.2 0 0 1 2.13-1.3z"/></svg>"#
 );
 
 def_icon!(
     folder_plus,
-    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>"#
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="white"><path fill-opacity=".5" d="M2.5 7.5A2.5 2.5 0 0 1 5 5h4.1c.66 0 1.28.3 1.7.82l1.02 1.26c.33.4.82.64 1.34.64H19a2.5 2.5 0 0 1 2.5 2.5v6.78A2.5 2.5 0 0 1 19 19.5H5A2.5 2.5 0 0 1 2.5 17z"/><path fill-rule="evenodd" d="M2.5 11.25a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v5.5A2.75 2.75 0 0 1 18.75 19.5H5a2.5 2.5 0 0 1-2.5-2.5zM11.1 11.6a.9.9 0 0 1 .9.9v1.6h1.6a.9.9 0 0 1 0 1.8H12v1.6a.9.9 0 0 1-1.8 0v-1.6H8.6a.9.9 0 0 1 0-1.8h1.6v-1.6a.9.9 0 0 1 .9-.9z"/></svg>"#
+);
+
+def_icon!(
+    filter,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5h17l-6.6 7.8v5.1L10.1 20v-7.2z"/></svg>"#
+);
+
+def_icon!(
+    menu,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M4 12h16"/><path d="M4 17h16"/></svg>"#
+);
+
+def_icon!(
+    sort,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4v16"/><path d="m5 7 3-3 3 3"/><path d="M16 20V4"/><path d="m13 17 3 3 3-3"/></svg>"#
 );
 
 def_icon!(
@@ -266,6 +346,12 @@ def_icon!(
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>"#
 );
 
+// Servidor/rack: usado para discos virtuais SSH/SFTP e conexões remotas.
+def_icon!(
+    server,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="7" x="3" y="3" rx="2"/><rect width="18" height="7" x="3" y="14" rx="2"/><path d="M7 6.5h.01"/><path d="M7 17.5h.01"/><path d="M11 6.5h6"/><path d="M11 17.5h6"/></svg>"#
+);
+
 def_icon!(
     usb,
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><circle cx="10" cy="20" r="1"/><circle cx="16" cy="20" r="1"/><path d="M12 2v4"/><path d="m8 10 4-4 4 4"/><path d="M10 20v-4a2 2 0 0 1 2-2 2 2 0 0 1 2 2v4"/><path d="M4 20v-6a2 2 0 0 1 2-2h8"/></svg>"#
@@ -287,6 +373,11 @@ def_icon!(
 );
 
 def_icon!(
+    mouse_pointer_click,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9l5 12 1.8-5.2L21 14Z"/><path d="M7.2 2.2 8 5.1"/><path d="m5.1 8-2.9-.8"/><path d="M14 4.1 12 6"/><path d="m6 12-1.9 2"/></svg>"#
+);
+
+def_icon!(
     package,
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>"#
 );
@@ -299,6 +390,56 @@ def_icon!(
 def_icon!(
     user,
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>"#
+);
+
+def_icon!(
+    activity,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"/></svg>"#
+);
+
+def_icon!(
+    cpu,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>"#
+);
+
+def_icon!(
+    play,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>"#
+);
+
+def_icon!(
+    pause,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>"#
+);
+
+def_icon!(
+    refresh,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#
+);
+
+def_icon!(
+    info,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#
+);
+
+def_icon!(
+    warning,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>"#
+);
+
+def_icon!(
+    shield,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"#
+);
+
+def_icon!(
+    stop,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><rect width="6" height="6" x="9" y="9" rx="1"/></svg>"#
+);
+
+def_icon!(
+    restart,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#
 );
 
 /// Renderiza um ícone com cor e tamanho.

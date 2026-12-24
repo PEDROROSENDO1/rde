@@ -47,6 +47,15 @@ impl PowerProfile {
         }
     }
 
+    /// Rótulo curto para caber em botões de popup/segmentos.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::PowerSaver => "Economia",
+            Self::Balanced => "Equilibrado",
+            Self::Performance => "Desempenho",
+        }
+    }
+
     pub fn description(self) -> &'static str {
         match self {
             Self::PowerSaver => "Reduz o desempenho para economizar bateria.",

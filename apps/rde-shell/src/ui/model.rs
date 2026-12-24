@@ -3,12 +3,12 @@
 //! São tipos passivos: não guardam estado global nem executam efeitos.
 
 use crate::system::HardwareStatus;
-use crate::system::battery::BatteryHistory;
 use crate::system::network::WifiState;
 use rde_core::DockConfig;
 use rde_ui::icons::AppIcon;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+use zeroize::Zeroize;
 
 /// Tamanho usado para resolver o arquivo de ícone dos apps. A dock desenha em
 /// ~50 px e o launcher em ~58 px; resolver uma única vez em 128 px cobre os
@@ -36,6 +36,15 @@ pub enum CaptureDialogMode {
     #[default]
     Screenshot,
     Record,
+}
+
+/// O que o modo de captura do AutoClick adiciona ao script ao clicar na tela.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureKind {
+    /// Apenas `move X Y`.
+    Move,
+    /// `move X Y` seguido de `click <botão padrão>`.
+    Click,
 }
 
 /// Menus tradicionais da barra, como em um app de desktop.
@@ -177,6 +186,35 @@ pub enum DragSource {
     Launcher,
 }
 
+/// Item exibido na grade do Launchpad (um app do catálogo ou uma pasta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherEntry {
+    /// Índice em [`rde_core::AppCatalog::apps`].
+    App(usize),
+    /// Índice em [`rde_core::RdeConfig::launchpad_folders`].
+    Folder(usize),
+}
+
+/// Alvo de soltar um app durante um arrasto dentro do Launchpad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LauncherDropTarget {
+    /// Centro de um tile de app: cria uma pasta com os dois apps.
+    App(String),
+    /// Tile de uma pasta: adiciona o app à pasta.
+    Folder(String),
+    /// Borda esquerda/entre tiles: reordena inserindo antes deste item.
+    Before(usize),
+    /// Borda direita/entre tiles: reordena inserindo depois deste item.
+    After(usize),
+}
+
+/// Edição inline do nome de uma pasta do Launchpad.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderNameEdit {
+    pub folder_id: String,
+    pub draft: String,
+}
+
 /// Estado do arrasto de app entre a grade do Launchpad e a dock.
 #[derive(Debug, Clone)]
 pub struct DragState {
@@ -184,6 +222,8 @@ pub struct DragState {
     pub source: DragSource,
     /// Posição de inserção (0..=n) na dock sob o cursor; `None` fora da pílula.
     pub over: Option<usize>,
+    /// App/pasta do Launchpad sob o cursor; `None` fora de um alvo válido.
+    pub launcher_over: Option<LauncherDropTarget>,
     /// O arrasto passou por uma posição que mudaria a ordem de fato.
     pub moved: bool,
 }
@@ -234,6 +274,21 @@ impl PowerAction {
     }
 }
 
+/// Item do histórico de clipboard do shell. O conteúdo vive só na memória;
+/// ao descartar o item (limite, remoção ou fechamento do shell) o texto é
+/// zerado em vez de ficar para trás no heap.
+#[derive(Debug)]
+pub struct ClipboardEntry {
+    pub text: String,
+    pub pinned: bool,
+}
+
+impl Drop for ClipboardEntry {
+    fn drop(&mut self) {
+        self.text.zeroize();
+    }
+}
+
 pub struct TopBarView<'a> {
     pub clock: &'a str,
     pub active_app: Option<&'a str>,
@@ -246,9 +301,10 @@ pub struct TopBarView<'a> {
     pub wifi: &'a WifiState,
     pub wifi_selected: Option<&'a str>,
     pub wifi_password: &'a str,
-    pub battery_history: &'a BatteryHistory,
-    /// Pontos do gráfico já reduzidos no `HardwareTick` (sem clonar por frame).
-    pub battery_graph: &'a [crate::system::battery::BatterySample],
+    /// Ícone do histórico de clipboard habilitado nas Configurações.
+    pub clipboard_visible: bool,
+    /// Popup do histórico de clipboard aberto.
+    pub clipboard_open: bool,
     /// Em layer-shell os popovers da barra são substituídos pelo Control Center.
     pub layer_shell: bool,
     /// Gravação de tela ativa (indicador REC clicável).
@@ -256,6 +312,10 @@ pub struct TopBarView<'a> {
     pub recording_starting: bool,
     /// Captura em andamento (feedback visual breve na barra).
     pub screenshot_pending: bool,
+    /// O botão do AutoClick está habilitado na configuração.
+    pub autoclick_visible: bool,
+    pub autoclick_open: bool,
+    pub autoclick_active: bool,
 }
 
 pub struct DockView<'a> {

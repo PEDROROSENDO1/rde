@@ -211,31 +211,22 @@ fn right_group<'a>(
         } else {
             icons::battery()
         };
-        if data.layer_shell {
-            group = group.push(status_pill(
-                theme,
-                icon.clone(),
-                format!("{}%", battery.percent),
-                Some(Message::ToggleControlCenter),
-            ));
-        } else {
-            let trigger = status_pill(
-                theme,
-                icon.clone(),
-                format!("{}%", battery.percent),
-                Some(Message::Noop),
-            );
-            let content = popups::battery(theme, battery, data.battery_history, data.battery_graph);
-            group = group.push(popover(
-                trigger,
-                content,
-                PopoverProps::new()
-                    .size(PopoverSize::Size1)
-                    .max_width(400)
-                    .offset(8.0),
-                theme.shadcn(),
-            ));
-        }
+        group = group.push(status_pill(
+            theme,
+            icon.clone(),
+            format!("{}%", battery.percent),
+            Some(Message::ToggleBattery),
+        ));
+    }
+
+    if data.clipboard_visible {
+        group = group.push(icon_pill(
+            theme,
+            icons::clipboard().clone(),
+            Some("Histórico da área de transferência"),
+            data.clipboard_open,
+            Message::ToggleClipboardHistory,
+        ));
     }
 
     if data.recording || data.recording_starting {
@@ -244,6 +235,21 @@ fn right_group<'a>(
 
     if data.screenshot_pending {
         group = group.push(capturing_pill(theme));
+    }
+
+    if data.autoclick_visible {
+        let label = if data.autoclick_active {
+            "AutoClick (ativo)"
+        } else {
+            "AutoClick"
+        };
+        group = group.push(icon_pill(
+            theme,
+            icons::mouse_pointer_click().clone(),
+            Some(label),
+            data.autoclick_open || data.autoclick_active,
+            Message::ToggleAutoClick,
+        ));
     }
 
     group = group.push(divider(theme));

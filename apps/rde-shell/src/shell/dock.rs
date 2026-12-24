@@ -13,6 +13,9 @@ pub struct DockState {
     pub hover_anims: SmallVec<[SpringValue; 16]>,
     pub drag: Option<DragState>,
     pub drag_pointer: Option<Point>,
+    /// Primeira posição observada do ponteiro durante o arrasto (para saber
+    /// se o gesto realmente saiu do clique).
+    pub drag_origin_pointer: Option<Point>,
     pub last_anim_tick: Instant,
     pub last_outputs: Vec<system::outputs::Output>,
     pub active_workspace: Option<u32>,
@@ -31,6 +34,7 @@ impl Default for DockState {
             hover_anims: SmallVec::new(),
             drag: None,
             drag_pointer: None,
+            drag_origin_pointer: None,
             last_anim_tick: Instant::now(),
             last_outputs: Vec::new(),
             active_workspace: None,
@@ -95,18 +99,44 @@ impl Shell {
             return Task::none();
         };
         self.dock.drag_pointer = None;
+        self.dock.drag_origin_pointer = None;
 
         // Sem movimento é clique: abre/foca o app (não relança um que já roda).
         if !drag.moved {
             return self.activate_app(&drag.id);
         }
 
+        // Soltar sobre um app/pasta do Launchpad cria uma pasta ou adiciona o
+        // app à pasta de destino; soltar numa borda reordena a grade/pasta.
+        if drag.source == DragSource::Launcher
+            && let Some(target) = drag.launcher_over.clone()
+        {
+            return match target {
+                LauncherDropTarget::Before(index) => self.commit_launcher_reorder(&drag.id, index),
+                LauncherDropTarget::After(index) => {
+                    self.commit_launcher_reorder(&drag.id, index.saturating_add(1))
+                }
+                other => self.commit_launcher_drop(&drag.id, other),
+            };
+        }
+
         // Soltar sobre a dock usa a posição de inserção (0..=n) calculada pelo
         // ponteiro; soltar fora (over = None) cancela.
         if let Some(target) = drag.over {
             self.place_in_dock(&drag.id, target);
+            if drag.source == DragSource::Launcher {
+                // Trazer um app de dentro de uma pasta para a dock não pode
+                // deixá-lo aparecendo também no Launchpad.
+                self.config.remove_app_from_folders(&drag.id);
+            }
             self.rebuild_dock();
             return self.save_config_async();
+        }
+
+        // Arrastar um app de dentro de uma pasta para fora (grade vazia)
+        // devolve o app à grade principal.
+        if drag.source == DragSource::Launcher {
+            return self.unfile_launcher_app(&drag.id);
         }
 
         Task::none()
@@ -116,23 +146,7 @@ impl Shell {
     /// ponteiro). Índices depois dos fixados (apps apenas em execução) viram o
     /// fim da lista de fixados.
     pub(super) fn place_in_dock(&mut self, id: &str, target: usize) {
-        let existing = self
-            .config
-            .pinned_apps
-            .iter()
-            .position(|pinned| pinned.eq_ignore_ascii_case(id));
-
-        let mut target = target;
-        if let Some(old) = existing {
-            self.config.pinned_apps.remove(old);
-            if old < target {
-                target -= 1;
-            }
-        }
-
-        let pinned_len = self.config.pinned_apps.len();
-        let index = target.min(pinned_len);
-        self.config.pinned_apps.insert(index, id.to_string());
+        let index = reorder_pinned_apps(&mut self.config.pinned_apps, id, target);
         tracing::info!(app = %id, index, "app fixado/reordenado na dock");
     }
 
@@ -327,11 +341,14 @@ impl Shell {
 
                 // Ao entrar num slot, usa o índice dele como alvo provisório
                 // (o `DockDrop` refina pela posição exata dentro da pílula).
+                // O slot visual do lançador fica no fim do vetor de molas,
+                // mas na pílula ele está à esquerda: soltar nele insere no
+                // início da lista de apps.
                 let count = self.dock.items.len();
                 if let Some(drag) = &mut self.dock.drag
                     && let Some(slot) = index
                 {
-                    let target = slot.min(count);
+                    let target = if slot >= count { 0 } else { slot.min(count) };
                     drag.over = Some(target);
                     let different = match drag.source {
                         DragSource::Launcher => true,
@@ -364,9 +381,25 @@ impl Shell {
                     drag.over = None;
                 }
             }
+            // O piloto do arrasto pode vir do Launchpad ou da própria dock;
+            // `DragPointer` só é emitido pela superfície do Launchpad (onde o
+            // ghost acompanha o ponteiro), então o movimento para reordenação
+            // na dock vem de `DockHover`/`DockDrop`.
             Message::DragPointer(position) => {
                 if self.dock.drag.is_some() {
                     self.dock.drag_pointer = Some(position);
+                    match self.dock.drag_origin_pointer {
+                        None => self.dock.drag_origin_pointer = Some(position),
+                        Some(origin) => {
+                            let delta = position - origin;
+                            if delta.x.abs().max(delta.y.abs()) > 10.0
+                                && let Some(drag) = &mut self.dock.drag
+                                && drag.source == DragSource::Launcher
+                            {
+                                drag.moved = true;
+                            }
+                        }
+                    }
                 }
             }
             Message::DragStart { id, source } => {
@@ -378,9 +411,11 @@ impl Shell {
                     id,
                     source,
                     over,
+                    launcher_over: None,
                     moved: false,
                 });
                 self.dock.drag_pointer = None;
+                self.dock.drag_origin_pointer = None;
             }
             Message::DragEnd => {
                 return self.finish_drag();
@@ -389,5 +424,64 @@ impl Shell {
             _ => {}
         }
         Task::none()
+    }
+}
+
+/// Aplica `id` na posição de inserção `target` (0..=n) da lista de fixados,
+/// devolvendo o índice final. `target` usa a posição visual da dock antes de
+/// remover o item, por isso o ajuste quando ele já estava antes do destino.
+fn reorder_pinned_apps(pinned: &mut Vec<String>, id: &str, target: usize) -> usize {
+    let existing = pinned
+        .iter()
+        .position(|pinned_id| pinned_id.eq_ignore_ascii_case(id));
+    let mut target = target;
+    if let Some(old) = existing {
+        pinned.remove(old);
+        if old < target {
+            target -= 1;
+        }
+    }
+    let index = target.min(pinned.len());
+    pinned.insert(index, id.to_string());
+    index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reorder_pinned_apps;
+
+    fn pinned(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_string()).collect()
+    }
+
+    #[test]
+    fn reorders_pinned_items_before_and_after() {
+        let mut list = pinned(&["a", "b", "c"]);
+        assert_eq!(reorder_pinned_apps(&mut list, "a", 3), 2);
+        assert_eq!(list, pinned(&["b", "c", "a"]));
+
+        let mut list = pinned(&["a", "b", "c"]);
+        assert_eq!(reorder_pinned_apps(&mut list, "c", 1), 1);
+        assert_eq!(list, pinned(&["a", "c", "b"]));
+
+        // Destino na posição atual não muda nada.
+        let mut list = pinned(&["a", "b", "c"]);
+        assert_eq!(reorder_pinned_apps(&mut list, "b", 1), 1);
+        assert_eq!(list, pinned(&["a", "b", "c"]));
+        assert_eq!(reorder_pinned_apps(&mut list, "b", 2), 1);
+        assert_eq!(list, pinned(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn pins_running_app_at_insertion_index() {
+        let mut list = pinned(&["a", "b"]);
+        assert_eq!(reorder_pinned_apps(&mut list, "running", 1), 1);
+        assert_eq!(list, pinned(&["a", "running", "b"]));
+
+        // Cai no fim dos fixados mesmo quando o alvo é depois de apps que só
+        // estão em execução.
+        let mut list = pinned(&["a", "b"]);
+        assert_eq!(reorder_pinned_apps(&mut list, "a", 4), 1);
+        assert_eq!(list, pinned(&["b", "a"]));
     }
 }

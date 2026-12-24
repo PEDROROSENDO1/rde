@@ -103,19 +103,15 @@ fn dialog<'a>(
 
     let input = text_input("Digite sua senha", &session.password)
         .id(PASSWORD_INPUT_ID)
+        .font(ui_font(&theme.tokens))
         .secure(!session.echo)
         .on_input(Message::Input)
         .on_submit(Message::Submit)
-        .padding(Padding::from([9.0, 11.0]))
-        .size(13.5)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
+        .size(style::INPUT_TEXT_SIZE)
         .width(Length::Fill)
-        .style(move |_, status| {
-            let mut style = style::text_input(theme, 9.0);
-            if matches!(status, text_input::Status::Focused { .. }) {
-                style.border.color = alpha(theme.accent(), 0.6);
-            }
-            style
-        });
+        .style(style::text_input_status(theme, 9.0));
 
     let mut field = column![
         text(theme, session.prompt.clone(), 12.0, theme.text_secondary()),

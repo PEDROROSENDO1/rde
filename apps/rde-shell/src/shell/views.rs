@@ -16,12 +16,15 @@ impl Shell {
             wifi: &self.network.wifi,
             wifi_selected: self.network.selected.as_deref(),
             wifi_password: &self.network.password,
-            battery_history: &self.hardware.battery_history,
-            battery_graph: &self.hardware.battery_graph,
+            clipboard_visible: self.config.clipboard.show_history,
+            clipboard_open: self.overlays.clipboard_history_open(),
             layer_shell: self.layer_shell,
             recording: self.capture.recording,
             recording_starting: self.capture.recording_starting,
             screenshot_pending: self.capture.screenshot_pending,
+            autoclick_visible: self.config.autoclick.show_button,
+            autoclick_open: self.overlays.autoclick_open(),
+            autoclick_active: self.autoclick.is_active(),
         }
     }
 
@@ -96,6 +99,42 @@ impl Shell {
                 &self.capture,
                 self.animations.dialog.value(),
             )),
+            Overlay::Battery => Some(ui::popups::battery_popup(
+                &self.theme,
+                self.hardware.status.battery.as_ref(),
+                &self.hardware.battery_history,
+                &self.hardware.battery_graph,
+                self.hardware.power.as_ref(),
+                self.hardware.power_busy,
+                self.hardware.power_error.as_deref(),
+                self.config.top_bar.height,
+                self.animations.battery.value(),
+            )),
+            Overlay::ClipboardHistory => Some(ui::clipboard_popup::view(
+                &self.theme,
+                &self.clipboard.entries,
+                self.config.clipboard.show_history && self.config.clipboard.allow_pinned_storage,
+                self.clipboard.error.as_deref(),
+                self.config.top_bar.height,
+                self.animations.clipboard_history.value(),
+            )),
+            Overlay::AutoClick => Some(if let Some(kind) = self.autoclick.capture {
+                ui::autoclick::capture_view(
+                    &self.theme,
+                    kind,
+                    self.autoclick.capture_cursor,
+                    self.config.top_bar.height,
+                )
+            } else {
+                ui::autoclick::view(
+                    &self.theme,
+                    &self.config.autoclick,
+                    &self.autoclick.script_editor,
+                    &self.autoclick.status(),
+                    self.config.top_bar.height,
+                    self.animations.autoclick.value(),
+                )
+            }),
         }
     }
 

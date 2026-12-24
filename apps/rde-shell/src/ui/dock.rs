@@ -28,8 +28,10 @@ const MAX_HOVER_LIFT_PX: f32 = 12.0;
 const SLOT_GAP: f32 = 9.0;
 /// Margem horizontal extra do slot em relação ao ícone.
 const SLOT_INSET: f32 = 4.0;
-/// Largura do separador vertical entre o lançador e os apps (1 px + padding).
-const SEPARATOR_WIDTH: f32 = 9.0;
+/// Largura do separador vertical entre o lançador e os apps: 1 px de linha +
+/// 4 px de padding de cada lado em `divider_sized` + 2 px de padding externo
+/// de cada lado em `vertical_separator`.
+const SEPARATOR_WIDTH: f32 = 13.0;
 /// Duração total de um pulo de lançamento (ativo + pausa).
 const LAUNCH_HOP_CYCLE: f32 = 0.78;
 /// Parte ativa do ciclo (o restante é a pausa no chão).
@@ -337,6 +339,49 @@ fn launch_hop(launch: &LaunchedApp) -> f32 {
     let u = (cycle / LAUNCH_HOP_ACTIVE).clamp(0.0, 1.0);
     let shaped = u.powf(0.72);
     (shaped * std::f32::consts::PI).sin() * MAX_BOUNCE_PX
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DockMetrics;
+
+    #[test]
+    fn drop_index_uses_item_centers() {
+        let metrics = DockMetrics::new(46.0);
+        let step = metrics.slot_width + 9.0;
+        let first = metrics.first_center();
+
+        assert_eq!(metrics.drop_index(0.0, 3), 0);
+        assert_eq!(metrics.drop_index(first - 0.1, 3), 0);
+        assert_eq!(metrics.drop_index(first + 0.1, 3), 1);
+        assert_eq!(metrics.drop_index(first + step - 0.1, 3), 1);
+        assert_eq!(metrics.drop_index(first + step + 0.1, 3), 2);
+        assert_eq!(metrics.drop_index(first + 2.0 * step + 0.1, 3), 3);
+        assert_eq!(metrics.drop_index(first + 3.0 * step + 10.0, 3), 3);
+        assert_eq!(metrics.drop_index(999.0, 0), 0);
+    }
+
+    #[test]
+    fn dock_width_matches_item_centers() {
+        let metrics = DockMetrics::new(46.0);
+        let surface_width = 1920.0;
+        let pill_left = (surface_width - metrics.dock_width(4)) / 2.0;
+        // Largura real da pílula: 12 px de padding + lançador + separador
+        // (13 px) + 4 slots + 5 espaçamentos de 9 px + 12 px de padding.
+        assert_eq!(
+            metrics.dock_width(4),
+            24.0 + metrics.slot_width + 13.0 + 4.0 * metrics.slot_width + 5.0 * 9.0
+        );
+        for index in 0..4 {
+            // `item_center_x` está em coordenadas da superfície; `drop_index`
+            // usa coordenadas locais à pílula.
+            let center = metrics.item_center_x(index, 4, surface_width) - pill_left;
+            // O centro do slot i cai exatamente na fronteira entre inserir
+            // antes (i) e depois (i+1) do item.
+            assert_eq!(metrics.drop_index(center - 0.1, 4), index);
+            assert_eq!(metrics.drop_index(center + 0.1, 4), index + 1);
+        }
+    }
 }
 
 fn vertical_separator<'a>(theme: &'a RdeTheme, icon_size: f32) -> Element<'a, Message> {

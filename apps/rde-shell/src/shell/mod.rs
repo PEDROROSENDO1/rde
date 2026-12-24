@@ -1,5 +1,7 @@
 mod apps;
+mod autoclick;
 mod capture;
+mod clipboard;
 mod dock;
 mod hardware;
 mod identity;
@@ -15,7 +17,9 @@ use layer::*;
 use views::resolve_icons;
 
 pub use apps::AppRuntime;
+pub use autoclick::AutoClickState;
 pub use capture::CaptureState;
+pub use clipboard::ClipboardState;
 pub use dock::DockState;
 pub use hardware::HardwareState;
 pub use launcher::LauncherState;
@@ -27,8 +31,8 @@ use crate::system;
 use crate::system::{BatteryHistory, HardwareStatus};
 use crate::ui;
 use crate::ui::{
-    DOCK_SPRING_DAMPING, DOCK_SPRING_STIFFNESS, DockView, DragSource, MenuAction, Message,
-    SpringValue, Surface, TopBarView, UiAnimations,
+    DOCK_SPRING_DAMPING, DOCK_SPRING_STIFFNESS, DockView, DragSource, LauncherDropTarget,
+    MenuAction, Message, SpringValue, Surface, TopBarView, UiAnimations,
 };
 use chrono::Timelike;
 use iced::{Color, Element, Length, Subscription, Task, window};
@@ -37,7 +41,11 @@ use iced_layershell::reexport::{
     Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption,
 };
 use iced_layershell::settings::{LayerShellSettings, Settings as LayerSettings, StartMode};
-use rde_core::{AppCatalog, RdeConfig, ThemeTokens, spawn_detached, spawn_detached_with_pid};
+use rde_core::{
+    AppCatalog, RdeConfig, ThemeTokens, launchpad_folder_token, spawn_detached,
+    spawn_detached_with_pid,
+};
+use rde_platform::nightlight::{NightLightHandle, local_minutes_now};
 use rde_ui::RdeTheme;
 use rde_ui::icons::{self, AppIcon};
 use rde_ui::prelude::*;
@@ -161,6 +169,61 @@ fn run_layershell() -> iced_layershell::Result {
     application.run()
 }
 
+fn shell_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
+            if matches!(
+                key.as_ref(),
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+            ) =>
+        {
+            Some(Message::CloseOverlays)
+        }
+        // Soltar fora de uma área de drop (barra, grade, desktop)
+        // cancela/commita o arrasto em andamento.
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+            Some(Message::DragEnd)
+        }
+        // Popovers e tooltips internos da headerbar fecham sozinhos no
+        // press sem publicar mensagem. Sem este no-op, o frame antigo
+        // ficaria na tela como um "fantasma" até o próximo tick;
+        // qualquer mensagem força o redraw de todas as janelas.
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::Redraw),
+        _ => None,
+    }
+}
+
+fn capture_event(
+    event: iced::Event,
+    _status: iced::event::Status,
+    _window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
+            if matches!(
+                key.as_ref(),
+                iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+            ) =>
+        {
+            Some(Message::AutoClickCaptureCancel)
+        }
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            Some(Message::AutoClickCapturePointer(position))
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+            Some(Message::AutoClickCaptureConfirm)
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right)) => {
+            Some(Message::AutoClickCaptureCancel)
+        }
+        _ => None,
+    }
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     // `wgpu_hal` loga um aviso inofensivo quando o Vulkan não expõe
@@ -196,6 +259,12 @@ pub struct Shell {
     animations: UiAnimations,
     /// Estado visual/ações de captura de tela e gravação.
     capture: CaptureState,
+    /// Worker do AutoClick (mouse virtual via uinput).
+    autoclick: AutoClickState,
+    /// Histórico de clipboard em memória e serviço do clipboard do sistema.
+    clipboard: ClipboardState,
+    /// Controle de gamma dos monitores para o modo luz laranja.
+    night_light: NightLightHandle,
     /// O shell está rodando como superfícies layer-shell.
     layer_shell: bool,
 }
@@ -228,6 +297,14 @@ impl Shell {
         let layer = LayerState::default();
         let apps = AppRuntime::new(Arc::clone(&catalog));
         let hardware = HardwareState::new(hardware, battery_history);
+        let clipboard = ClipboardState::new(&config.clipboard);
+        let autoclick = AutoClickState::new(&config.autoclick.script);
+        let mut night_light = NightLightHandle::spawn();
+        night_light.set_temperature(
+            config
+                .night_light
+                .active_temperature_at(local_minutes_now()),
+        );
         let mut shell = Self {
             theme,
             config,
@@ -243,6 +320,9 @@ impl Shell {
             layer,
             animations: UiAnimations::default(),
             capture: CaptureState::bootstrap(),
+            clipboard,
+            autoclick,
+            night_light,
             layer_shell,
         };
         shell.ensure_pinned_icons();
@@ -258,10 +338,20 @@ impl Shell {
         let dock_task = shell.create_dock_task();
         let windows_task = Task::done(Message::WindowsTick);
         let geometry_task = shell.apply_layer_geometry();
+        let power_task = Task::perform(
+            async { rde_platform::power::snapshot() },
+            Message::PowerStateLoaded,
+        );
 
         (
             shell,
-            Task::batch([icons_task, dock_task, windows_task, geometry_task]),
+            Task::batch([
+                icons_task,
+                dock_task,
+                windows_task,
+                geometry_task,
+                power_task,
+            ]),
         )
     }
 
@@ -297,46 +387,59 @@ impl Shell {
             Subscription::none()
         };
 
+        // Indicador de gravação em andamento (inclusive as iniciadas pelo
+        // atalho global do Pila em outro processo).
+        let capture_status =
+            iced::time::every(Duration::from_millis(500)).map(|_| Message::CaptureStatusTick);
+
+        // Enquanto o AutoClick está ativo (contagem regressiva ou clicando),
+        // atualiza contador/countdown/erro na UI.
+        let autoclick_tick = if self.autoclick.is_active() {
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::AutoClickTick)
+        } else {
+            Subscription::none()
+        };
+
+        // Grava o script pouco depois da última edição, sem escrever no disco
+        // a cada tecla.
+        let script_save = if self.autoclick.script_dirty {
+            iced::time::every(Duration::from_millis(200)).map(|_| Message::AutoClickScriptSaveTick)
+        } else {
+            Subscription::none()
+        };
+
+        let autoclick_capturing = self.autoclick.is_capturing();
+
+        // `listen_with` (em vez de `keyboard::listen`) recebe o evento mesmo
+        // quando o `text_input` da busca o consome — necessário para o Esc
+        // fechar o Launchpad com o campo focado. Durante a captura de
+        // coordenada do AutoClick trocamos o listener para registrar o clique
+        // e a posição do ponteiro sem gerar mensagens de movimento o tempo todo.
+        let shell_events = if autoclick_capturing {
+            iced::event::listen_with(capture_event)
+        } else {
+            iced::event::listen_with(shell_event)
+        };
+
         Subscription::batch([
             system::clock::clock_watch(seconds),
             iced::time::every(Duration::from_secs(30)).map(|_| Message::HardwareTick),
             // A dock precisa refletir o fechamento de janelas quase na hora:
             // `pila msg windows` é barato e roda fora da thread da UI.
             iced::time::every(Duration::from_secs(1)).map(|_| Message::WindowsTick),
-            // Indicador de gravação em andamento (inclusive as iniciadas pelo
-            // atalho global do Pila em outro processo).
-            iced::time::every(Duration::from_millis(500)).map(|_| Message::CaptureStatusTick),
             iced::window::close_events().map(Message::WindowClosed),
             system::watch::config_watch(),
             system::watch::apps_watch(),
+            system::watch::launcher_watch(),
+            clipboard::events_subscription(self.clipboard.events_key()),
             dock_animation,
             surface_animation,
             dock_hide,
             menu_close,
-            // `listen_with` (em vez de `keyboard::listen`) recebe o evento mesmo
-            // quando o `text_input` da busca o consome — necessário para o Esc
-            // fechar o Launchpad com o campo focado.
-            iced::event::listen_with(|event, _status, _window| match event {
-                iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
-                    if matches!(
-                        key.as_ref(),
-                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                    ) =>
-                {
-                    Some(Message::CloseOverlays)
-                }
-                // Soltar fora de uma área de drop (barra, grade, desktop)
-                // cancela/commita o arrasto em andamento.
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                    iced::mouse::Button::Left,
-                )) => Some(Message::DragEnd),
-                // Popovers e tooltips internos da headerbar fecham sozinhos no
-                // press sem publicar mensagem. Sem este no-op, o frame antigo
-                // ficaria na tela como um "fantasma" até o próximo tick;
-                // qualquer mensagem força o redraw de todas as janelas.
-                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::Redraw),
-                _ => None,
-            }),
+            capture_status,
+            autoclick_tick,
+            script_save,
+            shell_events,
         ])
     }
 
@@ -362,6 +465,8 @@ impl Shell {
             MessageGroup::Hardware => self.handle_hardware(message),
             MessageGroup::Network => self.handle_network(message),
             MessageGroup::Capture => self.handle_capture(message),
+            MessageGroup::AutoClick => self.handle_autoclick(message),
+            MessageGroup::Clipboard => self.handle_clipboard(message),
         }
     }
 }

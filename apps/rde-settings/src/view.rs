@@ -4,10 +4,16 @@
 //! `section_label`, `toggle_switch`, `level_slider_range`, `pressable`, etc.
 //! As views são funções puras sobre `SettingsApp` e não fazem I/O.
 
-use crate::app::{AppearanceTab, BluetoothCommand, Message, Section, SettingsApp};
-use iced::widget::{Space, column, container, pick_list, row, scrollable, svg, text_input};
-use iced::{Alignment, Background, Border, Element, Length, Padding};
-use rde_core::{ThemeMode, WallpaperFit, config_path, greeter_config_path, theme_path};
+use crate::app::{
+    AppearanceTab, AvatarUserEntry, BluetoothCommand, Message, SEARCH_INPUT_ID, Section,
+    SettingsApp,
+};
+use iced::widget::{Space, column, container, image, pick_list, row, scrollable, svg, text_input};
+use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
+use rde_core::{
+    ThemeMode, WallpaperFit, config_path, format_hhmm, greeter_config_path,
+    intensity_from_temperature, theme_path,
+};
 use rde_platform::{
     AudioDevice, BluetoothDevice, DefaultCandidate, DefaultRole, NetworkDevice, PowerAction,
     PowerProfile,
@@ -18,29 +24,51 @@ use std::fmt;
 
 pub(crate) fn view(app: &SettingsApp) -> Element<'_, Message> {
     let theme = &app.theme;
-    let body = row![sidebar_view(theme, app.section), content(theme, app)]
+    // CSD: barra de título própria no topo, acima da sidebar e do conteúdo.
+    // O campo de busca de configurações vive no espaço central da HeaderBar.
+    let header = header_bar(
+        theme,
+        HeaderBarProps {
+            title: std::borrow::Cow::Borrowed("Configurações — RocketDesktop"),
+            icon: Some(icons::settings().clone()),
+            content: Some(search_field(theme, app)),
+            focused: app.window_focused,
+            on_drag: Message::HeaderBar(rde_ui::HeaderBarAction::Drag),
+            on_minimize: Message::HeaderBar(rde_ui::HeaderBarAction::Minimize),
+            on_toggle_maximize: Message::HeaderBar(rde_ui::HeaderBarAction::ToggleMaximize),
+            on_close: Message::HeaderBar(rde_ui::HeaderBarAction::Close),
+        },
+    );
+    let body = row![sidebar_view(theme, app), content(theme, app)]
         .width(Length::Fill)
         .height(Length::Fill);
 
-    container(body)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color_rgba(
-                theme.tokens.surfaces.window_bg_rgba,
-            ))),
-            text_color: Some(theme.text_primary()),
-            ..container::Style::default()
-        })
-        .into()
+    container(
+        column![header, body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(color_rgba(
+            theme.tokens.surfaces.window_bg_rgba,
+        ))),
+        text_color: Some(theme.text_primary()),
+        ..container::Style::default()
+    })
+    .into()
 }
 
-fn sidebar_view<'a>(theme: &'a RdeTheme, current: Section) -> Element<'a, Message> {
+fn sidebar_view<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let current = app.section;
+    let query = app.search.as_str();
     let groups = Section::GROUPS
         .iter()
-        .map(|(label, sections)| {
-            let items = sections
+        .filter_map(|(label, sections)| {
+            let items: Vec<_> = sections
                 .iter()
+                .filter(|section| section.matches_search(query))
                 .map(|section| {
                     SidebarItem::new(
                         section_icon(*section),
@@ -50,37 +78,77 @@ fn sidebar_view<'a>(theme: &'a RdeTheme, current: Section) -> Element<'a, Messag
                     )
                 })
                 .collect();
-            SidebarGroup::new(label, items)
+            (!items.is_empty()).then(|| SidebarGroup::new(label, items))
         })
         .collect();
-
-    let footer = column![
-        text(theme, "RocketDesktop", 10.0, theme.text_muted()),
-        text(
-            theme,
-            concat!("Configurações · v", env!("CARGO_PKG_VERSION")),
-            10.0,
-            theme.text_muted()
-        ),
-    ]
-    .spacing(3)
-    .into();
 
     sidebar(
         theme,
         SidebarProps {
-            icon: icons::settings().clone(),
-            title: "Configurações",
-            subtitle: "RocketDesktop",
             groups,
-            footer,
+            footer: None,
         },
     )
+}
+
+/// Campo de busca exibido no centro da HeaderBar. Digitar filtra os itens da
+/// sidebar; Enter seleciona a primeira seção correspondente e o `×` limpa.
+fn search_field<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let input = text_input("Buscar configurações…", &app.search)
+        .id(SEARCH_INPUT_ID)
+        .font(ui_font(&theme.tokens))
+        .size(style::INPUT_TEXT_SIZE)
+        .on_input(Message::SearchChanged)
+        .on_submit(Message::SearchSubmit)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(Padding::from([0.0, 4.0]))
+        .width(Length::Fill)
+        .style(move |_, _| style::search_input(theme));
+
+    let mut row = row![
+        icons::icon(icons::search().clone(), 14.0, theme.text_muted()),
+        Space::new().width(6),
+        input,
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    if !app.search.is_empty() {
+        let clear = container(icons::icon(icons::x().clone(), 11.0, theme.text_muted()))
+            .width(Length::Fixed(20.0))
+            .height(Length::Fixed(20.0))
+            .center_x(Length::Fixed(20.0))
+            .center_y(Length::Fixed(20.0));
+        let clear = pressable(clear, Some(Message::SearchClear), move |hover, press| {
+            container::Style {
+                background: Some(Background::Color(alpha(
+                    theme.text_primary(),
+                    hover * 0.08 + press * 0.08,
+                ))),
+                border: Border {
+                    radius: theme.radius_button().into(),
+                    ..Border::default()
+                },
+                ..container::Style::default()
+            }
+        });
+        row = row.push(Space::new().width(4)).push(clear);
+    }
+
+    container(row)
+        .width(Length::Fill)
+        .max_width(420.0)
+        .height(Length::Fixed(style::SEARCH_BAR_HEIGHT))
+        .padding(Padding::from([0.0, 10.0]))
+        .align_y(Alignment::Center)
+        .style(move |_| style::search_box(theme))
+        .into()
 }
 
 fn section_icon(section: Section) -> svg::Handle {
     match section {
         Section::Appearance => icons::sliders().clone(),
+        Section::Apps => icons::grid_apps().clone(),
         Section::Wallpaper => icons::image().clone(),
         Section::Monitors => icons::monitor().clone(),
         Section::Audio => icons::volume_high().clone(),
@@ -88,6 +156,8 @@ fn section_icon(section: Section) -> svg::Handle {
         Section::Network => icons::wifi().clone(),
         Section::Bluetooth => icons::bluetooth().clone(),
         Section::DefaultApps => icons::grid_apps().clone(),
+        Section::Accessibility => icons::eye().clone(),
+        Section::Clipboard => icons::clipboard().clone(),
         Section::Account => icons::user().clone(),
         Section::Greeter => icons::lock().clone(),
         Section::About => icons::rocket().clone(),
@@ -104,6 +174,7 @@ fn content<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
 
     let body: Element<'a, Message> = match app.section {
         Section::Appearance => appearance(theme, app),
+        Section::Apps => apps_launchpad(theme, app),
         Section::Wallpaper => wallpaper(theme, app),
         Section::Monitors => monitors(theme, app),
         Section::Audio => audio(theme, app),
@@ -111,6 +182,8 @@ fn content<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
         Section::Network => network(theme, app),
         Section::Bluetooth => bluetooth(theme, app),
         Section::DefaultApps => default_apps(theme, app),
+        Section::Accessibility => accessibility(theme, app),
+        Section::Clipboard => clipboard(theme, app),
         Section::Account => account(theme, app),
         Section::Greeter => greeter(theme, app),
         Section::About => about(theme),
@@ -120,7 +193,10 @@ fn content<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
         column![
             header,
             Space::new().height(18),
-            scrollable(body).height(Length::Fill),
+            scrollable(body)
+                .direction(style::thin_scrollbar())
+                .style(style::scrollbar(theme))
+                .height(Length::Fill),
             Space::new().height(12),
             menu_divider(theme),
             Space::new().height(10),
@@ -160,6 +236,202 @@ fn appearance<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Mess
     column![tabs, Space::new().height(16), body,]
         .width(Length::Fill)
         .into()
+}
+
+fn apps_launchpad<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let mut body = column![].spacing(12).width(Length::Fill);
+
+    let hidden_count = app.config.hidden_apps.len();
+    let folder_count = app.config.launchpad_folders.len();
+
+    body = body.push(
+        row![
+            section_label(theme, "APLICATIVOS NO LAUNCHPAD"),
+            Space::new().width(Length::Fill),
+            text_button(
+                theme,
+                "Mostrar todos",
+                ButtonTone::Ghost,
+                (hidden_count > 0).then_some(Message::ShowAllLaunchpadApps),
+            ),
+            text_button(
+                theme,
+                "Atualizar",
+                ButtonTone::Ghost,
+                Some(Message::RefreshApps),
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    );
+
+    body = body.push(subtle_card(
+        theme,
+        column![
+            strong(theme, "Visibilidade e pastas", 12.5, theme.text_primary()),
+            Space::new().height(4),
+            text(
+                theme,
+                format!(
+                    "Todos os aplicativos instalados podem ser listados aqui. Desative um app para ocultá-lo do Launchpad (ele também some de qualquer pasta). Apps fixados ou abertos continuam na dock. Pastas atuais: {folder_count}."
+                ),
+                11.5,
+                theme.text_muted(),
+            ),
+            Space::new().height(8),
+            row![
+                text(theme, "Ocultos no Launchpad:", 11.0, theme.text_muted()),
+                Space::new().width(6),
+                strong(
+                    theme,
+                    hidden_count.to_string(),
+                    11.5,
+                    if hidden_count > 0 {
+                        theme.accent()
+                    } else {
+                        theme.text_secondary()
+                    },
+                ),
+                Space::new().width(Length::Fill),
+                text(
+                    theme,
+                    "Crie pastas arrastando um app sobre outro no Launchpad.",
+                    11.0,
+                    theme.text_muted(),
+                ),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        ]
+        .width(Length::Fill),
+    ));
+
+    let filter_input = text_input("Filtrar por nome ou ID", &app.apps_filter)
+        .font(ui_font(&theme.tokens))
+        .on_input(Message::AppsFilterChanged)
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
+        .width(Length::Fill)
+        .style(style::text_input_status(theme, theme.radius_button()));
+    body = body.push(filter_input);
+
+    let Some(catalog) = &app.catalog else {
+        body = body.push(subtle_card(
+            theme,
+            column![
+                strong(theme, "Carregando aplicativos…", 12.5, theme.text_primary()),
+                Space::new().height(4),
+                text(
+                    theme,
+                    "Lendo o catálogo de arquivos .desktop instalados.",
+                    11.5,
+                    theme.text_muted(),
+                ),
+            ]
+            .width(Length::Fill),
+        ));
+        return body.into();
+    };
+
+    let filter = app.apps_filter.trim().to_lowercase();
+    let matches: Vec<_> = catalog
+        .apps()
+        .iter()
+        .filter(|item| {
+            filter.is_empty()
+                || item.name.to_lowercase().contains(&filter)
+                || item.id.to_lowercase().contains(&filter)
+        })
+        .collect();
+
+    if matches.is_empty() {
+        body = body.push(subtle_card(
+            theme,
+            column![
+                strong(
+                    theme,
+                    "Nenhum aplicativo encontrado",
+                    12.5,
+                    theme.text_primary()
+                ),
+                Space::new().height(4),
+                text(
+                    theme,
+                    "Ajuste o filtro ou instale novos aplicativos para vê-los aqui.",
+                    11.5,
+                    theme.text_muted(),
+                ),
+            ]
+            .width(Length::Fill),
+        ));
+        return body.into();
+    }
+
+    let mut list = column![].width(Length::Fill);
+    for (index, item) in matches.iter().enumerate() {
+        if index > 0 {
+            list = list.push(menu_divider(theme));
+        }
+        let hidden = app.config.is_app_hidden(&item.id);
+        list = list.push(app_visibility_setting(
+            theme,
+            item.name.as_str(),
+            item.id.as_str(),
+            hidden,
+            Message::ToggleLaunchpadHidden(item.id.clone()),
+        ));
+    }
+    body = body.push(subtle_card(theme, list));
+
+    body.into()
+}
+
+fn app_visibility_setting<'a>(
+    theme: &'a RdeTheme,
+    name: &'a str,
+    id: &'a str,
+    hidden: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    let active = !hidden;
+    let subtitle = if hidden {
+        format!("{id} · Oculto no Launchpad")
+    } else {
+        format!("{id} · Visível no Launchpad")
+    };
+    let content = row![
+        icon_badge(theme, icons::app_fallback_icon(id), active, 32.0),
+        Space::new().width(10),
+        column![
+            strong(theme, name, 12.5, theme.text_primary()),
+            text(theme, subtitle, 11.0, theme.text_muted()),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        toggle_switch(theme, active),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let item = container(button_align(content, Alignment::Start))
+        .width(Length::Fill)
+        .height(Length::Fixed(52.0))
+        .padding(Padding::from([0.0, 6.0]));
+
+    pressable(item, Some(message), move |hover, press| container::Style {
+        background: Some(Background::Color(alpha(
+            theme.text_primary(),
+            0.04 * hover + 0.03 * press,
+        ))),
+        text_color: Some(theme.text_primary()),
+        border: Border {
+            radius: theme.radius_button().into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    })
 }
 
 fn appearance_theme<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
@@ -399,15 +671,11 @@ fn wallpaper<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Messa
     .font(ui_font(&theme.tokens))
     .on_input(Message::WallpaperPathChanged)
     .on_submit(Message::ApplyWallpaper)
-    .padding(Padding::from([9.0, 12.0]))
+    .size(style::INPUT_TEXT_SIZE)
+    .line_height(style::INPUT_LINE_HEIGHT)
+    .padding(style::INPUT_PADDING)
     .width(Length::Fill)
-    .style(move |_, status| {
-        let mut st = style::text_input(theme, theme.radius_button());
-        if matches!(status, text_input::Status::Focused { .. }) {
-            st.border.color = theme.accent();
-        }
-        st
-    });
+    .style(style::text_input_status(theme, theme.radius_button()));
 
     let apply_button = text_button(
         theme,
@@ -1502,15 +1770,11 @@ fn network<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
                 .font(ui_font(&theme.tokens))
                 .on_input(Message::WifiPasswordChanged)
                 .on_submit(Message::ConnectWifi)
-                .padding(Padding::from([9.0, 12.0]))
+                .size(style::INPUT_TEXT_SIZE)
+                .line_height(style::INPUT_LINE_HEIGHT)
+                .padding(style::INPUT_PADDING)
                 .width(Length::Fill)
-                .style(move |_, status| {
-                    let mut st = style::text_input(theme, theme.radius_button());
-                    if matches!(status, text_input::Status::Focused { .. }) {
-                        st.border.color = theme.accent();
-                    }
-                    st
-                });
+                .style(style::text_input_status(theme, theme.radius_button()));
 
                 wifi_col = wifi_col
                     .push(menu_divider(theme))
@@ -2257,15 +2521,11 @@ fn account<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
         .font(ui_font(&theme.tokens))
         .on_input(Message::AccountNameChanged)
         .on_submit(Message::SaveAccountName)
-        .padding(Padding::from([9.0, 12.0]))
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
         .width(Length::Fill)
-        .style(move |_, status| {
-            let mut st = style::text_input(theme, theme.radius_button());
-            if matches!(status, text_input::Status::Focused { .. }) {
-                st.border.color = theme.accent();
-            }
-            st
-        });
+        .style(style::text_input_status(theme, theme.radius_button()));
     body = body.push(subtle_card(
         theme,
         column![
@@ -2298,29 +2558,21 @@ fn account<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
         .font(ui_font(&theme.tokens))
         .on_input(Message::AccountNewPasswordChanged)
         .on_submit(Message::SaveAccountPassword)
-        .padding(Padding::from([9.0, 12.0]))
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
         .width(Length::Fill)
-        .style(move |_, status| {
-            let mut st = style::text_input(theme, theme.radius_button());
-            if matches!(status, text_input::Status::Focused { .. }) {
-                st.border.color = theme.accent();
-            }
-            st
-        });
+        .style(style::text_input_status(theme, theme.radius_button()));
     let confirm_password = text_input("Confirmar nova senha", &app.account_password_confirm)
         .secure(true)
         .font(ui_font(&theme.tokens))
         .on_input(Message::AccountConfirmPasswordChanged)
         .on_submit(Message::SaveAccountPassword)
-        .padding(Padding::from([9.0, 12.0]))
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
         .width(Length::Fill)
-        .style(move |_, status| {
-            let mut st = style::text_input(theme, theme.radius_button());
-            if matches!(status, text_input::Status::Focused { .. }) {
-                st.border.color = theme.accent();
-            }
-            st
-        });
+        .style(style::text_input_status(theme, theme.radius_button()));
     body = body.push(subtle_card(
         theme,
         column![
@@ -2345,7 +2597,272 @@ fn account<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
         .width(Length::Fill),
     ));
 
+    body = body.push(section_label(theme, "ÍCONES DE PERFIL DOS USUÁRIOS"));
+    body = body.push(subtle_card(theme, avatar_settings(theme, app)));
+
     body.into()
+}
+
+fn avatar_preview<'a>(
+    theme: &'a RdeTheme,
+    initial: &str,
+    handle: Option<&image::Handle>,
+    size: f32,
+) -> Element<'a, Message> {
+    if let Some(handle) = handle {
+        return container(
+            image(handle.clone())
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(ContentFit::Cover)
+                .border_radius(size / 2.0),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .style(move |_| container::Style {
+            border: Border {
+                color: alpha(theme.text_primary(), 0.18),
+                width: 1.0,
+                radius: (size / 2.0).into(),
+            },
+            ..container::Style::default()
+        })
+        .into();
+    }
+    container(strong(
+        theme,
+        initial.to_string(),
+        size * 0.38,
+        readable_on(theme.accent()),
+    ))
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(theme.accent())),
+        border: Border {
+            color: alpha(Color::WHITE, 0.20),
+            width: 1.0,
+            radius: (size / 2.0).into(),
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+fn avatar_user_choice<'a>(
+    theme: &'a RdeTheme,
+    entry: &'a AvatarUserEntry,
+    selected: bool,
+) -> Element<'a, Message> {
+    let preview = avatar_preview(
+        theme,
+        &entry.user.initial(),
+        entry.avatar_handle.as_ref(),
+        36.0,
+    );
+    let subtitle = if entry.avatar_path.is_some() {
+        format!("@{} · ícone personalizado", entry.user.username)
+    } else {
+        format!("@{} · inicial do nome", entry.user.username)
+    };
+    let content = row![
+        preview,
+        Space::new().width(10),
+        column![
+            strong(
+                theme,
+                entry.user.display_name.clone(),
+                12.5,
+                theme.text_primary()
+            ),
+            text(theme, subtitle, 11.0, theme.text_muted()),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        if selected {
+            icons::icon(icons::check().clone(), 16.0, theme.accent())
+        } else {
+            Space::new().width(16).into()
+        },
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    pressable(
+        container(content).padding(Padding::from([8.0, 10.0])),
+        Some(Message::SelectAvatarUser(entry.user.username.clone())),
+        move |hover, press| container::Style {
+            background: Some(Background::Color(if selected {
+                alpha(theme.accent(), 0.12 + hover * 0.05 + press * 0.03)
+            } else {
+                alpha(theme.text_primary(), 0.03 + hover * 0.05 + press * 0.03)
+            })),
+            border: Border {
+                color: if selected {
+                    alpha(theme.accent(), 0.55)
+                } else if hover > 0.5 {
+                    theme.border_hover()
+                } else {
+                    alpha(theme.text_primary(), 0.10)
+                },
+                width: 1.0,
+                radius: theme.radius_button().into(),
+            },
+            ..container::Style::default()
+        },
+    )
+}
+
+fn avatar_settings<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let mut col = column![
+        strong(
+            theme,
+            "Ícone de perfil na tela de login",
+            12.5,
+            theme.text_primary()
+        ),
+        Space::new().height(4),
+        text(
+            theme,
+            "Escolha um usuário do sistema e informe o caminho de uma imagem (PNG, JPG, WebP, GIF ou BMP). Ela é recortada em quadrado e gravada em /etc/rde/avatars/ para o greeter exibir antes do login. Alterações pedem autorização administrativa.",
+            11.5,
+            theme.text_muted(),
+        ),
+    ]
+    .width(Length::Fill);
+
+    if let Some(status) = status_text(theme, app.avatar_status.as_ref()) {
+        col = col.push(Space::new().height(8)).push(status);
+    }
+
+    if app.avatar_users.is_empty() {
+        col = col.push(Space::new().height(10)).push(text(
+            theme,
+            if app.avatar_busy {
+                "Carregando usuários do sistema…"
+            } else {
+                "Nenhum usuário humano encontrado no sistema."
+            },
+            11.5,
+            theme.text_muted(),
+        ));
+        return col.into();
+    }
+
+    col = col.push(Space::new().height(10));
+    let mut users = column![].spacing(6).width(Length::Fill);
+    for entry in &app.avatar_users {
+        let selected = app.avatar_selected.as_deref() == Some(entry.user.username.as_str());
+        users = users.push(avatar_user_choice(theme, entry, selected));
+    }
+    col = col.push(users);
+
+    let selected_entry = app
+        .avatar_users
+        .iter()
+        .find(|entry| app.avatar_selected.as_deref() == Some(entry.user.username.as_str()));
+    if let Some(entry) = selected_entry {
+        col = col
+            .push(Space::new().height(12))
+            .push(menu_divider(theme))
+            .push(Space::new().height(12));
+
+        let big_preview = avatar_preview(
+            theme,
+            &entry.user.initial(),
+            entry.avatar_handle.as_ref(),
+            72.0,
+        );
+        let current_status = match &entry.avatar_path {
+            Some(path) => format!("Ícone atual: {}", path.display()),
+            None => {
+                "Sem ícone personalizado; a inicial do nome é usada na tela de login.".to_string()
+            }
+        };
+        col = col.push(
+            row![
+                big_preview,
+                Space::new().width(12),
+                column![
+                    strong(
+                        theme,
+                        entry.user.display_name.clone(),
+                        13.0,
+                        theme.text_primary()
+                    ),
+                    text(
+                        theme,
+                        format!("@{} · {}", entry.user.username, entry.user.home),
+                        11.0,
+                        theme.text_muted(),
+                    ),
+                    text(theme, current_status, 11.0, theme.text_secondary()),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        );
+
+        let avatar_input = text_input(
+            "/caminho/para/avatar.png (PNG, JPG, WebP, GIF ou BMP)",
+            &app.avatar_input,
+        )
+        .font(ui_font(&theme.tokens))
+        .on_input(Message::AvatarPathChanged)
+        .on_submit(Message::ApplyUserAvatar)
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
+        .width(Length::Fill)
+        .style(style::text_input_status(theme, theme.radius_button()));
+        let apply_btn = text_button(
+            theme,
+            if app.avatar_busy {
+                "Aplicando…"
+            } else {
+                "Aplicar ícone"
+            },
+            ButtonTone::Primary,
+            (!app.avatar_busy).then_some(Message::ApplyUserAvatar),
+        );
+        let clear_btn = text_button(
+            theme,
+            "Remover ícone",
+            ButtonTone::Ghost,
+            (!app.avatar_busy && entry.avatar_path.is_some()).then_some(Message::ClearUserAvatar),
+        );
+
+        col = col
+            .push(Space::new().height(10))
+            .push(
+                row![avatar_input, apply_btn]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill),
+            )
+            .push(Space::new().height(8))
+            .push(
+                row![
+                    text(
+                        theme,
+                        "O arquivo original não é alterado: uma cópia quadrada 256×256 é salva no sistema.",
+                        11.0,
+                        theme.text_muted(),
+                    ),
+                    Space::new().width(Length::Fill),
+                    clear_btn,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
+    }
+
+    col.width(Length::Fill).into()
 }
 
 fn dock<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
@@ -2486,9 +3003,141 @@ fn top_bar<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
                     app.config.top_bar.show_network,
                     Message::ToggleShowNetwork,
                 ),
+                menu_divider(theme),
+                toggle_setting(
+                    theme,
+                    icons::mouse_pointer_click().clone(),
+                    "AutoClick",
+                    "Exibe o botão do AutoClick na barra (cliques contínuos ou script em Wayland).",
+                    app.config.autoclick.show_button,
+                    Message::ToggleShowAutoClick,
+                ),
             ]
             .spacing(2)
             .width(Length::Fill),
+        ),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+fn clipboard<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let show_history = app.config.clipboard.show_history;
+    let allow_pins = app.config.clipboard.allow_pinned_storage;
+
+    let warning = container(
+        column![
+            row![
+                icon_badge(theme, icons::lock().clone(), allow_pins, 30.0),
+                Space::new().width(10),
+                column![
+                    strong(
+                        theme,
+                        "Salvar itens fixados em disco",
+                        12.5,
+                        theme.text_primary()
+                    ),
+                    text(
+                        theme,
+                        "Ao ativar e aceitar, itens que você fixar vão sobreviver à próxima sessão.",
+                        11.0,
+                        theme.text_muted()
+                    ),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            Space::new().height(10),
+            container(
+                column![
+                    row![
+                        icons::icon(icons::x().clone(), 13.0, theme.danger()),
+                        Space::new().width(7),
+                        strong(
+                            theme,
+                            "Aviso de segurança",
+                            11.5,
+                            theme.danger()
+                        ),
+                    ]
+                    .align_y(Alignment::Center),
+                    Space::new().height(4),
+                    text(
+                        theme,
+                        "Os itens fixados são gravados em texto puro em ~/.config/rocket/rde/clipboard_pins.ron, com permissão 0600. Qualquer pessoa ou programa com acesso à sua conta poderá lê-los. Ative apenas em computadores confiáveis e evite fixar senhas, tokens ou dados sensíveis.",
+                        11.0,
+                        theme.text_secondary()
+                    ),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([10.0, 11.0]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(alpha(theme.danger(), 0.07))),
+                border: Border {
+                    color: alpha(theme.danger(), 0.25),
+                    width: 1.0,
+                    radius: 11.0.into(),
+                },
+                ..container::Style::default()
+            }),
+            Space::new().height(8),
+            toggle_setting_optional(
+                theme,
+                icons::pin().clone(),
+                "Permitir fixar e salvar itens",
+                "Sem esta opção marcada, fixar não grava nada: os itens continuam apenas na memória desta sessão.",
+                allow_pins,
+                show_history.then_some(Message::ToggleClipboardAllowPinned),
+            ),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([12.0, 12.0]))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(alpha(theme.text_primary(), 0.03))),
+        border: Border {
+            color: alpha(theme.text_primary(), 0.09),
+            width: 1.0,
+            radius: 13.0.into(),
+        },
+        ..container::Style::default()
+    });
+
+    column![
+        section_label(theme, "HISTÓRICO DE ÁREA DE TRANSFERÊNCIA"),
+        Space::new().height(6),
+        subtle_card(
+            theme,
+            toggle_setting(
+                theme,
+                icons::clipboard().clone(),
+                "Ícone na barra e histórico",
+                "Mostra o ícone de clipboard na headerbar e guarda até 10 textos copiados somente na memória do shell (nunca em arquivo).",
+                show_history,
+                Message::ToggleClipboardHistory,
+            ),
+        ),
+        Space::new().height(16),
+        section_label(theme, "ITENS FIXADOS E SEGURANÇA"),
+        Space::new().height(6),
+        warning,
+        Space::new().height(12),
+        text(
+            theme,
+            if show_history {
+                "Clique nos itens do popup para copiá-los novamente. Use o ícone de alfinete para fixar (quando permitido) e a lixeira para remover."
+            } else {
+                "Ative o histórico acima para mostrar o ícone na barra e começar a capturar textos copiados."
+            },
+            11.0,
+            theme.text_muted(),
         ),
     ]
     .width(Length::Fill)
@@ -2507,15 +3156,11 @@ fn greeter<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
     )
     .font(ui_font(&theme.tokens))
     .on_input(Message::GreeterBackgroundChanged)
-    .padding(Padding::from([9.0, 12.0]))
+    .size(style::INPUT_TEXT_SIZE)
+    .line_height(style::INPUT_LINE_HEIGHT)
+    .padding(style::INPUT_PADDING)
     .width(Length::Fill)
-    .style(move |_, status| {
-        let mut st = style::text_input(theme, theme.radius_button());
-        if matches!(status, text_input::Status::Focused { .. }) {
-            st.border.color = theme.accent();
-        }
-        st
-    });
+    .style(style::text_input_status(theme, theme.radius_button()));
 
     let clear_btn = text_button(
         theme,
@@ -2700,6 +3345,215 @@ fn greeter<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
     .into()
 }
 
+fn accessibility<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let night = &app.config.night_light;
+    let intensity = intensity_from_temperature(night.temperature_k);
+    let now_minutes = rde_platform::nightlight::local_minutes_now();
+    let now_text = format_hhmm(now_minutes);
+    let is_active_now = night.active_temperature_at(now_minutes).is_some();
+
+    let state_label = if !night.enabled {
+        "Desligado".to_string()
+    } else if !night.sync_clock {
+        format!("Ativo o tempo todo · {} K", night.temperature_k)
+    } else if is_active_now {
+        format!("Ativo agora ({now_text}) · {} K", night.temperature_k)
+    } else {
+        format!("Fora do horário programado agora ({now_text})")
+    };
+
+    let summary = if !night.enabled {
+        "Ligue o modo luz laranja para reduzir a luz azul nos monitores."
+    } else if !night.sync_clock {
+        "O filtro fica ativo enquanto o modo estiver ligado. Ative 'Sincronizar com o relógio' para obedecer à programação abaixo."
+    } else {
+        "O filtro acompanha o relógio local: liga no horário de início e desliga no de término."
+    };
+
+    let start_input = schedule_time_input(
+        theme,
+        &app.nightlight_start_input,
+        Message::NightLightStartChanged,
+    );
+    let end_input = schedule_time_input(
+        theme,
+        &app.nightlight_end_input,
+        Message::NightLightEndChanged,
+    );
+
+    let mut schedule_card = column![
+        strong(theme, "Programação horária", 12.5, theme.text_primary()),
+        Space::new().height(4),
+        text(
+            theme,
+            "No modo sincronizado, a luz laranja liga no início e desliga no término usando o relógio local. Se o início for depois do término, o período atravessa a meia-noite (ex.: 19:00 → 07:00). Início igual ao término mantém o filtro ativo o dia todo.",
+            11.5,
+            theme.text_muted(),
+        ),
+        Space::new().height(12),
+        row![
+            column![
+                text(theme, "Início", 11.5, theme.text_muted()),
+                Space::new().height(4),
+                start_input,
+            ]
+            .width(Length::FillPortion(1)),
+            Space::new().width(12),
+            column![
+                text(theme, "Término", 11.5, theme.text_muted()),
+                Space::new().height(4),
+                end_input,
+            ]
+            .width(Length::FillPortion(1)),
+        ]
+        .width(Length::Fill),
+        Space::new().height(10),
+        row![
+            text_button(
+                theme,
+                "Aplicar horários",
+                ButtonTone::Primary,
+                Some(Message::ApplyNightLightSchedule),
+            ),
+            Space::new().width(8),
+            text(
+                theme,
+                "Formato 24 horas (HH:MM).",
+                11.0,
+                theme.text_muted(),
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill);
+
+    if let Some(status) = status_text(theme, app.nightlight_status.as_ref()) {
+        schedule_card = schedule_card.push(Space::new().height(8)).push(status);
+    }
+
+    let state_icon = if night.enabled && is_active_now {
+        icons::sun().clone()
+    } else {
+        icons::moon().clone()
+    };
+
+    column![
+        section_label(theme, "LUZ LARANJA (FILTRO DE LUZ AZUL)"),
+        Space::new().height(6),
+        subtle_card(
+            theme,
+            column![
+                toggle_setting(
+                    theme,
+                    icons::sun().clone(),
+                    "Modo luz laranja",
+                    "Aquece as cores dos monitores para reduzir a luz azul e o cansaço visual.",
+                    night.enabled,
+                    Message::ToggleNightLight,
+                ),
+                Space::new().height(4),
+                menu_divider(theme),
+                Space::new().height(10),
+                slider_setting(
+                    theme,
+                    "Intensidade da luz laranja",
+                    "Mais suave (6500 K, quase neutra) a mais laranja (2000 K).",
+                    format!("{intensity}% · {} K", night.temperature_k),
+                    level_slider_range(
+                        theme,
+                        intensity,
+                        0,
+                        100,
+                        Message::NightLightIntensitySet,
+                        Message::Commit,
+                    ),
+                ),
+                Space::new().height(8),
+                menu_divider(theme),
+                toggle_setting(
+                    theme,
+                    icons::clock().clone(),
+                    "Sincronizar com o relógio",
+                    "Liga e desliga automaticamente no horário programado abaixo.",
+                    night.sync_clock,
+                    Message::ToggleNightLightSyncClock,
+                ),
+            ]
+            .width(Length::Fill),
+        ),
+        Space::new().height(12),
+        subtle_card(
+            theme,
+            row![
+                icon_badge(
+                    theme,
+                    state_icon,
+                    night.enabled && is_active_now,
+                    32.0
+                ),
+                Space::new().width(10),
+                column![
+                    strong(theme, "Estado atual", 12.0, theme.text_primary()),
+                    text(
+                        theme,
+                        state_label,
+                        11.5,
+                        if night.enabled && is_active_now {
+                            theme.accent()
+                        } else {
+                            theme.text_secondary()
+                        },
+                    ),
+                    text(theme, summary, 11.0, theme.text_muted()),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        ),
+        Space::new().height(16),
+        section_label(theme, "PROGRAMAÇÃO HORÁRIA"),
+        Space::new().height(6),
+        subtle_card(theme, schedule_card),
+        Space::new().height(16),
+        subtle_card(
+            theme,
+            column![
+                strong(theme, "Como o filtro é aplicado", 12.5, theme.text_primary()),
+                Space::new().height(4),
+                text(
+                    theme,
+                    "O shell controla o gamma de cada monitor pelo protocolo wlr-gamma-control exposto pelo compositor Pila, mantendo o filtro ativo mesmo com o Settings fechado. Em sessões aninhadas ou sem esse protocolo, o compositor pode recusar a aplicação e a tela permanece sem filtro.",
+                    11.5,
+                    theme.text_muted(),
+                ),
+            ]
+            .width(Length::Fill),
+        ),
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+fn schedule_time_input<'a>(
+    theme: &'a RdeTheme,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    text_input("HH:MM", value)
+        .font(ui_font(&theme.tokens))
+        .on_input(on_input)
+        .on_submit(Message::ApplyNightLightSchedule)
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING)
+        .width(Length::Fill)
+        .style(style::text_input_status(theme, theme.radius_button()))
+        .into()
+}
+
 fn about<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
     let greeter_file = greeter_config_path()
         .map(|path| path.display().to_string())
@@ -2810,12 +3664,34 @@ fn toggle_setting<'a>(
     active: bool,
     message: Message,
 ) -> Element<'a, Message> {
+    toggle_setting_optional(theme, icon, title, description, active, Some(message))
+}
+
+fn toggle_setting_optional<'a>(
+    theme: &'a RdeTheme,
+    icon: svg::Handle,
+    title: &'a str,
+    description: &'a str,
+    active: bool,
+    message: Option<Message>,
+) -> Element<'a, Message> {
+    let enabled = message.is_some();
+    let foreground = if enabled {
+        theme.text_primary()
+    } else {
+        alpha(theme.text_primary(), 0.5)
+    };
+    let muted = if enabled {
+        theme.text_muted()
+    } else {
+        alpha(theme.text_muted(), 0.6)
+    };
     let content = row![
-        icon_badge(theme, icon, active, 32.0),
+        icon_badge(theme, icon, active && enabled, 32.0),
         Space::new().width(10),
         column![
-            strong(theme, title, 12.5, theme.text_primary()),
-            text(theme, description, 11.0, theme.text_muted()),
+            strong(theme, title, 12.5, foreground),
+            text(theme, description, 11.0, muted),
         ]
         .spacing(2)
         .width(Length::Fill),
@@ -2829,18 +3705,22 @@ fn toggle_setting<'a>(
         .height(Length::Fixed(52.0))
         .padding(Padding::from([0.0, 6.0]));
 
-    pressable(item, Some(message), move |hover, press| container::Style {
-        background: Some(Background::Color(alpha(
-            theme.text_primary(),
-            0.04 * hover + 0.03 * press,
-        ))),
-        text_color: Some(theme.text_primary()),
-        border: Border {
-            radius: theme.radius_button().into(),
-            ..Border::default()
-        },
-        ..container::Style::default()
-    })
+    if let Some(message) = message {
+        pressable(item, Some(message), move |hover, press| container::Style {
+            background: Some(Background::Color(alpha(
+                theme.text_primary(),
+                0.04 * hover + 0.03 * press,
+            ))),
+            text_color: Some(theme.text_primary()),
+            border: Border {
+                radius: theme.radius_button().into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+    } else {
+        item.into()
+    }
 }
 
 fn info_line<'a>(theme: &'a RdeTheme, label: &'a str, value: String) -> Element<'a, Message> {

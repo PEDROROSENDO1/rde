@@ -6,6 +6,8 @@
 //! A escrita é atômica (arquivo temporário + `rename`), evitando que um crash
 //! no meio da gravação deixe o shell sem configuração.
 
+use crate::autoclick_script::SCRIPT_MAX_CHARS;
+use crate::night_light::NightLightConfig;
 use crate::theme::{ThemeTokens, clamp_finite};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -41,10 +43,46 @@ pub struct RdeConfig {
     pub theme_mode: ThemeMode,
     pub dock: DockConfig,
     pub top_bar: TopBarConfig,
+    /// Histórico de clipboard: ícone opcional na headerbar (memória) e
+    /// permissão explícita para salvar itens fixados em disco.
+    pub clipboard: ClipboardConfig,
+    /// AutoClick: botão opcional na headerbar e preferências do painel.
+    pub autoclick: AutoClickConfig,
     /// Papel de parede do desktop (imagem, imagem animada ou vídeo).
     pub wallpaper: WallpaperConfig,
     /// IDs de aplicativos fixados na dock, na ordem exibida.
     pub pinned_apps: Vec<String>,
+    /// IDs de aplicativos ocultos no Launchpad.
+    pub hidden_apps: Vec<String>,
+    /// Pastas organizadas dentro do Launchpad.
+    pub launchpad_folders: Vec<LaunchpadFolder>,
+    /// Ordem personalizada da grade principal do Launchpad.
+    ///
+    /// Cada token é o ID de um aplicativo ou `folder:<id>` de uma pasta.
+    /// Itens ausentes continuam aparecendo ao final (pastas antes dos apps,
+    /// como no padrão), então configurações antigas seguem válidas.
+    pub launchpad_order: Vec<String>,
+    /// Modo luz laranja (filtro de luz azul) e programação horária.
+    pub night_light: NightLightConfig,
+}
+
+/// Prefixo de tokens de pasta em [`RdeConfig::launchpad_order`].
+pub const LAUNCHPAD_FOLDER_PREFIX: &str = "folder:";
+
+/// Token que representa uma pasta do Launchpad em `launchpad_order`.
+pub fn launchpad_folder_token(folder_id: &str) -> String {
+    format!("{LAUNCHPAD_FOLDER_PREFIX}{folder_id}")
+}
+
+/// Pasta do Launchpad: agrupa aplicativos que de outro modo ficariam soltos
+/// na grade principal. O `id` é estável e independente do nome (que pode ser
+/// renomeado pelo usuário).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct LaunchpadFolder {
+    pub id: String,
+    pub name: String,
+    pub apps: Vec<String>,
 }
 
 /// Como o papel de parede se ajusta à resolução de cada monitor.
@@ -120,6 +158,136 @@ pub struct TopBarConfig {
     pub show_network: bool,
 }
 
+/// Preferências do histórico de clipboard do shell.
+///
+/// O histórico normal fica só em memória (no máximo 10 itens). Itens fixados
+/// só são gravados em arquivo quando `allow_pinned_storage` está habilitado,
+/// depois de o usuário aceitar o aviso de segurança nas Configurações.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    /// Exibe o ícone na headerbar e grava os textos copiados na memória.
+    pub show_history: bool,
+    /// Permite salvar em disco os itens que o usuário fixar.
+    pub allow_pinned_storage: bool,
+}
+
+impl ClipboardConfig {
+    fn normalize(&mut self) {
+        if !self.show_history {
+            self.allow_pinned_storage = false;
+        }
+    }
+}
+
+/// Botão do mouse emitido pelo AutoClick.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AutoClickButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl AutoClickButton {
+    pub const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Middle];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Esquerdo",
+            Self::Right => "Direito",
+            Self::Middle => "Meio",
+        }
+    }
+
+    /// Nome canônico usado no script (`click left`, `click right`, ...).
+    pub fn script_name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+}
+
+/// Modo de operação do AutoClick.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub enum AutoClickMode {
+    /// Clique contínuo no ponteiro atual, no intervalo configurado.
+    #[default]
+    Continuous,
+    /// Executa uma sequência programada em texto (`move`, `click`, `wait`, `repeat`).
+    Script,
+}
+
+impl AutoClickMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Continuous => "Cliques",
+            Self::Script => "Script",
+        }
+    }
+}
+
+/// Preferências do AutoClick.
+///
+/// O clique é emitido por um ponteiro virtual criado via `/dev/uinput`, então
+/// funciona em Wayland sem depender de protocolos específicos do compositor.
+/// `show_button` controla apenas a presença do botão na headerbar; o painel
+/// guarda também o modo, o ritmo, o tipo de clique e o texto do script.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AutoClickConfig {
+    pub show_button: bool,
+    pub mode: AutoClickMode,
+    /// Intervalo entre ciclos de clique, em milissegundos.
+    pub interval_ms: u32,
+    /// Variação aleatória aplicada ao intervalo (`± jitter_ms`).
+    pub jitter_ms: u32,
+    pub button: AutoClickButton,
+    /// Quantidade de cliques por ciclo (1 = simples, 2 = duplo, 3 = triplo).
+    pub clicks_per_cycle: u8,
+    /// Limite total de cliques; `0` significa sem limite.
+    pub click_limit: u32,
+    /// Texto do script no modo [`AutoClickMode::Script`].
+    pub script: String,
+}
+
+impl Default for AutoClickConfig {
+    fn default() -> Self {
+        Self {
+            show_button: false,
+            mode: AutoClickMode::Continuous,
+            interval_ms: 100,
+            jitter_ms: 0,
+            button: AutoClickButton::Left,
+            clicks_per_cycle: 1,
+            click_limit: 0,
+            script: String::new(),
+        }
+    }
+}
+
+impl AutoClickConfig {
+    /// Limita valores carregados de disco a faixas seguras.
+    pub fn normalize(&mut self) {
+        self.interval_ms = self.interval_ms.clamp(10, 2_000);
+        self.jitter_ms = self
+            .jitter_ms
+            .min(200)
+            .min(self.interval_ms.saturating_sub(1));
+        self.clicks_per_cycle = self.clicks_per_cycle.clamp(1, 3);
+        self.click_limit = self.click_limit.min(1_000_000);
+        if self.script.len() > SCRIPT_MAX_CHARS {
+            let mut end = SCRIPT_MAX_CHARS;
+            while !self.script.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.script.truncate(end);
+        }
+    }
+}
+
 impl Default for RdeConfig {
     fn default() -> Self {
         Self {
@@ -130,12 +298,18 @@ impl Default for RdeConfig {
             theme_mode: ThemeMode::Dark,
             dock: DockConfig::default(),
             top_bar: TopBarConfig::default(),
+            clipboard: ClipboardConfig::default(),
+            autoclick: AutoClickConfig::default(),
             wallpaper: WallpaperConfig::default(),
             pinned_apps: vec![
                 "rde-files".to_string(),
                 "rde-settings".to_string(),
                 "org.gnome.Terminal".to_string(),
             ],
+            hidden_apps: Vec::new(),
+            launchpad_folders: Vec::new(),
+            launchpad_order: Vec::new(),
+            night_light: NightLightConfig::default(),
         }
     }
 }
@@ -410,6 +584,9 @@ impl RdeConfig {
 
         self.dock.normalize();
         self.top_bar.normalize();
+        self.clipboard.normalize();
+        self.autoclick.normalize();
+        self.night_light.normalize();
         self.wallpaper.source = self
             .wallpaper
             .source
@@ -435,7 +612,224 @@ impl RdeConfig {
         }
         self.pinned_apps = pinned;
 
+        // Aplicativos ocultos no Launchpad: mesmas regras de IDs da dock.
+        let mut hidden_seen = HashSet::new();
+        let mut hidden = Vec::with_capacity(self.hidden_apps.len());
+        for id in self.hidden_apps.drain(..) {
+            let id = id.trim();
+            if id.is_empty() || !hidden_seen.insert(id.to_lowercase()) {
+                continue;
+            }
+            hidden.push(id.to_string());
+        }
+        self.hidden_apps = hidden;
+
+        // Pastas do Launchpad: IDs/nomes válidos, sem pastas vazias e sem o
+        // mesmo app em mais de uma pasta (a primeira ocorrência vence).
+        let mut folder_ids = HashSet::new();
+        let mut placed_apps = HashSet::new();
+        let mut folders = Vec::with_capacity(self.launchpad_folders.len());
+        for folder in self.launchpad_folders.drain(..) {
+            let id = folder.id.trim().to_string();
+            if id.is_empty() || !folder_ids.insert(id.to_lowercase()) {
+                continue;
+            }
+            let name = folder.name.trim();
+            let name = if name.is_empty() {
+                "Nova pasta".to_string()
+            } else {
+                name.to_string()
+            };
+            let mut apps = Vec::with_capacity(folder.apps.len());
+            for app_id in folder.apps {
+                let app_id = app_id.trim();
+                if app_id.is_empty() || !placed_apps.insert(app_id.to_lowercase()) {
+                    continue;
+                }
+                apps.push(app_id.to_string());
+            }
+            if apps.is_empty() {
+                continue;
+            }
+            folders.push(LaunchpadFolder { id, name, apps });
+        }
+        self.launchpad_folders = folders;
+
+        // Ordem da grade principal: IDs/tokens válidos, sem duplicatas
+        // (ignorando caixa). Tokens de pastas inexistentes são descartados.
+        let mut order_seen = HashSet::new();
+        let mut order = Vec::with_capacity(self.launchpad_order.len());
+        for token in self.launchpad_order.drain(..) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let normalized = if let Some(folder_id) = token.strip_prefix(LAUNCHPAD_FOLDER_PREFIX) {
+                let folder_id = folder_id.trim();
+                if folder_id.is_empty()
+                    || !self
+                        .launchpad_folders
+                        .iter()
+                        .any(|folder| folder.id.eq_ignore_ascii_case(folder_id))
+                {
+                    continue;
+                }
+                // Usa o ID canônico da pasta (preserva a caixa original).
+                self.launchpad_folders
+                    .iter()
+                    .find(|folder| folder.id.eq_ignore_ascii_case(folder_id))
+                    .map(|folder| launchpad_folder_token(&folder.id))
+                    .unwrap_or_default()
+            } else {
+                token.to_string()
+            };
+            if normalized.is_empty() || !order_seen.insert(normalized.to_lowercase()) {
+                continue;
+            }
+            order.push(normalized);
+        }
+        self.launchpad_order = order;
+
         self.schema_version = Some(CONFIG_SCHEMA_VERSION);
+    }
+
+    /// O aplicativo está oculto no Launchpad?
+    pub fn is_app_hidden(&self, id: &str) -> bool {
+        self.hidden_apps
+            .iter()
+            .any(|hidden| hidden.eq_ignore_ascii_case(id))
+    }
+
+    /// Oculta ou reexibe um aplicativo no Launchpad.
+    pub fn set_app_hidden(&mut self, id: &str, hidden: bool) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let position = self
+            .hidden_apps
+            .iter()
+            .position(|current| current.eq_ignore_ascii_case(id));
+        match (hidden, position) {
+            (true, None) => self.hidden_apps.push(id.to_string()),
+            (false, Some(index)) => {
+                self.hidden_apps.remove(index);
+            }
+            _ => {}
+        }
+    }
+
+    /// Índice da pasta que contém o aplicativo, se houver.
+    pub fn folder_containing(&self, id: &str) -> Option<usize> {
+        self.launchpad_folders
+            .iter()
+            .position(|folder| folder.apps.iter().any(|app| app.eq_ignore_ascii_case(id)))
+    }
+
+    /// Remove o aplicativo de todas as pastas. Devolve o ID da última pasta
+    /// da qual ele foi removido, se havia alguma.
+    ///
+    /// Pastas que ficarem vazias são removidas automaticamente.
+    pub fn remove_app_from_folders(&mut self, id: &str) -> Option<String> {
+        let mut removed_from = None;
+        let mut index = 0;
+        while index < self.launchpad_folders.len() {
+            let before = self.launchpad_folders[index].apps.len();
+            self.launchpad_folders[index]
+                .apps
+                .retain(|app| !app.eq_ignore_ascii_case(id));
+            if self.launchpad_folders[index].apps.len() != before {
+                removed_from = Some(self.launchpad_folders[index].id.clone());
+            }
+            if self.launchpad_folders[index].apps.is_empty() {
+                self.launchpad_folders.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        removed_from
+    }
+
+    /// Adiciona o aplicativo à pasta `folder_id`, removendo-o antes de
+    /// qualquer outra pasta. Devolve `false` se a pasta não existir.
+    pub fn add_app_to_folder(&mut self, folder_id: &str, id: &str) -> bool {
+        if !self
+            .launchpad_folders
+            .iter()
+            .any(|folder| folder.id == folder_id)
+        {
+            return false;
+        }
+        self.remove_app_from_folders(id);
+        let Some(folder) = self
+            .launchpad_folders
+            .iter_mut()
+            .find(|folder| folder.id == folder_id)
+        else {
+            return false;
+        };
+        if !folder.apps.iter().any(|app| app.eq_ignore_ascii_case(id)) {
+            folder.apps.push(id.to_string());
+        }
+        true
+    }
+
+    /// Cria uma pasta com os aplicativos dados, retirando-os das pastas
+    /// anteriores. Devolve `false` se o ID/nome for inválido.
+    pub fn create_folder(&mut self, id: &str, name: &str, apps: &[String]) -> bool {
+        let id = id.trim();
+        if id.is_empty()
+            || self
+                .launchpad_folders
+                .iter()
+                .any(|folder| folder.id.eq_ignore_ascii_case(id))
+        {
+            return false;
+        }
+        let mut members = Vec::new();
+        for app_id in apps {
+            let app_id = app_id.trim();
+            if app_id.is_empty()
+                || members
+                    .iter()
+                    .any(|current: &String| current.eq_ignore_ascii_case(app_id))
+            {
+                continue;
+            }
+            self.remove_app_from_folders(app_id);
+            members.push(app_id.to_string());
+        }
+        if members.is_empty() {
+            return false;
+        }
+        let name = name.trim();
+        let name = if name.is_empty() {
+            "Nova pasta".to_string()
+        } else {
+            name.to_string()
+        };
+        self.launchpad_folders.push(LaunchpadFolder {
+            id: id.to_string(),
+            name,
+            apps: members,
+        });
+        true
+    }
+
+    /// Remove a pasta; os aplicativos voltam para a grade principal.
+    pub fn dissolve_folder(&mut self, folder_id: &str) -> bool {
+        let Some(index) = self
+            .launchpad_folders
+            .iter()
+            .position(|folder| folder.id == folder_id)
+        else {
+            return false;
+        };
+        self.launchpad_folders.remove(index);
+        let token = launchpad_folder_token(folder_id);
+        self.launchpad_order
+            .retain(|item| !item.eq_ignore_ascii_case(&token));
+        true
     }
 
     pub fn load() -> Self {
@@ -710,6 +1104,19 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_autoclick_script_mode() {
+        let mut config = RdeConfig::default();
+        config.autoclick.mode = AutoClickMode::Script;
+        config.autoclick.script = "move 10 20\nclick left 2\nwait 1s\n".to_string();
+        config.autoclick.button = AutoClickButton::Right;
+        let text = ron::ser::to_string_pretty(&config, pretty()).unwrap();
+        let back: RdeConfig = ron::from_str(&text).unwrap();
+        assert_eq!(config, back);
+        assert_eq!(back.autoclick.mode, AutoClickMode::Script);
+        assert_eq!(back.autoclick.script, config.autoclick.script);
+    }
+
+    #[test]
     fn round_trip_theme() {
         let theme = ThemeTokens::rde_dark();
         let text = ron::ser::to_string_pretty(&theme, pretty()).unwrap();
@@ -723,6 +1130,11 @@ mod tests {
         config.dock.icon_size = f32::NAN;
         config.dock.margin = 9_000.0;
         config.top_bar.height = -1.0;
+        config.autoclick.interval_ms = 1;
+        config.autoclick.jitter_ms = 9_000;
+        config.autoclick.clicks_per_cycle = 9;
+        config.autoclick.click_limit = 9_000_000;
+        config.autoclick.script = "é".repeat(SCRIPT_MAX_CHARS);
         config.pinned_apps = vec![
             String::new(),
             "  A  ".to_string(),
@@ -735,8 +1147,163 @@ mod tests {
         assert_eq!(config.dock.icon_size, 46.0);
         assert_eq!(config.dock.margin, 64.0);
         assert_eq!(config.top_bar.height, 24.0);
+        assert_eq!(config.autoclick.interval_ms, 10);
+        assert_eq!(config.autoclick.jitter_ms, 9);
+        assert_eq!(config.autoclick.clicks_per_cycle, 3);
+        assert_eq!(config.autoclick.click_limit, 1_000_000);
+        assert!(config.autoclick.script.len() <= SCRIPT_MAX_CHARS);
+        assert!(config.autoclick.script.chars().all(|ch| ch == 'é'));
         assert_eq!(config.pinned_apps, vec!["A", "rde-files"]);
         assert_eq!(config.schema_version, Some(CONFIG_SCHEMA_VERSION));
+    }
+
+    #[test]
+    fn normalizes_launchpad_hidden_apps_and_folders() {
+        let mut config = RdeConfig {
+            hidden_apps: vec![
+                String::new(),
+                "  Calc  ".to_string(),
+                "calc".to_string(),
+                "Editor".to_string(),
+            ],
+            launchpad_folders: vec![
+                LaunchpadFolder {
+                    id: "".to_string(),
+                    name: "inválida".to_string(),
+                    apps: vec!["a".to_string()],
+                },
+                LaunchpadFolder {
+                    id: "f1".to_string(),
+                    name: "  Jogos  ".to_string(),
+                    apps: vec![
+                        "  app1 ".to_string(),
+                        "app2".to_string(),
+                        "APP1".to_string(),
+                    ],
+                },
+                LaunchpadFolder {
+                    id: "F1".to_string(),
+                    name: "duplicada".to_string(),
+                    apps: vec!["app3".to_string()],
+                },
+                LaunchpadFolder {
+                    id: "f2".to_string(),
+                    name: " ".to_string(),
+                    apps: vec!["app2".to_string(), "app3".to_string()],
+                },
+                LaunchpadFolder {
+                    id: "vazia".to_string(),
+                    name: "vazia".to_string(),
+                    apps: vec![" ".to_string()],
+                },
+            ],
+            ..RdeConfig::default()
+        };
+
+        config.normalize();
+
+        assert_eq!(config.hidden_apps, vec!["Calc", "Editor"]);
+        assert!(config.is_app_hidden("calc"));
+        assert!(config.is_app_hidden("EDITOR"));
+
+        assert_eq!(config.launchpad_folders.len(), 2);
+        assert_eq!(config.launchpad_folders[0].name, "Jogos");
+        assert_eq!(config.launchpad_folders[0].apps, vec!["app1", "app2"]);
+        assert_eq!(config.launchpad_folders[1].name, "Nova pasta");
+        // app2 já estava na primeira pasta: a primeira ocorrência vence.
+        assert_eq!(config.launchpad_folders[1].apps, vec!["app3"]);
+    }
+
+    #[test]
+    fn clipboard_storage_requires_history_enabled() {
+        let mut config = RdeConfig {
+            clipboard: ClipboardConfig {
+                show_history: false,
+                allow_pinned_storage: true,
+            },
+            ..RdeConfig::default()
+        };
+        config.normalize();
+        assert!(!config.clipboard.show_history);
+        assert!(!config.clipboard.allow_pinned_storage);
+
+        let mut config = RdeConfig {
+            clipboard: ClipboardConfig {
+                show_history: true,
+                allow_pinned_storage: true,
+            },
+            ..RdeConfig::default()
+        };
+        config.normalize();
+        assert!(config.clipboard.show_history);
+        assert!(config.clipboard.allow_pinned_storage);
+    }
+
+    #[test]
+    fn normalizes_launchpad_order() {
+        let mut config = RdeConfig {
+            launchpad_folders: vec![LaunchpadFolder {
+                id: "F1".to_string(),
+                name: "Jogos".to_string(),
+                apps: vec!["a".to_string()],
+            }],
+            launchpad_order: vec![
+                String::new(),
+                "  Calc  ".to_string(),
+                "calc".to_string(),
+                "folder: f1 ".to_string(),
+                "FOLDER:F1".to_string(),
+                "folder:missing".to_string(),
+                "folder:".to_string(),
+                "Editor".to_string(),
+            ],
+            ..RdeConfig::default()
+        };
+
+        config.normalize();
+
+        assert_eq!(
+            config.launchpad_order,
+            vec!["Calc", "folder:F1", "Editor"],
+            "trim/dedup e token de pasta canônico"
+        );
+    }
+
+    #[test]
+    fn launchpad_folder_operations_keep_apps_unique() {
+        let mut config = RdeConfig::default();
+        config.set_app_hidden("calc", true);
+        assert!(config.is_app_hidden("calc"));
+        config.set_app_hidden("calc", false);
+        assert!(!config.is_app_hidden("calc"));
+
+        assert!(config.create_folder("f1", "Jogos", &["a".into(), "b".into()]));
+        assert!(!config.create_folder("f1", "Outra", &["c".into()]));
+        assert_eq!(config.folder_containing("a"), Some(0));
+
+        assert!(config.add_app_to_folder("f1", "c"));
+        assert_eq!(config.launchpad_folders[0].apps, vec!["a", "b", "c"]);
+
+        assert!(config.create_folder("f2", "Trabalho", &["b".into(), "d".into()]));
+        assert_eq!(config.folder_containing("b"), Some(1));
+        assert_eq!(config.launchpad_folders[0].apps, vec!["a", "c"]);
+
+        let removed = config.remove_app_from_folders("d");
+        assert_eq!(removed.as_deref(), Some("f2"));
+        assert_eq!(config.launchpad_folders[1].apps, vec!["b"]);
+
+        // Remover o último app de f2 remove a pasta vazia.
+        let removed = config.remove_app_from_folders("b");
+        assert_eq!(removed.as_deref(), Some("f2"));
+        assert!(
+            config
+                .launchpad_folders
+                .iter()
+                .all(|folder| folder.id != "f2")
+        );
+
+        assert!(config.dissolve_folder("f1"));
+        assert!(config.folder_containing("a").is_none());
     }
 
     #[test]
@@ -778,6 +1345,7 @@ mod tests {
         assert_eq!(config.schema_version, Some(CONFIG_SCHEMA_VERSION));
         assert_eq!(config.dock.icon_size, 54.0);
         assert_eq!(config.top_bar.height, 24.0);
+        assert_eq!(config.autoclick, AutoClickConfig::default());
         assert_eq!(config.pinned_apps, vec!["a"]);
     }
 

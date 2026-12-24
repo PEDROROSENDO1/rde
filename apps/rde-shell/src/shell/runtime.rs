@@ -3,6 +3,14 @@
 use super::*;
 
 impl Shell {
+    /// Reavalia a janela programada com o relógio local e envia a temperatura
+    /// efetiva ao worker de gamma (que ignora valores repetidos).
+    fn sync_night_light(&mut self) {
+        let minutes = local_minutes_now();
+        self.night_light
+            .set_temperature(self.config.night_light.active_temperature_at(minutes));
+    }
+
     /// Handler do grupo `runtime`: recebe apenas as mensagens roteadas por
     /// [`Message::group`](crate::ui::Message::group).
     pub(super) fn handle_runtime(&mut self, message: Message) -> Task<Message> {
@@ -13,6 +21,7 @@ impl Shell {
                 if date != self.date {
                     self.date = date;
                 }
+                self.sync_night_light();
             }
             Message::HardwareTick => {
                 self.hardware.status.refresh();
@@ -51,9 +60,46 @@ impl Shell {
                 }
                 let next = RdeConfig::load();
                 let pinned_changed = next.pinned_apps != self.config.pinned_apps;
+                let clipboard_changed = next.clipboard != self.config.clipboard;
+                let local_autoclick = self.config.autoclick.clone();
+                let autoclick_changed = next.autoclick != local_autoclick;
+                let script_dirty = self.autoclick.script_dirty;
                 let tokens = ThemeTokens::load_for(next.theme_mode);
                 self.theme = RdeTheme::from_tokens(tokens);
                 self.config = next;
+                if clipboard_changed {
+                    self.clipboard.apply_config(&self.config.clipboard);
+                    if !self.config.clipboard.show_history
+                        && matches!(self.overlays.surface, Overlay::ClipboardHistory)
+                    {
+                        self.overlays.close();
+                    }
+                }
+                self.sync_night_light();
+                // O Settings só altera `show_button`; se o shell tem edições
+                // locais ainda não gravadas do script/preferências, preserva-as
+                // ao receber a notificação do arquivo.
+                if script_dirty {
+                    let show_button = self.config.autoclick.show_button;
+                    self.config.autoclick = local_autoclick;
+                    self.config.autoclick.show_button = show_button;
+                }
+                if autoclick_changed {
+                    self.autoclick
+                        .sync_script_from_config(&self.config.autoclick);
+                    if self.config.autoclick.mode != rde_core::AutoClickMode::Script {
+                        self.autoclick.cancel_capture();
+                    }
+                    if !self.config.autoclick.show_button {
+                        if self.overlays.autoclick_open() {
+                            self.overlays.close();
+                        }
+                        self.autoclick.cancel_capture();
+                        self.autoclick.stop();
+                    } else if self.autoclick.is_active() {
+                        self.sync_autoclick_worker();
+                    }
+                }
                 if pinned_changed {
                     // Só os fixados que ainda não têm ícone são resolvidos; o
                     // tema não deve disparar uma varredura de ícones.

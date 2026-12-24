@@ -6,28 +6,25 @@
 //! UTF-8 (ver `greetd-ipc(7)`).
 
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::Zeroizing;
+
+pub use rde_platform::users::SystemUser;
+#[cfg(test)]
+use rde_platform::users::parse_passwd_users;
 
 /// Limite de tamanho para mensagens vindas do `greetd`.
 const MAX_FRAME: usize = 64 * 1024;
 /// Limite de rodadas PAM para evitar loop infinito em módulos anômalos.
 const MAX_AUTH_ROUNDS: usize = 16;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SystemUser {
-    pub username: String,
-    pub display_name: String,
-    pub initial: String,
-}
 
 #[derive(Debug, Clone)]
 pub struct LoginError {
@@ -52,18 +49,59 @@ impl LoginError {
     }
 }
 
+/// O Settings (ou um teste manual) sinaliza o preview por esta variável.
+/// Nesse modo o greeter nunca tenta falar com o `greetd` e pode ser fechado
+/// normalmente (Esc/botão), mesmo que exista um `GREETD_SOCK` herdado.
+pub fn preview_requested() -> bool {
+    env::var("RDE_GREETER_PREVIEW")
+        .ok()
+        .is_some_and(|value| env_flag_enabled(Some(&value)))
+}
+
+fn env_flag_enabled(value: Option<&str>) -> bool {
+    matches!(
+        value
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+/// Resolve e valida o socket informado pelo `greetd`.
+///
+/// Só verifica existência/tipo/permissão do caminho; não abre conexão de
+/// sondagem para não consumir uma sessão do `greetd`.
+pub fn greetd_socket_path() -> Result<PathBuf, String> {
+    let value = env::var_os("GREETD_SOCK").filter(|path| !path.is_empty());
+    socket_from_env(value)
+}
+
+fn socket_from_env(value: Option<OsString>) -> Result<PathBuf, String> {
+    let value = value.filter(|path| !path.is_empty()).ok_or_else(|| {
+        "GREETD_SOCK não está definido. Inicie o greeter pelo greetd, não diretamente.".to_string()
+    })?;
+    let path = PathBuf::from(value);
+    let metadata = fs::metadata(&path).map_err(|err| {
+        format!(
+            "GREETD_SOCK aponta para um socket inacessível ({}): {err}. Inicie o greeter pelo greetd, não diretamente.",
+            path.display()
+        )
+    })?;
+    if !metadata.file_type().is_socket() {
+        return Err(format!(
+            "GREETD_SOCK não aponta para um socket Unix ({}). Inicie o greeter pelo greetd, não diretamente.",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
 /// Autentica `username` com `password` e solicita ao `greetd` o início da
 /// sessão do RocketDesktop. Quando retorna `Ok(())`, o chamador deve encerrar
 /// o processo imediatamente para o `greetd` assumir o VT.
 pub fn login(username: String, password: Zeroizing<String>) -> Result<(), LoginError> {
-    let socket = env::var_os("GREETD_SOCK")
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| {
-            LoginError::fatal(
-                "GREETD_SOCK não está definido. Inicie o greeter pelo greetd, não diretamente.",
-            )
-        })?;
-    login_at(Path::new(&socket), username, &password)
+    let socket = greetd_socket_path().map_err(LoginError::fatal)?;
+    login_at(&socket, username, &password)
 }
 
 fn login_at(socket: &Path, username: String, password: &str) -> Result<(), LoginError> {
@@ -246,93 +284,7 @@ fn session_environment() -> Vec<String> {
 /// Lista os usuários humanos do sistema a partir de `/etc/passwd`,
 /// excluindo `root`, contas de sistema e contas sem shell interativo.
 pub fn list_human_users() -> Vec<SystemUser> {
-    let Ok(passwd) = fs::read_to_string("/etc/passwd") else {
-        return Vec::new();
-    };
-    parse_passwd_users(&passwd)
-}
-
-pub fn parse_passwd_users(passwd: &str) -> Vec<SystemUser> {
-    let mut users = Vec::new();
-    let mut seen = HashSet::new();
-
-    for line in passwd.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split(':');
-        let (
-            Some(name),
-            Some(_password),
-            Some(uid),
-            Some(_gid),
-            Some(gecos),
-            Some(_home),
-            Some(shell),
-        ) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        )
-        else {
-            continue;
-        };
-
-        let Ok(uid) = uid.parse::<u32>() else {
-            continue;
-        };
-
-        if uid == 0
-            || !(1000..60000).contains(&uid)
-            || name.is_empty()
-            || name == "root"
-            || name == "greeter"
-            || name == "nobody"
-            || shell.ends_with("nologin")
-            || shell.ends_with("false")
-            || shell.ends_with("sync")
-        {
-            continue;
-        }
-
-        if !seen.insert(name.to_string()) {
-            continue;
-        }
-
-        let display_name = gecos
-            .split(',')
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(name)
-            .to_string();
-
-        let initial = display_name
-            .chars()
-            .next()
-            .or_else(|| name.chars().next())
-            .map(|c| c.to_uppercase().collect::<String>())
-            .unwrap_or_else(|| "?".to_string());
-
-        users.push(SystemUser {
-            username: name.to_string(),
-            display_name,
-            initial,
-        });
-    }
-
-    users.sort_by(|a, b| {
-        a.display_name
-            .to_lowercase()
-            .cmp(&b.display_name.to_lowercase())
-            .then_with(|| a.username.cmp(&b.username))
-    });
-    users
+    rde_platform::users::list_human_users()
 }
 
 #[cfg(test)]
@@ -368,10 +320,10 @@ svc:x:1002:1002:Service:/var/lib/svc:/bin/false
         assert_eq!(users.len(), 2);
         assert_eq!(users[0].username, "alice");
         assert_eq!(users[0].display_name, "Alice Silva");
-        assert_eq!(users[0].initial, "A");
+        assert_eq!(users[0].initial(), "A");
         assert_eq!(users[1].username, "bob");
         assert_eq!(users[1].display_name, "bob");
-        assert_eq!(users[1].initial, "B");
+        assert_eq!(users[1].initial(), "B");
     }
 
     #[test]
@@ -434,6 +386,51 @@ svc:x:1002:1002:Service:/var/lib/svc:/bin/false
         let error = result.expect_err("wrong password must fail");
         assert!(error.auth_failed);
         assert!(error.message.contains("Login incorrect"));
+    }
+
+    #[test]
+    fn missing_or_invalid_greetd_socket_is_reported_without_connecting() {
+        let missing = socket_from_env(None).expect_err("missing env must fail");
+        assert!(
+            missing.contains("GREETD_SOCK não está definido"),
+            "{missing}"
+        );
+        let empty = socket_from_env(Some(OsString::new())).expect_err("empty env must fail");
+        assert!(empty.contains("GREETD_SOCK não está definido"), "{empty}");
+
+        let dir = socket_path("dir").with_extension("d");
+        fs::create_dir_all(&dir).unwrap();
+        let absent = dir.join("nao-existe.sock");
+        let absent_err =
+            socket_from_env(Some(absent.into_os_string())).expect_err("missing path must fail");
+        assert!(absent_err.contains("socket inacessível"), "{absent_err}");
+
+        let regular = dir.join("arquivo.txt");
+        fs::write(&regular, "x").unwrap();
+        let regular_err =
+            socket_from_env(Some(regular.into_os_string())).expect_err("regular file must fail");
+        assert!(
+            regular_err.contains("não aponta para um socket"),
+            "{regular_err}"
+        );
+
+        let socket = socket_path("validate");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let resolved = socket_from_env(Some(socket.clone().into_os_string())).unwrap();
+        assert_eq!(resolved, socket);
+        drop(listener);
+        let _ = fs::remove_file(&socket);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_flag_parsing_is_explicit() {
+        assert!(env_flag_enabled(Some("1")));
+        assert!(env_flag_enabled(Some(" TRUE ")));
+        assert!(env_flag_enabled(Some("yes")));
+        assert!(!env_flag_enabled(Some("0")));
+        assert!(!env_flag_enabled(Some("")));
+        assert!(!env_flag_enabled(None));
     }
 
     #[test]

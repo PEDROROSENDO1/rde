@@ -17,7 +17,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SortKey {
@@ -51,6 +51,8 @@ pub enum EntryCategory {
     AppImage,
     Code,
     Document,
+    Pdf,
+    Spreadsheet,
     Generic,
 }
 
@@ -77,11 +79,182 @@ impl EntryCategory {
             | "html" | "css" | "scss" | "json" | "yaml" | "yml" | "toml" | "xml" | "sql" => {
                 Self::Code
             }
-            "txt" | "md" | "pdf" | "doc" | "docx" | "odt" | "rtf" | "tex" | "csv" | "log" => {
-                Self::Document
-            }
+            "pdf" => Self::Pdf,
+            "csv" | "tsv" | "xls" | "xlsx" | "ods" | "xlsm" => Self::Spreadsheet,
+            "txt" | "md" | "doc" | "docx" | "odt" | "rtf" | "tex" | "log" => Self::Document,
             _ => Self::Generic,
         }
+    }
+}
+
+/// Filtro por tipo/categoria de entrada, aplicado junto com a busca textual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypeFilter {
+    #[default]
+    All,
+    Folders,
+    Files,
+    Images,
+    Videos,
+    Audio,
+    Pdf,
+    Documents,
+    Archives,
+    Code,
+}
+
+impl TypeFilter {
+    pub const ALL: [Self; 10] = [
+        Self::All,
+        Self::Folders,
+        Self::Files,
+        Self::Images,
+        Self::Videos,
+        Self::Audio,
+        Self::Pdf,
+        Self::Documents,
+        Self::Archives,
+        Self::Code,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Todos",
+            Self::Folders => "Pastas",
+            Self::Files => "Arquivos",
+            Self::Images => "Imagens",
+            Self::Videos => "Vídeos",
+            Self::Audio => "Áudio",
+            Self::Pdf => "PDFs",
+            Self::Documents => "Documentos",
+            Self::Archives => "Compactados",
+            Self::Code => "Código",
+        }
+    }
+
+    fn matches(self, entry: &EntryInfo) -> bool {
+        match self {
+            Self::All => true,
+            Self::Folders => entry.is_dir,
+            Self::Files => !entry.is_dir,
+            Self::Images => entry.category == EntryCategory::Image,
+            Self::Videos => entry.category == EntryCategory::Video,
+            Self::Audio => entry.category == EntryCategory::Audio,
+            Self::Pdf => entry.category == EntryCategory::Pdf,
+            Self::Documents => matches!(
+                entry.category,
+                EntryCategory::Document | EntryCategory::Pdf | EntryCategory::Spreadsheet
+            ),
+            Self::Archives => entry.category == EntryCategory::Archive,
+            Self::Code => entry.category == EntryCategory::Code,
+        }
+    }
+}
+
+/// Filtro por data de modificação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DateFilter {
+    #[default]
+    Any,
+    Today,
+    Last7Days,
+    Last30Days,
+    Older,
+}
+
+impl DateFilter {
+    pub const ALL: [Self; 5] = [
+        Self::Any,
+        Self::Today,
+        Self::Last7Days,
+        Self::Last30Days,
+        Self::Older,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Qualquer data",
+            Self::Today => "Hoje",
+            Self::Last7Days => "7 dias",
+            Self::Last30Days => "30 dias",
+            Self::Older => "30+ dias",
+        }
+    }
+
+    fn matches(self, entry: &EntryInfo, now: DateTime<Local>) -> bool {
+        if self == Self::Any {
+            return true;
+        }
+        let Some(modified) = entry.modified else {
+            return false;
+        };
+        let now_system: SystemTime = now.into();
+        let age = now_system
+            .duration_since(modified)
+            .unwrap_or(Duration::ZERO);
+        match self {
+            Self::Any => true,
+            Self::Today => DateTime::<Local>::from(modified).date_naive() == now.date_naive(),
+            Self::Last7Days => age <= Duration::from_secs(7 * 24 * 60 * 60),
+            Self::Last30Days => age <= Duration::from_secs(30 * 24 * 60 * 60),
+            Self::Older => age > Duration::from_secs(30 * 24 * 60 * 60),
+        }
+    }
+}
+
+/// Filtro por tamanho (aplicado somente a arquivos; pastas não têm tamanho).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SizeFilter {
+    #[default]
+    Any,
+    Small,
+    Medium,
+    Large,
+}
+
+impl SizeFilter {
+    pub const ALL: [Self; 4] = [Self::Any, Self::Small, Self::Medium, Self::Large];
+    const MIB: u64 = 1024 * 1024;
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Qualquer tamanho",
+            Self::Small => "< 1 MB",
+            Self::Medium => "1–100 MB",
+            Self::Large => "> 100 MB",
+        }
+    }
+
+    fn matches(self, entry: &EntryInfo) -> bool {
+        match self {
+            Self::Any => true,
+            _ if entry.is_dir => false,
+            Self::Small => entry.size < Self::MIB,
+            Self::Medium => entry.size >= Self::MIB && entry.size < 100 * Self::MIB,
+            Self::Large => entry.size >= 100 * Self::MIB,
+        }
+    }
+}
+
+/// Conjunto de filtros ativos no cabeçalho (tipo, data e tamanho).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Filters {
+    pub kind: TypeFilter,
+    pub date: DateFilter,
+    pub size: SizeFilter,
+}
+
+impl Filters {
+    pub fn is_active(&self) -> bool {
+        self.kind != TypeFilter::All || self.date != DateFilter::Any || self.size != SizeFilter::Any
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn matches(&self, entry: &EntryInfo, now: DateTime<Local>) -> bool {
+        self.kind.matches(entry) && self.date.matches(entry, now) && self.size.matches(entry)
     }
 }
 
@@ -215,25 +388,28 @@ pub fn sorted_indices(entries: &[EntryInfo], sort_key: SortKey, ascending: bool)
 }
 
 /// Filtra ocultos/busca mantendo a ordem já calculada em `sorted`.
+#[cfg(test)]
 pub fn visible_indices_from_sorted(
     entries: &[EntryInfo],
     sorted: &[usize],
     show_hidden: bool,
     query: &str,
 ) -> Vec<usize> {
+    visible_indices_filtered(entries, sorted, show_hidden, query, Filters::default())
+}
+
+/// Filtra ocultos, busca textual e filtros de tipo/data/tamanho mantendo a
+/// ordem já calculada em `sorted`.
+pub fn visible_indices_filtered(
+    entries: &[EntryInfo],
+    sorted: &[usize],
+    show_hidden: bool,
+    query: &str,
+    filters: Filters,
+) -> Vec<usize> {
     let needle = query.trim().to_lowercase();
     let tokens: Vec<&str> = needle.split_whitespace().collect();
-    if tokens.is_empty() {
-        return sorted
-            .iter()
-            .copied()
-            .filter(|&index| {
-                entries
-                    .get(index)
-                    .is_some_and(|entry| show_hidden || !entry.hidden)
-            })
-            .collect();
-    }
+    let now = Local::now();
     sorted
         .iter()
         .copied()
@@ -241,6 +417,7 @@ pub fn visible_indices_from_sorted(
             entries.get(index).is_some_and(|entry| {
                 (show_hidden || !entry.hidden)
                     && tokens.iter().all(|token| entry.sort_name.contains(token))
+                    && filters.matches(entry, now)
             })
         })
         .collect()

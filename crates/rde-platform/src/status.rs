@@ -9,6 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HardwareStatus {
@@ -43,6 +44,23 @@ impl Default for PowerCapabilities {
             reboot: true,
             power_off: true,
         }
+    }
+}
+
+impl PowerCapabilities {
+    /// O host suporta esta ação de energia/sessão?
+    pub fn supports(self, action: crate::power::PowerAction) -> bool {
+        match action {
+            crate::power::PowerAction::Lock => false,
+            crate::power::PowerAction::Suspend => self.suspend,
+            crate::power::PowerAction::Hibernate => self.hibernate,
+            crate::power::PowerAction::Reboot => self.reboot,
+            crate::power::PowerAction::PowerOff => self.power_off,
+        }
+    }
+
+    pub fn any_power_action(self) -> bool {
+        self.suspend || self.hibernate || self.reboot || self.power_off
     }
 }
 
@@ -93,14 +111,80 @@ impl HardwareStatus {
     }
 }
 
-/// Lê os estados de energia suportados em `/sys/power/state`
-/// (`freeze/mem/disk`). Sem hibernação configurada o kernel não anuncia
-/// `disk`, então o menu não deve oferecê-la.
+/// Lê as capacidades reais de energia do host.
+///
+/// A fonte primária é o `systemd-logind` via D-Bus
+/// (`org.freedesktop.login1.Manager.CanPowerOff/CanReboot/CanSuspend/CanHibernate`),
+/// que considera kernel, swap, inibidores e políticas do sistema. Se o D-Bus
+/// não estiver disponível (systemd ausente, ambiente de teste/container),
+/// faz fallback para `/sys/power/state` (`freeze/mem/disk`) e presença do
+/// systemd para desligar/reiniciar — nunca anuncia uma ação que o host não
+/// suporta.
 pub fn power_capabilities() -> PowerCapabilities {
     read_power_capabilities()
 }
 
 fn read_power_capabilities() -> PowerCapabilities {
+    let logind = logind_power_capabilities();
+    let fallback = sysfs_power_capabilities();
+
+    PowerCapabilities {
+        suspend: logind.suspend.unwrap_or(fallback.suspend),
+        hibernate: logind.hibernate.unwrap_or(fallback.hibernate),
+        reboot: logind.reboot.unwrap_or(fallback.reboot),
+        power_off: logind.power_off.unwrap_or(fallback.power_off),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LogindCapabilities {
+    suspend: Option<bool>,
+    hibernate: Option<bool>,
+    reboot: Option<bool>,
+    power_off: Option<bool>,
+}
+
+/// Interpreta a resposta dos métodos `Can*` do logind:
+/// `yes`/`challenge` = suportado (challenge apenas pede autorização),
+/// `no`/`na` = indisponível.
+fn parse_logind_can(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "yes" | "challenge" => Some(true),
+        "no" | "na" => Some(false),
+        _ => None,
+    }
+}
+
+fn logind_power_capabilities() -> LogindCapabilities {
+    let Ok(connection) = zbus::blocking::connection::Builder::system()
+        .and_then(|builder| builder.method_timeout(Duration::from_millis(500)).build())
+    else {
+        return LogindCapabilities::default();
+    };
+
+    let query = |method: &str| -> Option<bool> {
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                method,
+                &(),
+            )
+            .ok()?;
+        let value: String = reply.body().deserialize().ok()?;
+        parse_logind_can(&value)
+    };
+
+    LogindCapabilities {
+        suspend: query("CanSuspend"),
+        hibernate: query("CanHibernate"),
+        reboot: query("CanReboot"),
+        power_off: query("CanPowerOff"),
+    }
+}
+
+fn sysfs_power_capabilities() -> PowerCapabilities {
     let states = fs::read_to_string("/sys/power/state")
         .map(|value| {
             value
@@ -110,12 +194,14 @@ fn read_power_capabilities() -> PowerCapabilities {
         })
         .unwrap_or_default();
     let has = |state: &str| states.iter().any(|value| value == state);
+    let has_systemd =
+        std::path::Path::new("/run/systemd/system").is_dir() || crate::cmd::has_tool("systemctl");
 
     PowerCapabilities {
         suspend: has("mem") || has("freeze"),
         hibernate: has("disk"),
-        reboot: true,
-        power_off: true,
+        reboot: has_systemd,
+        power_off: has_systemd,
     }
 }
 
@@ -394,5 +480,35 @@ pub fn apply_mic_mute(muted: bool) {
 pub fn apply_brightness(percent: u8) {
     if has_tool("brightnessctl") {
         run("brightnessctl", &["set".to_string(), format!("{percent}%")]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interprets_logind_can_responses() {
+        assert_eq!(parse_logind_can("yes\n"), Some(true));
+        assert_eq!(parse_logind_can("challenge"), Some(true));
+        assert_eq!(parse_logind_can("no"), Some(false));
+        assert_eq!(parse_logind_can("na"), Some(false));
+        assert_eq!(parse_logind_can("desconhecido"), None);
+    }
+
+    #[test]
+    fn capabilities_report_supported_actions() {
+        let caps = PowerCapabilities {
+            suspend: true,
+            hibernate: false,
+            reboot: true,
+            power_off: true,
+        };
+        assert!(caps.supports(crate::power::PowerAction::Suspend));
+        assert!(!caps.supports(crate::power::PowerAction::Hibernate));
+        assert!(caps.supports(crate::power::PowerAction::Reboot));
+        assert!(caps.supports(crate::power::PowerAction::PowerOff));
+        assert!(!caps.supports(crate::power::PowerAction::Lock));
+        assert!(caps.any_power_action());
     }
 }

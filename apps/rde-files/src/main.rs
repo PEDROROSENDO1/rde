@@ -6,7 +6,9 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod app;
 mod config;
 mod fs;
+mod marquee;
 mod ops;
+mod thumbs;
 mod view;
 
 fn main() -> iced::Result {

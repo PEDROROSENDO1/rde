@@ -32,7 +32,7 @@ pub struct LayerState {
     pub launcher_window: Option<window::Id>,
     pub launcher_input: bool,
     pub overlay_input: OverlayInput,
-    pub overlay_keyboard: bool,
+    pub overlay_keyboard: Option<KeyboardInteractivity>,
     /// Últimas dimensões aplicadas às superfícies, para não reenviar ações
     /// idênticas a cada recarga de configuração.
     pub(super) applied_top_height: Option<u32>,
@@ -280,14 +280,20 @@ impl Shell {
             } else {
                 OverlayInput::None
             };
-            self.layer.overlay_keyboard = overlay_active;
+            self.layer.overlay_keyboard = if overlay_active {
+                Some(KeyboardInteractivity::Exclusive)
+            } else {
+                None
+            };
             self.layer.windows.insert(id, WindowKind::Overlay);
             tasks.push(Task::done(Message::NewLayerShell {
                 settings: overlay_layer_settings(overlay_active),
                 id,
             }));
         } else if let Some(id) = self.layer.overlay_window {
-            let desired = if let Some(menu) = self.overlays.menu_bar_open() {
+            let desired = if self.autoclick.is_capturing() {
+                OverlayInput::Full
+            } else if let Some(menu) = self.overlays.menu_bar_open() {
                 let (x, y, width, height) = ui::menu_bar::popup_rect(
                     &self.theme,
                     menu,
@@ -300,12 +306,49 @@ impl Shell {
                     width: width.ceil() as i32,
                     height: height.ceil() as i32,
                 }
+            } else if self.overlays.autoclick_open() {
+                let output_width = self
+                    .dock
+                    .last_outputs
+                    .iter()
+                    .find(|output| output.focused)
+                    .or_else(|| self.dock.last_outputs.first())
+                    .map(|output| output.width as f32)
+                    .unwrap_or(1920.0);
+                let (x, y, width, height) = ui::autoclick::popup_rect(
+                    output_width,
+                    self.config.top_bar.height,
+                    self.config.autoclick.mode,
+                );
+                OverlayInput::Popup {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                    width: width.ceil() as i32,
+                    height: height.ceil() as i32,
+                }
             } else if overlay_active {
                 OverlayInput::Full
             } else {
                 OverlayInput::None
             };
-            let desired_keyboard = !matches!(desired, OverlayInput::None);
+            // O AutoClick contínuo deixa o teclado com o app de baixo (o painel
+            // só captura o ponteiro sobre o cartão). No modo script usamos
+            // OnDemand para o editor receber teclado ao ser clicado sem roubar
+            // o foco de outros apps; durante a captura de coordenada o teclado
+            // fica exclusivo para o Esc cancelar.
+            let desired_keyboard = if self.autoclick.is_capturing() {
+                KeyboardInteractivity::Exclusive
+            } else if self.overlays.autoclick_open() {
+                if self.config.autoclick.mode == rde_core::AutoClickMode::Script {
+                    KeyboardInteractivity::OnDemand
+                } else {
+                    KeyboardInteractivity::None
+                }
+            } else if overlay_active {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::None
+            };
 
             if self.layer.overlay_input != desired {
                 let callback = match desired {
@@ -321,15 +364,11 @@ impl Shell {
                 tasks.push(Task::done(Message::SetInputRegion { id, callback }));
                 self.layer.overlay_input = desired;
             }
-            if self.layer.overlay_keyboard != desired_keyboard {
-                self.layer.overlay_keyboard = desired_keyboard;
+            if self.layer.overlay_keyboard != Some(desired_keyboard) {
+                self.layer.overlay_keyboard = Some(desired_keyboard);
                 tasks.push(Task::done(Message::KeyboardInteractivityChange {
                     id,
-                    keyboard_interactivity: if desired_keyboard {
-                        KeyboardInteractivity::Exclusive
-                    } else {
-                        KeyboardInteractivity::None
-                    },
+                    keyboard_interactivity: desired_keyboard,
                 }));
             }
         }
@@ -379,6 +418,11 @@ impl Shell {
 /// Foca o campo de busca do Launchpad ao abrir.
 pub(super) fn focus_search() -> Task<Message> {
     iced::widget::operation::focus(ui::launcher::SEARCH_INPUT_ID)
+}
+
+/// Foca o campo de nome da pasta do Launchpad em edição.
+pub(super) fn focus_folder_name() -> Task<Message> {
+    iced::widget::operation::focus(ui::launcher::FOLDER_NAME_INPUT_ID)
 }
 
 /// Região de input que cobre a superfície inteira (o compositor recorta à

@@ -238,7 +238,7 @@ impl Shell {
                 if self.layer.overlay_window == Some(id) {
                     self.layer.overlay_window = None;
                     self.layer.overlay_input = OverlayInput::None;
-                    self.layer.overlay_keyboard = false;
+                    self.layer.overlay_keyboard = None;
                 }
                 if self.layer.launcher_window == Some(id) {
                     self.layer.launcher_window = None;

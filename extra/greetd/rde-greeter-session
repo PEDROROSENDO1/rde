@@ -22,7 +22,16 @@ if [ -z "$PILA_BIN" ]; then
 fi
 
 GREETER_CONFIG="${RDE_GREETER_COMPOSITOR_CONFIG:-/etc/greetd/rde-greeter.toml}"
-GREETER_BIN="${RDE_GREETER_BIN:-rde-greeter}"
+GREETER_BIN="${RDE_GREETER_BIN:-}"
+
+if [ -z "$GREETER_BIN" ]; then
+    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    if [ -x "$SCRIPT_DIR/rde-greeter" ]; then
+        GREETER_BIN="$SCRIPT_DIR/rde-greeter"
+    else
+        GREETER_BIN=rde-greeter
+    fi
+fi
 
 if [ -z "${XDG_RUNTIME_DIR:-}" ] || [ ! -d "${XDG_RUNTIME_DIR:-}" ]; then
     XDG_RUNTIME_DIR="${TMPDIR:-/tmp}/rde-greeter-runtime-$(id -u)"
@@ -34,5 +43,16 @@ HOME="$XDG_RUNTIME_DIR/rde-greeter"
 export HOME
 mkdir -p -m 0700 "$HOME"
 
-exec "$PILA_BIN" --config "$GREETER_CONFIG" \
-    -c "$GREETER_BIN; kill -TERM \"\$PPID\""
+# O greetd fornece GREETD_SOCK ao processo do greeter. Exporta explicitamente
+# para garantir que o compositor e o rde-greeter herdem a variável; se ela
+# faltar, o greeter abre em modo seguro (sem autenticação, com saída limpa e
+# menu de energia) em vez de travar.
+if [ -n "${GREETD_SOCK:-}" ]; then
+    export GREETD_SOCK
+else
+    echo "[rde-greeter-session] aviso: GREETD_SOCK ausente; o greeter abrirá sem autenticação via greetd" >&2
+fi
+
+# --quit-with-command encerra o pila com o mesmo status do rde-greeter assim
+# que o login termina (ou o preview é fechado), para o greetd assumir o VT.
+exec "$PILA_BIN" --config "$GREETER_CONFIG" --quit-with-command -c "$GREETER_BIN"

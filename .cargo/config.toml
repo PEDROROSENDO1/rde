@@ -1,8 +1,12 @@
 [build]
-# Flags de link portáveis. Não use `target-cpu=native` aqui: o binário
-# resultante deixaria de rodar em máquinas diferentes da que compilou.
+# Build limitado apenas pelos núcleos disponíveis (padrão do cargo).
+# Flags de execução máxima para esta máquina (Ryzen 5 3600): gera código
+# com as instruções nativas (AVX2/BMI2 etc.) e usa o linker mold, bem mais
+# rápido que o ld.bfd. Se precisar de binário portável para outra máquina,
+# remova `target-cpu=native` e o `-fuse-ld=mold`.
 rustflags = [
+    "-C", "target-cpu=native",
+    "-C", "link-arg=-fuse-ld=mold",
     "-C", "link-arg=-Wl,--as-needed",
     "-C", "link-arg=-Wl,--gc-sections",
-    "-C", "link-arg=-Wl,-O2",
 ]

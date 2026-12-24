@@ -332,9 +332,14 @@ fn window_list<'a>(
     }
 
     if state.windows.len() > 4 {
-        container(scrollable(list).height(Length::Fixed(193.0)))
-            .width(Length::Fill)
-            .into()
+        container(
+            scrollable(list)
+                .direction(style::thin_scrollbar())
+                .style(style::scrollbar(theme))
+                .height(Length::Fixed(193.0)),
+        )
+        .width(Length::Fill)
+        .into()
     } else {
         list.into()
     }

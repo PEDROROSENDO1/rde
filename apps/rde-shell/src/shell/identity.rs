@@ -15,6 +15,7 @@ pub fn fallback_name(id: &str) -> String {
     match id.to_lowercase().as_str() {
         "rde-files" => "Arquivos".to_string(),
         "rde-settings" => "Configurações".to_string(),
+        "rde-tasks" => "Tarefas".to_string(),
         "rde-greeter" => "Greeter".to_string(),
         "org.gnome.terminal" | "foot" | "kitty" | "alacritty" => "Terminal".to_string(),
         "firefox" | "org.mozilla.firefox" => "Firefox".to_string(),
@@ -34,6 +35,7 @@ pub fn fallback_binary(id: &str) -> &str {
     match id {
         "rde-files" => "rde-files",
         "rde-settings" => "rde-settings",
+        "rde-tasks" => "rde-tasks",
         "rde-greeter" => "rde-greeter",
         "org.gnome.Terminal" | "foot" => "foot",
         "org.mozilla.firefox" | "firefox" => "firefox",

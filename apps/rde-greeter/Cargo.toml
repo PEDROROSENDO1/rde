@@ -13,6 +13,7 @@ chrono.workspace = true
 iced.workspace = true
 mimalloc.workspace = true
 rde-core.workspace = true
+rde-platform.workspace = true
 rde-ui.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

@@ -19,6 +19,9 @@ pub enum Overlay {
     ConfirmPower(PowerAction),
     Info(InfoPage),
     CaptureOptions,
+    AutoClick,
+    Battery,
+    ClipboardHistory,
 }
 
 pub struct OverlayState {
@@ -69,6 +72,18 @@ impl OverlayState {
         matches!(self.surface, Overlay::Calendar { .. })
     }
 
+    pub fn autoclick_open(&self) -> bool {
+        matches!(self.surface, Overlay::AutoClick)
+    }
+
+    pub fn battery_open(&self) -> bool {
+        matches!(self.surface, Overlay::Battery)
+    }
+
+    pub fn clipboard_history_open(&self) -> bool {
+        matches!(self.surface, Overlay::ClipboardHistory)
+    }
+
     pub fn confirm_power(&self) -> Option<PowerAction> {
         match self.surface {
             Overlay::ConfirmPower(action) => Some(action),
@@ -117,6 +132,23 @@ impl Shell {
                     self.animations.start(Surface::ControlCenter);
                 }
                 self.launcher.open = false;
+            }
+            Message::ToggleBattery => {
+                let open = !self.overlays.battery_open();
+                self.overlays.surface = if open {
+                    Overlay::Battery
+                } else {
+                    Overlay::None
+                };
+                if open {
+                    self.animations.start(Surface::Battery);
+                    self.launcher.close();
+                    return Task::perform(
+                        async { rde_platform::power::snapshot() },
+                        Message::PowerStateLoaded,
+                    );
+                }
+                self.launcher.close();
             }
             Message::TogglePowerMenu => {
                 let open = !self.overlays.power_menu_open();
@@ -218,11 +250,16 @@ impl Shell {
                 }
             }
             Message::CloseOverlays => {
+                self.autoclick.cancel_capture();
                 self.launcher.close();
                 self.overlays.close();
                 self.network.clear_selection();
                 self.dock.drag = None;
                 self.dock.drag_pointer = None;
+                if self.autoclick.script_dirty {
+                    self.autoclick.clear_script_dirty();
+                    return self.save_config_async();
+                }
             }
             Message::ShowInfo(page) => {
                 self.overlays.show(Overlay::Info(page));

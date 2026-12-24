@@ -4,8 +4,107 @@
 //! launchpad, apps) reinvente bordas, sombras e raios.
 
 use crate::theme::{RdeTheme, alpha};
-use iced::widget::{container, text_input as iced_text_input};
-use iced::{Background, Border, Shadow, Vector};
+use iced::widget::{container, scrollable, text_input as iced_text_input};
+use iced::{Background, Border, Padding, Pixels, Shadow, Vector};
+
+/// Altura fixa de todos os campos de texto e botões de ação (`text_button`).
+///
+/// Inputs e botões precisam compartilhar exatamente a mesma altura para ficarem
+/// alinhados em linhas de formulário, diálogos e barras de ferramentas.
+pub const CONTROL_HEIGHT: f32 = 28.0;
+
+/// Tamanho padrão do texto (valor e placeholder) dos campos de entrada.
+///
+/// Centraliza a tipografia para que busca, formulários, diálogos e popovers
+/// tenham o mesmo tamanho em todos os apps.
+pub const INPUT_TEXT_SIZE: f32 = 13.5;
+
+/// Altura da linha de texto de um `TextInput` com altura fixa.
+///
+/// O `TextInput` do iced não expõe `.height()`; a altura total é
+/// `line_height + padding vertical`. Com o padding vertical zerado e esta
+/// altura absoluta, o campo mede exatamente [`CONTROL_HEIGHT`].
+pub const INPUT_LINE_HEIGHT: Pixels = Pixels(CONTROL_HEIGHT);
+
+/// Padding interno horizontal padrão de campos de formulário.
+///
+/// O padding vertical é zero porque a altura vem de [`INPUT_LINE_HEIGHT`].
+pub const INPUT_PADDING: Padding = Padding {
+    top: 0.0,
+    right: 12.0,
+    bottom: 0.0,
+    left: 12.0,
+};
+
+/// Padding interno horizontal compacto para campos em barras de ferramentas
+/// e diálogos (mesma altura de [`CONTROL_HEIGHT`]).
+pub const INPUT_PADDING_COMPACT: Padding = Padding {
+    top: 0.0,
+    right: 10.0,
+    bottom: 0.0,
+    left: 10.0,
+};
+
+/// Altura das barras de busca com ícone (headerbar, Arquivos etc.).
+pub const SEARCH_BAR_HEIGHT: f32 = CONTROL_HEIGHT;
+
+/// Largura da scrollbar padrão (fina e discreta) usada em todo o RDE.
+pub const SCROLLBAR_WIDTH: f32 = 4.0;
+
+/// Direção vertical com a scrollbar fina padrão do RDE.
+pub fn thin_scrollbar() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(SCROLLBAR_WIDTH)
+            .scroller_width(SCROLLBAR_WIDTH),
+    )
+}
+
+/// Scrollbar padrão do RDE: trilho transparente e polegar fino, arredondado e
+/// com baixa opacidade (realça apenas no hover/arrasto).
+pub fn scrollbar<'a>(
+    theme: &'a RdeTheme,
+) -> impl Fn(&iced::Theme, scrollable::Status) -> scrollable::Style + 'a {
+    move |iced_theme, status| {
+        let mut style = scrollable::default(iced_theme, status);
+        let (hovered, dragged) = match status {
+            scrollable::Status::Hovered {
+                is_horizontal_scrollbar_hovered,
+                is_vertical_scrollbar_hovered,
+                ..
+            } => (
+                is_horizontal_scrollbar_hovered || is_vertical_scrollbar_hovered,
+                false,
+            ),
+            scrollable::Status::Dragged { .. } => (false, true),
+            scrollable::Status::Active { .. } => (false, false),
+        };
+        let opacity = if dragged {
+            0.34
+        } else if hovered {
+            0.24
+        } else {
+            0.15
+        };
+        let rail = scrollable::Rail {
+            background: None,
+            border: Border::default(),
+            scroller: scrollable::Scroller {
+                background: Background::Color(alpha(theme.text_primary(), opacity)),
+                border: Border {
+                    color: iced::Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: theme.radius_pill().into(),
+                },
+            },
+        };
+        style.container = container::Style::default();
+        style.vertical_rail = rail;
+        style.horizontal_rail = rail;
+        style.gap = None;
+        style
+    }
+}
 
 /// Painel translúcido da headerbar.
 pub fn top_bar(theme: &RdeTheme) -> container::Style {
@@ -137,5 +236,46 @@ pub fn text_input(theme: &RdeTheme, radius: f32) -> iced_text_input::Style {
         placeholder: theme.text_muted(),
         value: theme.text_primary(),
         selection: alpha(theme.accent(), 0.35),
+    }
+}
+
+/// Estilo de campo de texto com realce de foco (borda accent), usado por
+/// formulários e diálogos de todos os apps.
+pub fn text_input_status<'a>(
+    theme: &'a RdeTheme,
+    radius: f32,
+) -> impl Fn(&iced::Theme, iced_text_input::Status) -> iced_text_input::Style + 'a {
+    move |_, status| {
+        let mut st = text_input(theme, radius);
+        if matches!(status, iced_text_input::Status::Focused { .. }) {
+            st.border.color = theme.accent();
+        }
+        st
+    }
+}
+
+/// Campo transparente para usar dentro de uma barra de busca desenhada pelo
+/// container pai (ícone + campo + botão limpar no mesmo retângulo).
+pub fn search_input(theme: &RdeTheme) -> iced_text_input::Style {
+    iced_text_input::Style {
+        background: Background::Color(iced::Color::TRANSPARENT),
+        border: Border::default(),
+        icon: theme.text_muted(),
+        placeholder: theme.text_muted(),
+        value: theme.text_primary(),
+        selection: alpha(theme.accent(), 0.35),
+    }
+}
+
+/// Fundo e borda da barra de busca que envolve [`search_input`].
+pub fn search_box(theme: &RdeTheme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(alpha(theme.text_primary(), 0.07))),
+        border: Border {
+            color: alpha(theme.text_primary(), 0.12),
+            width: 1.0,
+            radius: theme.radius_button().into(),
+        },
+        ..container::Style::default()
     }
 }

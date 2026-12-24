@@ -7,9 +7,10 @@ use crate::system::HardwareStatus;
 use crate::system::battery::{BatteryHistory, BatterySample, BatteryStatus, format_minutes};
 use crate::system::network::{WifiNetwork, WifiState};
 use crate::ui::Message;
-use iced::widget::{Space, column, container, row, text_input};
+use iced::widget::{Space, column, container, mouse_area, row, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Padding};
 use iced_shadcn::{AccentColor, SwitchProps, SwitchSize, switch};
+use rde_platform::power::{PowerProfile, PowerState};
 use rde_ui::icons;
 use rde_ui::prelude::*;
 
@@ -153,86 +154,228 @@ pub fn volume<'a>(theme: &'a RdeTheme, hardware: &'a HardwareStatus) -> Element<
     .into()
 }
 
-/// Popover da bateria: estado, detalhes e gráfico desde o último carregamento.
-pub fn battery<'a>(
+/// Popup de bateria e perfis de energia aberto pelo ícone na headerbar.
+#[allow(clippy::too_many_arguments)]
+pub fn battery_popup<'a>(
     theme: &'a RdeTheme,
-    battery: &'a BatteryStatus,
+    battery: Option<&'a BatteryStatus>,
     history: &'a BatteryHistory,
     graph_points: &'a [BatterySample],
+    power: Option<&'a PowerState>,
+    power_busy: bool,
+    power_error: Option<&'a str>,
+    top_bar_height: f32,
+    appear: f32,
 ) -> Element<'a, Message> {
-    let icon = if battery.charging {
-        icons::battery_charging().clone()
-    } else {
-        icons::battery().clone()
-    };
+    let appear = appear.clamp(0.0, 1.0);
 
-    let header = popover_header(
-        theme,
-        icon,
-        true,
-        "Bateria",
-        battery.state.label(),
-        strong(
+    let mut content = column![].spacing(12).width(Length::Fill);
+
+    if let Some(battery) = battery {
+        let icon = if battery.charging {
+            icons::battery_charging().clone()
+        } else {
+            icons::battery().clone()
+        };
+
+        let header = popover_header(
             theme,
-            format!("{}%", battery.percent),
-            20.0,
-            theme.text_primary(),
-        ),
+            icon,
+            true,
+            "Bateria",
+            battery.state.label(),
+            strong(
+                theme,
+                format!("{}%", battery.percent),
+                20.0,
+                theme.text_primary(),
+            ),
+        );
+
+        let color = if battery.charging {
+            theme.success()
+        } else if battery.percent <= 15 {
+            theme.danger()
+        } else {
+            theme.accent()
+        };
+        let bar = progress_bar(theme, battery.percent as f32 / 100.0, color, 6.0);
+        let graph = battery_graph(theme, history, graph_points);
+
+        let mut details = column![].spacing(4);
+        let time_label = if battery.charging {
+            "Tempo para carregar"
+        } else {
+            "Tempo restante"
+        };
+        if let Some(value) = battery.time_label() {
+            details = details.push(detail_row(theme, time_label, value));
+        }
+        if let Some(value) = battery.power_label() {
+            details = details.push(detail_row(theme, "Potência", value));
+        }
+        if let Some(value) = battery.voltage_label() {
+            details = details.push(detail_row(theme, "Tensão", value));
+        }
+        if let Some(value) = battery.capacity_label() {
+            details = details.push(detail_row(theme, "Capacidade", value));
+        }
+        if let Some(value) = battery.health_percent() {
+            details = details.push(detail_row(theme, "Saúde", format!("{value}%")));
+        }
+        if let Some(value) = battery.cycle_count {
+            details = details.push(detail_row(theme, "Ciclos", value.to_string()));
+        }
+        if let Some(value) = &battery.technology {
+            details = details.push(detail_row(theme, "Tecnologia", value.clone()));
+        }
+        if let Some(value) = battery.device_label() {
+            details = details.push(detail_row(theme, "Dispositivo", value));
+        }
+
+        content = content
+            .push(header)
+            .push(bar)
+            .push(graph)
+            .push(subtle_card(theme, details));
+    } else {
+        content = content.push(
+            column![
+                strong(theme, "Bateria", 15.0, theme.text_primary()),
+                text(
+                    theme,
+                    "Nenhuma bateria detectada neste computador.",
+                    11.0,
+                    theme.text_muted(),
+                ),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        );
+    }
+
+    content = content.push(power_profiles(theme, power, power_busy, power_error));
+
+    let panel = panel(theme, content, Padding::from([14.0, 14.0])).width(Length::Fixed(360.0));
+    let panel = mouse_area(panel).on_press(Message::Noop);
+
+    let layer = container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Start)
+        .padding(Padding {
+            top: top_bar_height + 8.0,
+            right: 56.0 + (1.0 - appear) * 10.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+
+    mouse_area(layer).on_press(Message::CloseOverlays).into()
+}
+
+fn power_profiles<'a>(
+    theme: &'a RdeTheme,
+    power: Option<&'a PowerState>,
+    busy: bool,
+    error: Option<&'a str>,
+) -> Element<'a, Message> {
+    let mut body = column![].spacing(8).width(Length::Fill);
+    body = body.push(
+        row![
+            section_label(theme, "PERFIL DE ENERGIA"),
+            Space::new().width(Length::Fill),
+            if busy {
+                text(theme, "Aplicando…", 10.0, theme.accent())
+            } else {
+                text(theme, "", 10.0, theme.text_muted())
+            },
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
     );
 
-    let color = if battery.charging {
-        theme.success()
-    } else if battery.percent <= 15 {
-        theme.danger()
+    if let Some(power) = power
+        && power.profiles_available
+    {
+        let mut buttons = row![].spacing(6).width(Length::Fill);
+        for profile in &power.profiles {
+            buttons = buttons.push(profile_button(
+                theme,
+                *profile,
+                power.active_profile == Some(*profile),
+                !busy,
+            ));
+        }
+        body = body.push(buttons);
+        if let Some(active) = power.active_profile {
+            body = body.push(text(theme, active.description(), 10.5, theme.text_muted()));
+        }
+    } else if power.is_some() {
+        body = body.push(text(
+            theme,
+            "Perfis indisponíveis: instale power-profiles-daemon (powerprofilesctl).",
+            10.5,
+            theme.text_muted(),
+        ));
     } else {
-        theme.accent()
-    };
-    let bar = progress_bar(theme, battery.percent as f32 / 100.0, color, 6.0);
+        body = body.push(text(
+            theme,
+            "Carregando perfis de energia…",
+            10.5,
+            theme.text_muted(),
+        ));
+    }
 
-    let graph = battery_graph(theme, history, graph_points);
+    if let Some(error) = error {
+        body = body.push(text(theme, error, 10.5, theme.danger()));
+    }
 
-    let mut details = column![].spacing(4);
-    let time_label = if battery.charging {
-        "Tempo para carregar"
+    subtle_card(theme, body)
+}
+
+fn profile_button<'a>(
+    theme: &'a RdeTheme,
+    profile: PowerProfile,
+    active: bool,
+    enabled: bool,
+) -> Element<'a, Message> {
+    let foreground = if !enabled {
+        alpha(theme.text_muted(), 0.6)
+    } else if active {
+        readable_on(theme.accent())
     } else {
-        "Tempo restante"
+        theme.text_primary()
     };
-    if let Some(value) = battery.time_label() {
-        details = details.push(detail_row(theme, time_label, value));
-    }
-    if let Some(value) = battery.power_label() {
-        details = details.push(detail_row(theme, "Potência", value));
-    }
-    if let Some(value) = battery.voltage_label() {
-        details = details.push(detail_row(theme, "Tensão", value));
-    }
-    if let Some(value) = battery.capacity_label() {
-        details = details.push(detail_row(theme, "Capacidade", value));
-    }
-    if let Some(value) = battery.health_percent() {
-        details = details.push(detail_row(theme, "Saúde", format!("{value}%")));
-    }
-    if let Some(value) = battery.cycle_count {
-        details = details.push(detail_row(theme, "Ciclos", value.to_string()));
-    }
-    if let Some(value) = &battery.technology {
-        details = details.push(detail_row(theme, "Tecnologia", value.clone()));
-    }
-    if let Some(value) = battery.device_label() {
-        details = details.push(detail_row(theme, "Dispositivo", value));
-    }
-
-    column![
-        header,
-        Space::new().height(10),
-        bar,
-        Space::new().height(12),
-        graph,
-        Space::new().height(12),
-        subtle_card(theme, details),
-    ]
-    .width(Length::Fixed(340.0))
-    .into()
+    let content = container(text(theme, profile.short_label(), 11.0, foreground))
+        .width(Length::Fill)
+        .padding(Padding::from([7.0, 4.0]))
+        .center_x(Length::Fill);
+    pressable(
+        content,
+        enabled.then_some(Message::SetPowerProfile(profile)),
+        move |hover, press| {
+            let background = if active {
+                alpha(theme.accent(), 0.90 + 0.10 * hover)
+            } else {
+                alpha(theme.text_primary(), 0.05 + 0.05 * hover + 0.04 * press)
+            };
+            container::Style {
+                background: Some(Background::Color(background)),
+                text_color: Some(foreground),
+                border: Border {
+                    color: if active {
+                        alpha(theme.accent(), 0.9)
+                    } else {
+                        alpha(theme.text_primary(), 0.10 + 0.06 * hover)
+                    },
+                    width: 1.0,
+                    radius: 8.0.into(),
+                },
+                ..container::Style::default()
+            }
+        },
+    )
 }
 
 fn battery_graph<'a>(
@@ -445,13 +588,15 @@ fn password_form<'a>(
 ) -> Element<'a, Message> {
     let input = text_input("Senha da rede", password)
         .id(WIFI_PASSWORD_ID)
+        .font(ui_font(&theme.tokens))
         .secure(true)
-        .size(13.0)
-        .padding(Padding::from([8.0, 10.0]))
+        .size(style::INPUT_TEXT_SIZE)
+        .line_height(style::INPUT_LINE_HEIGHT)
+        .padding(style::INPUT_PADDING_COMPACT)
         .width(Length::Fill)
         .on_input(Message::WifiPasswordChanged)
         .on_submit(Message::WifiConnect)
-        .style(move |_, _| style::text_input(theme, 9.0));
+        .style(style::text_input_status(theme, 9.0));
 
     let connect = text_button(
         theme,

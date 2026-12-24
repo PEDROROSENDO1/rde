@@ -311,8 +311,20 @@ impl Shell {
         let config = self.config.clone();
         Task::perform(
             async move {
+                let mut config = config;
+                // O Settings é o dono de `hidden_apps`; relê o disco para uma
+                // gravação do shell (dock/pastas) não desfazer uma alteração
+                // feita lá enquanto o shell ainda não recebeu o notify.
+                if let Some(path) = rde_core::config_path()
+                    && let Ok(disk) = RdeConfig::load_from(&path)
+                {
+                    config.hidden_apps = disk.hidden_apps;
+                    // `show_button` é controlado pelo Settings; o restante do
+                    // AutoClick (script/preferências) é deste painel.
+                    config.autoclick.show_button = disk.autoclick.show_button;
+                }
                 if let Err(err) = config.save_revision(revision) {
-                    tracing::warn!(%err, "não foi possível salvar os apps fixados");
+                    tracing::warn!(%err, "não foi possível salvar a configuração do shell");
                 }
             },
             |()| Message::Noop,

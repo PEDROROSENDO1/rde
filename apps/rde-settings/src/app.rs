@@ -8,24 +8,29 @@
 //! preservando os apps fixados que o shell tenha alterado nesse meio-tempo.
 
 use crate::view;
+use iced::widget::image;
 use iced::{Size, Task, window};
 use rde_core::{
-    GreeterConfig, RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ThemeMode, ThemeTokens, WallpaperConfig,
-    WallpaperFit, config_path, greeter_config_path,
+    AppCatalog, GreeterConfig, RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ThemeMode, ThemeTokens,
+    WallpaperConfig, WallpaperFit, config_path, format_hhmm, greeter_config_path, parse_hhmm,
+    temperature_from_intensity,
 };
 use rde_platform::{
     AccountState, AudioState, BluetoothState, DefaultRole, DefaultsState, MediaInfo, Monitor,
-    MonitorSetting, NetworkOverview, PowerAction, PowerProfile, PowerState,
-    account as account_platform, audio, bluetooth, defaults, monitors, network as network_platform,
-    power, wallpaper,
+    MonitorSetting, NetworkOverview, PowerAction, PowerProfile, PowerState, SystemUser,
+    account as account_platform, audio, avatar, bluetooth, defaults, monitors,
+    network as network_platform, power, wallpaper,
 };
 use rde_ui::RdeTheme;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(crate) const SEARCH_INPUT_ID: &str = "rde_settings_search";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Section {
     // Personalização do desktop e da sessão.
     Appearance,
+    Apps,
     Wallpaper,
     Greeter,
     // Conectividade.
@@ -37,6 +42,8 @@ pub(crate) enum Section {
     Power,
     // Sistema e conta.
     DefaultApps,
+    Accessibility,
+    Clipboard,
     Account,
     About,
 }
@@ -47,15 +54,25 @@ impl Section {
         ("Rede e conectividade", &[Self::Network, Self::Bluetooth]),
         (
             "Personalização",
-            &[Self::Appearance, Self::Wallpaper, Self::Greeter],
+            &[Self::Appearance, Self::Apps, Self::Wallpaper, Self::Greeter],
         ),
         ("Dispositivos", &[Self::Monitors, Self::Audio, Self::Power]),
-        ("Sistema", &[Self::DefaultApps, Self::Account, Self::About]),
+        (
+            "Sistema",
+            &[
+                Self::DefaultApps,
+                Self::Accessibility,
+                Self::Clipboard,
+                Self::Account,
+                Self::About,
+            ],
+        ),
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Aparência",
+            Self::Apps => "Apps",
             Self::Wallpaper => "Papel de parede",
             Self::Monitors => "Monitores",
             Self::Audio => "Áudio",
@@ -63,6 +80,8 @@ impl Section {
             Self::Network => "Rede e Wi-Fi",
             Self::Bluetooth => "Bluetooth",
             Self::DefaultApps => "Aplicativos padrão",
+            Self::Accessibility => "Acessibilidade",
+            Self::Clipboard => "Clipboard",
             Self::Account => "Conta e usuário",
             Self::Greeter => "Tela de login",
             Self::About => "Sobre",
@@ -72,6 +91,7 @@ impl Section {
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
             Self::Appearance => "Tema, dock e barra superior",
+            Self::Apps => "Aplicativos no Launchpad, ocultar e organizar pastas",
             Self::Wallpaper => "Imagens, GIFs, AVIF e vídeos no desktop",
             Self::Monitors => "Resolução, taxa de atualização e monitores",
             Self::Audio => "Saída, entrada, volume e dispositivos de som",
@@ -79,11 +99,46 @@ impl Section {
             Self::Network => "Cabo, Wi-Fi, conexões salvas e redes disponíveis",
             Self::Bluetooth => "Adaptador, dispositivos pareados e conexões",
             Self::DefaultApps => "Associações padrão para links e tipos de arquivo",
+            Self::Accessibility => "Luz laranja, conforto visual e programação horária",
+            Self::Clipboard => "Histórico em memória, ícone na barra e itens fixados",
             Self::Account => "Nome, senha, grupos e informações do usuário",
             Self::Greeter => "Imagem de fundo, relógio e estilo do login",
             Self::About => "Informações e arquivos de configuração",
         }
     }
+
+    /// Busca na barra de título: cada termo digitado precisa aparecer no
+    /// rótulo ou no subtítulo da seção, ignorando acentos, maiúsculas e
+    /// pontuação (ex.: "wifi" encontra "Rede e Wi-Fi").
+    pub(crate) fn matches_search(self, query: &str) -> bool {
+        let query = normalize_search(query);
+        if query.is_empty() {
+            return true;
+        }
+        let haystack = normalize_search(&format!("{} {}", self.label(), self.subtitle()));
+        query.split_whitespace().all(|term| haystack.contains(term))
+    }
+}
+
+/// Normaliza texto para comparação de busca: minúsculas, sem acentos e com
+/// separadores (`-`, `/`, pontuação) reduzidos a espaço.
+fn normalize_search(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            '-' | '_' => continue,
+            other if other.is_alphanumeric() => other,
+            _ => ' ',
+        };
+        out.push(mapped);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Abas internas da seção Aparência.
@@ -149,6 +204,41 @@ pub(crate) struct WallpaperApplyResult {
     pub sizes: Vec<(u32, u32)>,
 }
 
+/// Usuário do sistema com o avatar personalizado (se existir) e o handle já
+/// decodificável pela UI. O `Handle` é recriado a partir dos bytes a cada
+/// atualização para o cache do renderer não manter a imagem antiga quando o
+/// mesmo caminho `/etc/rde/avatars/<usuario>.png` é sobrescrito.
+#[derive(Debug, Clone)]
+pub(crate) struct AvatarUserEntry {
+    pub user: SystemUser,
+    pub avatar_path: Option<PathBuf>,
+    pub avatar_handle: Option<image::Handle>,
+}
+
+fn avatar_handle_from_path(path: &Path) -> Option<image::Handle> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(image::Handle::from_bytes(bytes))
+}
+
+impl AvatarUserEntry {
+    fn load(user: SystemUser) -> Self {
+        let avatar_path = avatar::avatar_for_user(&user.username);
+        let avatar_handle = avatar_path.as_deref().and_then(avatar_handle_from_path);
+        Self {
+            user,
+            avatar_path,
+            avatar_handle,
+        }
+    }
+}
+
+async fn load_avatar_users() -> Vec<AvatarUserEntry> {
+    rde_platform::list_human_users()
+        .into_iter()
+        .map(AvatarUserEntry::load)
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum BluetoothCommand {
     TogglePower(bool),
@@ -179,6 +269,21 @@ impl BluetoothCommand {
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
+    /// Ações da barra de título CSD (arrastar, minimizar, maximizar, fechar).
+    HeaderBar(rde_ui::HeaderBarAction),
+    /// `window::oldest()` resolveu o id da janela principal.
+    WindowResolved(Option<window::Id>),
+    /// Redimensionamento da janela: garante o id mesmo se `oldest()` tiver
+    /// rodado antes de a janela existir.
+    WindowResized(window::Id),
+    /// Foco da janela mudou (botões do Pila coloridos/cinza).
+    WindowFocused(window::Id, bool),
+
+    /// Campo de busca da barra de título.
+    SearchChanged(String),
+    SearchSubmit,
+    SearchClear,
+
     SelectSection(Section),
     SelectAppearanceTab(AppearanceTab),
     SetThemeMode(ThemeMode),
@@ -193,6 +298,9 @@ pub(crate) enum Message {
     ToggleShowBattery,
     ToggleShowVolume,
     ToggleShowNetwork,
+    ToggleShowAutoClick,
+    ToggleClipboardHistory,
+    ToggleClipboardAllowPinned,
 
     WallpaperPathChanged(String),
     ApplyWallpaper,
@@ -279,6 +387,22 @@ pub(crate) enum Message {
     AccountNameSaved(Result<AccountState, String>),
     AccountPasswordSaved(Result<(), String>),
 
+    AvatarsLoaded(Vec<AvatarUserEntry>),
+    SelectAvatarUser(String),
+    AvatarPathChanged(String),
+    ApplyUserAvatar,
+    ClearUserAvatar,
+    AvatarSaved {
+        username: String,
+        result: Result<Option<PathBuf>, String>,
+    },
+
+    AppsLoaded(AppCatalog),
+    RefreshApps,
+    AppsFilterChanged(String),
+    ToggleLaunchpadHidden(String),
+    ShowAllLaunchpadApps,
+
     GreeterBackgroundChanged(String),
     ClearGreeterBackground,
     GreeterBackgroundDim(u8),
@@ -288,6 +412,14 @@ pub(crate) enum Message {
     PreviewGreeter,
     SyncGreeterToSystem,
     GreeterSynced(Result<String, String>),
+
+    ToggleNightLight,
+    ToggleNightLightSyncClock,
+    NightLightIntensitySet(u8),
+    NightLightStartChanged(String),
+    NightLightEndChanged(String),
+    ApplyNightLightSchedule,
+    NightLightTick,
 
     /// Soltou um slider: persiste o valor que vinha sendo ajustado.
     Commit,
@@ -299,15 +431,27 @@ pub(crate) struct SettingsApp {
     pub(crate) greeter: GreeterConfig,
     pub(crate) greeter_bg_input: String,
     pub(crate) greeter_sync_status: Option<(bool, String)>,
+    pub(crate) nightlight_start_input: String,
+    pub(crate) nightlight_end_input: String,
+    pub(crate) nightlight_status: Option<(bool, String)>,
     pub(crate) theme: RdeTheme,
     pub(crate) section: Section,
     pub(crate) appearance_tab: AppearanceTab,
+    /// Id da janela principal, usado pela barra de título CSD.
+    window: Option<window::Id>,
+    /// Se a janela está focada (estilo dos botões do Pila).
+    pub(crate) window_focused: bool,
+    /// Texto da busca de seções exibida na barra de título.
+    pub(crate) search: String,
     /// Revisão monotônica das gravações assíncronas (evita gravação antiga
     /// sobrescrever uma mais recente).
     revision: u64,
     /// Há um slider sendo arrastado com valor ainda não persistido.
     draft: bool,
     pub(crate) save_error: Option<String>,
+
+    pub(crate) catalog: Option<AppCatalog>,
+    pub(crate) apps_filter: String,
 
     pub(crate) wallpaper_input: String,
     pub(crate) wallpaper_info: Option<MediaInfo>,
@@ -355,6 +499,13 @@ pub(crate) struct SettingsApp {
     pub(crate) account_password_confirm: String,
     pub(crate) account_busy: bool,
     pub(crate) account_status: Option<(bool, String)>,
+
+    pub(crate) avatar_users: Vec<AvatarUserEntry>,
+    pub(crate) avatar_loaded: bool,
+    pub(crate) avatar_selected: Option<String>,
+    pub(crate) avatar_input: String,
+    pub(crate) avatar_busy: bool,
+    pub(crate) avatar_status: Option<(bool, String)>,
 }
 
 impl SettingsApp {
@@ -362,6 +513,8 @@ impl SettingsApp {
         let config = RdeConfig::load();
         let greeter = GreeterConfig::load_user();
         let greeter_bg_input = greeter.background_image.clone().unwrap_or_default();
+        let nightlight_start_input = config.night_light.start_time.clone();
+        let nightlight_end_input = config.night_light.end_time.clone();
         let theme = RdeTheme::from_tokens(ThemeTokens::load_for(config.theme_mode));
         let wallpaper_info = config
             .wallpaper
@@ -369,6 +522,7 @@ impl SettingsApp {
             .as_deref()
             .and_then(|source| wallpaper::probe(Path::new(source)).ok());
         let tasks = Task::batch([
+            Task::perform(async { AppCatalog::load_cached() }, Message::AppsLoaded),
             Task::perform(async { monitors::list() }, Message::MonitorsLoaded),
             Task::perform(
                 async {
@@ -378,6 +532,7 @@ impl SettingsApp {
                 },
                 Message::AudioLoaded,
             ),
+            window::oldest().map(Message::WindowResolved),
         ]);
         (
             Self {
@@ -385,12 +540,20 @@ impl SettingsApp {
                 greeter,
                 greeter_bg_input,
                 greeter_sync_status: None,
+                nightlight_start_input,
+                nightlight_end_input,
+                nightlight_status: None,
                 theme,
                 section: Section::Appearance,
                 appearance_tab: AppearanceTab::Theme,
+                window: None,
+                window_focused: true,
+                search: String::new(),
                 revision: 0,
                 draft: false,
                 save_error: None,
+                catalog: None,
+                apps_filter: String::new(),
                 wallpaper_input: String::new(),
                 wallpaper_info,
                 wallpaper_busy: false,
@@ -430,9 +593,40 @@ impl SettingsApp {
                 account_password_confirm: String::new(),
                 account_busy: false,
                 account_status: None,
+                avatar_users: Vec::new(),
+                avatar_loaded: false,
+                avatar_selected: None,
+                avatar_input: String::new(),
+                avatar_busy: false,
+                avatar_status: None,
             },
             tasks,
         )
+    }
+
+    fn ensure_avatar_selection(&mut self) {
+        let selected_is_valid = self.avatar_selected.as_ref().is_some_and(|username| {
+            self.avatar_users
+                .iter()
+                .any(|entry| &entry.user.username == username)
+        });
+        if selected_is_valid {
+            return;
+        }
+        let current_username = self
+            .account
+            .as_ref()
+            .map(|account| account.username.clone())
+            .filter(|username| {
+                self.avatar_users
+                    .iter()
+                    .any(|entry| &entry.user.username == username)
+            });
+        self.avatar_selected = current_username.or_else(|| {
+            self.avatar_users
+                .first()
+                .map(|entry| entry.user.username.clone())
+        });
     }
 
     pub(crate) fn current_output_name(&self) -> Option<String> {
@@ -453,6 +647,41 @@ impl SettingsApp {
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::HeaderBar(action) => {
+                let Some(window_id) = self.window else {
+                    return Task::none();
+                };
+                return action.task(window_id);
+            }
+            Message::WindowResolved(id) => {
+                if let Some(id) = id {
+                    self.window = Some(id);
+                }
+            }
+            Message::WindowResized(id) => {
+                self.window = Some(id);
+            }
+            Message::WindowFocused(id, focused) => {
+                self.window = Some(id);
+                self.window_focused = focused;
+            }
+            Message::SearchChanged(query) => {
+                self.search = query;
+            }
+            Message::SearchSubmit => {
+                let section = Section::GROUPS
+                    .iter()
+                    .flat_map(|(_, sections)| *sections)
+                    .copied()
+                    .find(|section| section.matches_search(&self.search));
+                if let Some(section) = section {
+                    return self.update(Message::SelectSection(section));
+                }
+            }
+            Message::SearchClear => {
+                self.search.clear();
+                return iced::widget::operation::focus(SEARCH_INPUT_ID);
+            }
             Message::SelectSection(section) => {
                 self.section = section;
                 match section {
@@ -485,17 +714,33 @@ impl SettingsApp {
                             Message::BluetoothLoaded,
                         );
                     }
+                    Section::Apps if self.catalog.is_none() => {
+                        return Task::perform(
+                            async { AppCatalog::load_cached() },
+                            Message::AppsLoaded,
+                        );
+                    }
                     Section::DefaultApps if self.defaults.is_none() => {
                         return Task::perform(
                             async { defaults::snapshot() },
                             Message::DefaultsLoaded,
                         );
                     }
-                    Section::Account if self.account.is_none() => {
-                        return Task::perform(
-                            async { account_platform::snapshot() },
-                            Message::AccountLoaded,
-                        );
+                    Section::Account => {
+                        let mut tasks: Vec<Task<Message>> = Vec::new();
+                        if self.account.is_none() {
+                            tasks.push(Task::perform(
+                                async { account_platform::snapshot() },
+                                Message::AccountLoaded,
+                            ));
+                        }
+                        if !self.avatar_loaded && !self.avatar_busy {
+                            self.avatar_busy = true;
+                            tasks.push(Task::perform(load_avatar_users(), Message::AvatarsLoaded));
+                        }
+                        if !tasks.is_empty() {
+                            return Task::batch(tasks);
+                        }
                     }
                     _ => {}
                 }
@@ -553,6 +798,55 @@ impl SettingsApp {
             Message::ToggleShowNetwork => {
                 self.config.top_bar.show_network = !self.config.top_bar.show_network;
                 return self.persist();
+            }
+            Message::ToggleShowAutoClick => {
+                self.config.autoclick.show_button = !self.config.autoclick.show_button;
+                return self.persist();
+            }
+            Message::ToggleClipboardHistory => {
+                self.config.clipboard.show_history = !self.config.clipboard.show_history;
+                if !self.config.clipboard.show_history {
+                    self.config.clipboard.allow_pinned_storage = false;
+                    if let Err(err) = rde_platform::clipboard_history::clear_pins() {
+                        self.save_error = Some(err);
+                    }
+                }
+                return self.persist();
+            }
+            Message::ToggleClipboardAllowPinned => {
+                if !self.config.clipboard.show_history {
+                    return Task::none();
+                }
+                self.config.clipboard.allow_pinned_storage =
+                    !self.config.clipboard.allow_pinned_storage;
+                if !self.config.clipboard.allow_pinned_storage
+                    && let Err(err) = rde_platform::clipboard_history::clear_pins()
+                {
+                    self.save_error = Some(err);
+                }
+                return self.persist();
+            }
+
+            // -- Apps no Launchpad ------------------------------------------
+            Message::AppsLoaded(catalog) => {
+                self.catalog = Some(catalog);
+            }
+            Message::RefreshApps => {
+                return Task::perform(async { AppCatalog::load_cached() }, Message::AppsLoaded);
+            }
+            Message::AppsFilterChanged(filter) => {
+                self.apps_filter = filter;
+            }
+            Message::ToggleLaunchpadHidden(id) => {
+                let hidden = !self.config.is_app_hidden(&id);
+                self.config.set_app_hidden(&id, hidden);
+                return self.persist();
+            }
+            Message::ShowAllLaunchpadApps => {
+                if !self.config.hidden_apps.is_empty() {
+                    self.config.hidden_apps.clear();
+                    return self.persist();
+                }
             }
 
             // -- Papel de parede -------------------------------------------
@@ -1271,20 +1565,30 @@ impl SettingsApp {
 
             // -- Conta e usuário --------------------------------------------
             Message::RefreshAccount => {
-                if self.account_busy {
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+                if !self.account_busy {
+                    self.account_busy = true;
+                    self.account_status = None;
+                    tasks.push(Task::perform(
+                        async { account_platform::snapshot() },
+                        Message::AccountLoaded,
+                    ));
+                }
+                if !self.avatar_busy {
+                    self.avatar_busy = true;
+                    self.avatar_status = None;
+                    tasks.push(Task::perform(load_avatar_users(), Message::AvatarsLoaded));
+                }
+                if tasks.is_empty() {
                     return Task::none();
                 }
-                self.account_busy = true;
-                self.account_status = None;
-                return Task::perform(
-                    async { account_platform::snapshot() },
-                    Message::AccountLoaded,
-                );
+                return Task::batch(tasks);
             }
             Message::AccountLoaded(state) => {
                 self.account_name_input = state.full_name.clone();
                 self.account = Some(state);
                 self.account_busy = false;
+                self.ensure_avatar_selection();
             }
             Message::AccountNameChanged(name) => {
                 self.account_name_input = name;
@@ -1350,6 +1654,96 @@ impl SettingsApp {
                 }
             }
 
+            // -- Ícones de perfil dos usuários ------------------------------
+            Message::AvatarsLoaded(entries) => {
+                self.avatar_users = entries;
+                self.avatar_loaded = true;
+                self.avatar_busy = false;
+                self.ensure_avatar_selection();
+            }
+            Message::SelectAvatarUser(username) => {
+                if self.avatar_selected.as_deref() != Some(username.as_str()) {
+                    self.avatar_selected = Some(username);
+                    self.avatar_input.clear();
+                    self.avatar_status = None;
+                }
+            }
+            Message::AvatarPathChanged(path) => {
+                self.avatar_input = path;
+                self.avatar_status = None;
+            }
+            Message::ApplyUserAvatar => {
+                if self.avatar_busy {
+                    return Task::none();
+                }
+                let Some(username) = self.avatar_selected.clone() else {
+                    self.avatar_status = Some((false, "Selecione um usuário do sistema.".into()));
+                    return Task::none();
+                };
+                let input = self.avatar_input.trim().to_string();
+                if input.is_empty() {
+                    self.avatar_status = Some((
+                        false,
+                        "Informe o caminho de uma imagem para o ícone de perfil.".into(),
+                    ));
+                    return Task::none();
+                }
+                self.avatar_busy = true;
+                self.avatar_status =
+                    Some((true, "Preparando e aplicando o ícone de perfil…".into()));
+                let source = PathBuf::from(input);
+                let username_for_task = username.clone();
+                return Task::perform(
+                    async move { avatar::set_user_avatar(&username_for_task, &source).map(Some) },
+                    move |result| Message::AvatarSaved { username, result },
+                );
+            }
+            Message::ClearUserAvatar => {
+                if self.avatar_busy {
+                    return Task::none();
+                }
+                let Some(username) = self.avatar_selected.clone() else {
+                    self.avatar_status = Some((false, "Selecione um usuário do sistema.".into()));
+                    return Task::none();
+                };
+                self.avatar_busy = true;
+                self.avatar_status = Some((true, "Removendo o ícone de perfil…".into()));
+                let username_for_task = username.clone();
+                return Task::perform(
+                    async move {
+                        avatar::clear_user_avatar(&username_for_task)?;
+                        Ok(None)
+                    },
+                    move |result| Message::AvatarSaved { username, result },
+                );
+            }
+            Message::AvatarSaved { username, result } => {
+                self.avatar_busy = false;
+                match result {
+                    Ok(path) => {
+                        if let Some(entry) = self
+                            .avatar_users
+                            .iter_mut()
+                            .find(|entry| entry.user.username == username)
+                        {
+                            entry.avatar_handle = path.as_deref().and_then(avatar_handle_from_path);
+                            entry.avatar_path = path.clone();
+                        }
+                        self.avatar_input.clear();
+                        self.avatar_status = Some((
+                            true,
+                            if path.is_some() {
+                                "Ícone de perfil atualizado e salvo em /etc/rde/avatars/.".into()
+                            } else {
+                                "Ícone personalizado removido; a inicial do nome volta a ser exibida."
+                                    .into()
+                            },
+                        ));
+                    }
+                    Err(err) => self.avatar_status = Some((false, err)),
+                }
+            }
+
             // -- Tela de login ---------------------------------------------
             Message::GreeterBackgroundChanged(path) => {
                 self.greeter_bg_input = path.clone();
@@ -1389,13 +1783,19 @@ impl SettingsApp {
                 }
             }
             Message::PreviewGreeter => {
-                let mut cmd = std::process::Command::new(find_greeter_bin());
-                if let Some(path) = greeter_config_path() {
-                    cmd.env("RDE_GREETER_CONFIG", path);
-                }
-                if let Err(err) = cmd.spawn() {
-                    self.greeter_sync_status =
-                        Some((false, format!("Não foi possível abrir o preview: {err}")));
+                let cmd = preview_greeter_command();
+                match rde_core::spawn_detached(cmd) {
+                    Ok(()) => {
+                        self.greeter_sync_status = Some((
+                            true,
+                            "Pré-visualização aberta. Pressione Esc na tela de login para fechar."
+                                .into(),
+                        ));
+                    }
+                    Err(err) => {
+                        self.greeter_sync_status =
+                            Some((false, format!("Não foi possível abrir o preview: {err}")));
+                    }
                 }
             }
             Message::SyncGreeterToSystem => {
@@ -1408,6 +1808,50 @@ impl SettingsApp {
                 Ok(msg) => self.greeter_sync_status = Some((true, msg)),
                 Err(err) => self.greeter_sync_status = Some((false, err)),
             },
+
+            // -- Acessibilidade: modo luz laranja ---------------------------
+            Message::ToggleNightLight => {
+                self.config.night_light.enabled = !self.config.night_light.enabled;
+                self.nightlight_status = None;
+                return self.persist();
+            }
+            Message::ToggleNightLightSyncClock => {
+                self.config.night_light.sync_clock = !self.config.night_light.sync_clock;
+                self.nightlight_status = None;
+                return self.persist();
+            }
+            Message::NightLightIntensitySet(intensity) => {
+                self.config.night_light.temperature_k = temperature_from_intensity(intensity);
+                self.draft = true;
+            }
+            Message::NightLightStartChanged(value) => {
+                self.nightlight_start_input = value;
+                self.nightlight_status = None;
+            }
+            Message::NightLightEndChanged(value) => {
+                self.nightlight_end_input = value;
+                self.nightlight_status = None;
+            }
+            Message::ApplyNightLightSchedule => {
+                match validate_night_light_schedule(
+                    &self.nightlight_start_input,
+                    &self.nightlight_end_input,
+                ) {
+                    Ok((start, end, feedback)) => {
+                        self.config.night_light.start_time = start.clone();
+                        self.config.night_light.end_time = end.clone();
+                        self.nightlight_start_input = start;
+                        self.nightlight_end_input = end;
+                        self.nightlight_status = Some((true, feedback));
+                        return self.persist();
+                    }
+                    Err(err) => {
+                        self.nightlight_status = Some((false, err));
+                    }
+                }
+            }
+            Message::NightLightTick => {}
+
             Message::Commit => {
                 if self.draft {
                     self.draft = false;
@@ -1437,6 +1881,68 @@ impl SettingsApp {
         let greeter = self.greeter.clone();
         Task::perform(save_greeter_config(greeter), Message::Saved)
     }
+
+    fn subscription(&self) -> iced::Subscription<Message> {
+        let resize = window::resize_events().map(|(id, _size)| Message::WindowResized(id));
+        let focus = iced::event::listen_with(|event, _status, id| match event {
+            iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id, true)),
+            iced::Event::Window(window::Event::Unfocused) => {
+                Some(Message::WindowFocused(id, false))
+            }
+            _ => None,
+        });
+        if matches!(self.section, Section::Accessibility) {
+            iced::Subscription::batch([
+                resize,
+                focus,
+                iced::Subscription::run(watch_night_light_clock),
+            ])
+        } else {
+            iced::Subscription::batch([resize, focus])
+        }
+    }
+}
+
+fn watch_night_light_clock() -> impl iced::futures::Stream<Item = Message> {
+    use iced::futures::StreamExt;
+    rde_platform::clock::clock_watch(false).map(|()| Message::NightLightTick)
+}
+
+/// Valida os horários digitados, normaliza para `HH:MM` e devolve também o
+/// texto de confirmação (incluindo virada de meia-noite e janela de 24 h).
+fn validate_night_light_schedule(
+    start_input: &str,
+    end_input: &str,
+) -> Result<(String, String, String), String> {
+    let start = parse_hhmm(start_input);
+    let end = parse_hhmm(end_input);
+    let (Some(start), Some(end)) = (start, end) else {
+        let mut invalid = Vec::new();
+        if start.is_none() {
+            invalid.push("início");
+        }
+        if end.is_none() {
+            invalid.push("término");
+        }
+        return Err(format!(
+            "Horário inválido ({}). Use HH:MM, por exemplo 19:00 (horas de 00 a 23 e minutos de 00 a 59).",
+            invalid.join(" e ")
+        ));
+    };
+    let start_text = format_hhmm(start);
+    let end_text = format_hhmm(end);
+    let feedback = if start == end {
+        format!(
+            "Horários salvos: luz laranja ativa o dia todo (início e fim iguais, {start_text})."
+        )
+    } else if start < end {
+        format!("Horários salvos: luz laranja ativa das {start_text} às {end_text}.")
+    } else {
+        format!(
+            "Horários salvos: luz laranja ativa das {start_text} às {end_text} (atravessa a meia-noite)."
+        )
+    };
+    Ok((start_text, end_text, feedback))
 }
 
 async fn run_bluetooth_command(command: BluetoothCommand) -> Result<BluetoothState, String> {
@@ -1484,6 +1990,22 @@ fn find_greeter_bin() -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from("rde-greeter")
+}
+
+/// Prepara o preview aberto pelo Settings. Nunca é uma sessão do greetd:
+/// força o modo de visualização (sem autenticação) e impede herdar um
+/// `GREETD_SOCK` eventualmente presente no ambiente.
+fn preview_greeter_command() -> std::process::Command {
+    let mut cmd = std::process::Command::new(find_greeter_bin());
+    if let Some(path) = greeter_config_path() {
+        cmd.env("RDE_GREETER_CONFIG", path);
+    }
+    cmd.env("RDE_GREETER_PREVIEW", "1");
+    cmd.env_remove("GREETD_SOCK");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
 }
 
 /// Grava a configuração do greeter em `/etc/rde/greeter.ron` (e copia a imagem
@@ -1555,7 +2077,16 @@ async fn save_config(config: RdeConfig, revision: u64) -> Result<(), String> {
     merged.theme_mode = config.theme_mode;
     merged.dock = config.dock;
     merged.top_bar = config.top_bar;
+    // O shell é dono do modo, das preferências e do script do AutoClick; o
+    // Settings só alterna a presença do botão na headerbar. Preservar o resto
+    // do disco evita sobrescrever um script editado no popup.
+    merged.autoclick.show_button = config.autoclick.show_button;
+    merged.clipboard = config.clipboard;
     merged.wallpaper = config.wallpaper;
+    // O Settings é o dono de `hidden_apps`; `launchpad_folders` e
+    // `pinned_apps` continuam vindo do disco (o shell pode tê-los alterado).
+    merged.hidden_apps = config.hidden_apps;
+    merged.night_light = config.night_light;
 
     merged
         .save_to_revision(&path, revision)
@@ -1566,10 +2097,14 @@ pub fn run() -> iced::Result {
     let mut application = iced::application(SettingsApp::boot, SettingsApp::update, view::view)
         .title("Configurações — RocketDesktop")
         .theme(|_: &SettingsApp| iced::Theme::Dark)
+        .subscription(SettingsApp::subscription)
         .window(window::Settings {
             size: Size::new(980.0, 640.0),
             min_size: Some(Size::new(760.0, 520.0)),
             position: window::Position::Centered,
+            // CSD: a barra de título é desenhada pelo app (header_bar.rs).
+            // No Pila/Wayland isso faz o winit pedir decoração client-side.
+            decorations: false,
             ..window::Settings::default()
         });
 
@@ -1578,4 +2113,49 @@ pub fn run() -> iced::Result {
     }
 
     application.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_validation_handles_overnight_equal_and_invalid_times() {
+        let (start, end, feedback) = validate_night_light_schedule("7:5", "19:00").unwrap();
+        assert_eq!(start, "07:05");
+        assert_eq!(end, "19:00");
+        assert!(feedback.contains("das 07:05 às 19:00"));
+
+        let (_, _, feedback) = validate_night_light_schedule("19:00", "07:00").unwrap();
+        assert!(feedback.contains("meia-noite"));
+
+        let (_, _, feedback) = validate_night_light_schedule("19:00", "19:00").unwrap();
+        assert!(feedback.contains("dia todo"));
+
+        let err = validate_night_light_schedule("25:00", "07:00").unwrap_err();
+        assert!(err.contains("início") && !err.contains("término"));
+        let err = validate_night_light_schedule("19:00", "99:99").unwrap_err();
+        assert!(err.contains("término") && !err.contains("início"));
+        let err = validate_night_light_schedule("xx", "yy").unwrap_err();
+        assert!(err.contains("início") && err.contains("término"));
+    }
+
+    #[test]
+    fn preview_command_forces_preview_and_removes_greetd_sock() {
+        let cmd = preview_greeter_command();
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("RDE_GREETER_PREVIEW"))
+                .and_then(|value| *value),
+            Some(std::ffi::OsStr::new("1"))
+        );
+        // `env_remove` aparece como chave presente com valor None.
+        assert!(envs.contains_key(std::ffi::OsStr::new("GREETD_SOCK")));
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GREETD_SOCK"))
+                .copied()
+                .flatten(),
+            None
+        );
+    }
 }

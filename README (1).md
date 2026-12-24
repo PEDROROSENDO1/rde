@@ -13,6 +13,7 @@ apps/
   rde-settings/    # Configurações: tema, papel de parede, monitores, áudio, energia, rede/Wi-Fi, Bluetooth, apps padrão, conta, dock, barra e login
   rde-wallpaper/   # daemon do papel de parede (layer-shell por monitor, imagens e animações)
   rde-files/       # arquivos: locais, lixeira, discos, compactação, AppImage, fila de cópia com progresso, menu de contexto
+  rde-tasks/       # gerenciador de tarefas: processos, desempenho, apps de inicialização e serviços systemd
   rde-polkit-agent/# agente Polkit nativo (diálogo gráfico de autenticação)
   rde-greeter/     # tela de login minimalista (greetd)
 crates/
@@ -48,8 +49,9 @@ cargo build --release --workspace
 - opcionalmente, para recursos extras do `rde-files`: `bsdtar`/`libarchive` (ou
   `tar`, `unzip`, `zip`, `7z`) para compactar/extrair `.tar*`, `.zip` e `.7z`;
   `udisks2` para montar/desmontar dispositivos removíveis sem senha (como no
-  Nautilus/Dolphin); e `pkexec`/`sudo` para formatar e como fallback de
-  montagem quando o UDisks2 não estiver disponível;
+  Nautilus/Dolphin); `sshfs` + `openssh` + `fuse3` para discos virtuais
+  SSH/SFTP; e `pkexec`/`sudo` para formatar e como fallback de montagem quando
+  o UDisks2 não estiver disponível;
 - para papel de parede animado/vídeos e AVIF: `ffmpeg`/`ffprobe` (imagens
   estáticas comuns não exigem ffmpeg);
 - para o áudio do Control Center e de Configurações: `pipewire-pulse` (ou
@@ -71,32 +73,46 @@ cargo build --release --workspace
 
 ### Dependências no Arch Linux
 
+O `install-rde` instala automaticamente todos os pacotes oficiais do Arch
+Linux necessários ao desktop com `pacman -S --needed` (elevando com `sudo` ou
+`pkexec` quando não estiver rodando como root):
+
 ```bash
-# Base para compilar/executar (GPU: instale também vulkan-intel,
-# vulkan-radeon ou vulkan-swrast conforme o hardware)
-sudo pacman -S --needed base-devel pkgconf rustup wayland libxkbcommon \
-  systemd-libs mesa
+# Instala somente as dependências oficiais e sai (--needed evita reinstalar)
+sudo ./target/release/install-rde --install-deps --yes
 
-# Polkit + UDisks2 (diálogo gráfico do RDE e montagem sem senha)
-sudo pacman -S --needed polkit udisks2 util-linux
-
-# rde-files: compactação, AppImage e abrir arquivos
-sudo pacman -S --needed libarchive unzip zip p7zip tar gzip bzip2 xz zstd \
-  fuse2 fuse3 xdg-utils glib2
-
-# rde-files: formatar discos (todos opcionais, conforme o formato desejado)
-sudo pacman -S --needed e2fsprogs btrfs-progs dosfstools exfatprogs ntfs-3g
-
-# Opcionais do shell (volume, rede) e Configurações (áudio, papel de parede,
-# energia, Bluetooth, apps padrão e conta)
-sudo pacman -S --needed pipewire pipewire-pulse wireplumber networkmanager \
-  bluez bluez-utils power-profiles-daemon ffmpeg xdg-utils shadow polkit
+# Durante uma instalação normal, pacotes ausentes são detectados e instalados
+# automaticamente com --yes (ou após confirmação no terminal)
+sudo ./target/release/install-rde --yes
 ```
 
-O `install-rde --check-deps` informa o que está faltando e sugere o pacote
-correspondente. O `rde-polkit-agent` já é compilado junto do workspace e
-instalado pelo `install-rde`; ele não cria entrada `.desktop` porque aparece
-como um diálogo overlay do sistema, não como um aplicativo.
+O catálogo cobre **base gráfica/compilação, sessão/login, captura, áudio,
+energia, Polkit, discos/formatos, arquivos/compressão, discos virtuais SSH/SFTP
+e configurações do sistema** — incluindo `sshfs`, `openssh` e `fuse3`. Para
+instalar manualmente a mesma lista:
+
+```bash
+sudo pacman -S --needed \
+  base-devel pkgconf clang rustup wayland libxkbcommon systemd-libs mesa \
+  libx11 libxcursor \
+  greetd grim slurp libnotify xdg-desktop-portal xdg-desktop-portal-wlr \
+  pipewire pipewire-pulse wireplumber ffmpeg power-profiles-daemon brightnessctl \
+  polkit udisks2 util-linux e2fsprogs btrfs-progs dosfstools exfatprogs ntfs-3g \
+  libarchive unzip zip p7zip tar gzip bzip2 xz zstd fuse2 fuse3 sshfs openssh \
+  xdg-utils glib2 poppler ghostscript \
+  networkmanager bluez bluez-utils shadow
+```
+
+> **Fora do catálogo automático:** o compositor `pila`/`rpila` precisa ser
+> instalado separadamente (não é pacote oficial do Arch). Escolha também o
+> driver Vulkan do seu hardware (`vulkan-intel`, `vulkan-radeon` ou
+> `vulkan-swrast`).
+
+O `install-rde --check-deps` informa o que está faltando e lista os pacotes
+oficiais ausentes com o comando sugerido (`--install-deps --yes`). O
+`rde-polkit-agent` já é compilado junto do workspace e instalado pelo
+`install-rde`; ele não cria entrada `.desktop` porque aparece como um diálogo
+overlay do sistema, não como um aplicativo.
 
 ## Compilar e executar
 
@@ -120,6 +136,8 @@ Saídas relevantes:
 target/release/rde
 target/release/rde-polkit-agent
 target/release/rde-settings
+target/release/rde-files
+target/release/rde-tasks
 target/release/rde-wallpaper
 target/release/install-rde
 ```
@@ -158,9 +176,17 @@ chamam `pila msg action workspace <n>`. No modo layer-shell, os popovers da
 barra são substituídos pelo Control Center porque a superfície da barra é
 pequena.
 
+## Tela de login (`rde-greeter`)
+
+O greeter autentica pelo `greetd` (`$GREETD_SOCK`), tem preview seguro aberto
+pelo Settings (`Esc` fecha sem autenticar/travar) e menu de energia no canto
+inferior direito com popup para cima respeitando as capacidades reais do
+logind/systemd. Veja [`docs/GREETER.md`](docs/GREETER.md) para o fluxo de boot,
+o fluxo do Settings e o checklist de testes.
+
 ## Instalador (`install-rde`)
 
-O `install-rde` é independente de `iced`/compositor e instala os binários presentes em `target/release` (`rde`, `rde-settings`, `rde-files`, `rde-polkit-agent`, `rde-greeter`, `rde-wallpaper`), a sessão Wayland (`extra/rde-session`), o wrapper do greeter (`extra/greetd/rde-greeter-session`) e os arquivos `.desktop`.
+O `install-rde` é independente de `iced`/compositor e instala os binários presentes em `target/release` (`rde`, `rde-settings`, `rde-files`, `rde-tasks`, `rde-polkit-agent`, `rde-greeter`, `rde-wallpaper`), a sessão Wayland (`extra/rde-session`), o wrapper do greeter (`extra/greetd/rde-greeter-session`) e os arquivos `.desktop`.
 
 ### Como funciona
 
@@ -170,7 +196,8 @@ O `install-rde` é independente de `iced`/compositor e instala os binários pres
   - **Prefixo customizado** (`--prefix <DIR>`): instala tudo sob o diretório informado.
 - **Instalação atômica**: grava em arquivo temporário no mesmo diretório e faz `rename`, permitindo atualizar binários em execução sem falhar (`ETXTBSY`).
 - **Caminhos absolutos nos `.desktop`**: reescreve `Exec=` com o caminho absoluto do binário instalado, funcionando mesmo quando o `PATH` da sessão não inclui o diretório de instalação.
-- **Remoção limpa**: `--uninstall` remove apenas os arquivos instalados pelo `install-rde`; configurações em `~/.config/rocket`, `/etc/rde/greeter.ron`, caches e AppImages instalados pelo `rde-files` são preservados.
+- **Dependências no Arch Linux (pacman)**: antes de instalar os arquivos, consulta `pacman -Qq`, mostra os pacotes oficiais ausentes agrupados e instala com `pacman -S --needed --noconfirm` (via `sudo`/`pkexec` se necessário). Em terminal interativo pergunta uma vez; com `--yes` instala automaticamente; em `--dry-run` apenas exibe o comando. `--install-deps` faz só essa etapa e sai; `--check-deps` lista o que falta sem alterar nada. O catálogo inclui `sshfs`, `openssh`, `fuse3`, `greetd`, `udisks2`, `polkit`, `pipewire`, `networkmanager`, `bluez`, `grim`, `slurp`, ferramentas de compressão/disco e o restante das dependências oficiais; `pila`/`rpila` e drivers Vulkan específicos do hardware ficam fora e são documentados à parte.
+- **Remoção limpa**: `--uninstall` remove apenas os arquivos instalados pelo `install-rde`; configurações em `~/.config/rocket`, `/etc/rde/greeter.ron`, caches e AppImages instalados pelo `rde-files` são preservados. Pacotes instalados pelo `--install-deps` não são removidos pelo `--uninstall`.
 
 ### Opções
 
@@ -179,11 +206,12 @@ O `install-rde` é independente de `iced`/compositor e instala os binários pres
 | `--user` | Instala apenas para o usuário atual em `~/.local` (sem root). |
 | `--prefix <DIR>` | Instala em um prefixo arbitrário (ex.: `/opt/rde`). Conflita com `--user`. |
 | `--reinstall`, `--update` | Recompila o workspace (`cargo build --release --workspace`) e reinstala todos os arquivos atualizados. Sob `sudo`, executa o `cargo` como o usuário original (`SUDO_USER`). |
-| `-y`, `--yes` | Pula a pergunta de confirmação interativa e instala direto. |
-| `--dry-run` | Exibe o plano de instalação/remoção sem alterar nada no sistema. |
-| `--uninstall` | Remove os arquivos instalados no escopo escolhido. |
+| `-y`, `--yes` | Pula as perguntas de confirmação (arquivos e pacotes ausentes do Arch Linux) e instala direto. |
+| `--dry-run` | Exibe o plano de instalação/remoção (incluindo o comando `pacman`) sem alterar nada no sistema. |
+| `--uninstall` | Remove os arquivos instalados no escopo escolhido (pacotes do sistema são preservados). |
 | `--no-desktop` | Não instala `rde-session`, `.desktop` nem configura `/etc/greetd`. |
-| `--check-deps` | Verifica dependências de tempo de execução (`pila`, `bsdtar`, `lsblk`, `mkfs.*`, `udisks2`, `polkit`, etc.) e sai. |
+| `--install-deps` | Instala somente as dependências oficiais do Arch Linux ausentes via `pacman -S --needed` e sai. Aceita `--dry-run` e `--yes`; não exige o repositório. |
+| `--check-deps` | Verifica dependências de tempo de execução (`pila`, `bsdtar`, `lsblk`, `mkfs.*`, `udisks2`, `polkit`, `sshfs`, etc.) e lista os pacotes oficiais ausentes com o comando sugerido; não altera nada. |
 | `--source <DIR>` | Define manualmente a raiz do repositório (normalmente detectada pelo caminho do binário). |
 | `--bin-dir <DIR>` | Define manualmente o diretório onde estão os binários compilados (padrão: `target/release`). |
 
@@ -207,8 +235,12 @@ sudo ./target/release/install-rde --reinstall --yes
 ./target/release/install-rde --user --dry-run
 ./target/release/install-rde --user --uninstall --yes
 
-# Conferir dependências de tempo de execução
+# Conferir dependências de tempo de execução e pacotes Arch Linux ausentes
 ./target/release/install-rde --check-deps
+
+# Instalar todas as dependências oficiais do Arch Linux (pacman -S --needed)
+sudo ./target/release/install-rde --install-deps --yes
+./target/release/install-rde --install-deps --dry-run
 ```
 
 ## Configuração
@@ -322,6 +354,9 @@ sudo pacman -S --needed grim slurp ffmpeg pipewire pipewire-pulse   xdg-desktop-
 # Para compilar (além de base-devel/pkgconf/rustup/wayland/libxkbcommon)
 sudo pacman -S --needed pipewire pkgconf clang
 ```
+
+> Esses pacotes já estão no catálogo de `install-rde --install-deps`; os
+> comandos acima servem apenas para instalação manual.
 
 - `grim` é usado para screenshots (tela/janela) e `slurp` para a opção
   interativa de região (`slurp` + `grim -g`); `wl-clipboard` é opcional se o

@@ -5,6 +5,7 @@
 
 use crate::fs::SortKey;
 use rde_core::{app_config_path, write_atomic};
+use rde_platform::vdisk::VirtualDisk;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
@@ -26,6 +27,9 @@ pub struct FilesConfig {
     pub show_hidden: bool,
     pub sort_key: SortKey,
     pub sort_ascending: bool,
+    /// Definições de discos virtuais SSH/SFTP (sem senhas; elas nunca são
+    /// armazenadas em disco).
+    pub virtual_disks: Vec<VirtualDisk>,
 }
 
 impl Default for FilesConfig {
@@ -36,6 +40,7 @@ impl Default for FilesConfig {
             show_hidden: false,
             sort_key: SortKey::Name,
             sort_ascending: true,
+            virtual_disks: Vec::new(),
         }
     }
 }
@@ -100,6 +105,14 @@ mod tests {
             show_hidden: true,
             sort_key: SortKey::Modified,
             sort_ascending: false,
+            virtual_disks: vec![VirtualDisk {
+                id: 1,
+                name: "Servidor".to_string(),
+                host: "exemplo.org".to_string(),
+                port: 2222,
+                user: "ana".to_string(),
+                remote_path: "/srv".to_string(),
+            }],
             ..FilesConfig::default()
         };
         let dir = tempfile::tempdir().unwrap();
@@ -119,5 +132,6 @@ mod tests {
         assert_eq!(parsed.view_mode, ViewMode::List);
         assert_eq!(parsed.sort_key, SortKey::Name);
         assert!(parsed.sort_ascending);
+        assert!(parsed.virtual_disks.is_empty());
     }
 }

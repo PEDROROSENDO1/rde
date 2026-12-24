@@ -7,22 +7,29 @@
 use crate::app::{
     COMPRESS_NAME_INPUT_ID, ContextMenu, DeviceOpKind, Dialog, ELEVATE_PASSWORD_INPUT_ID,
     FORMAT_LABEL_INPUT_ID, FilesApp, GRID_CELL_HEIGHT, GRID_MIN_CELL_WIDTH, GRID_PADDING_TOP,
-    GRID_SPACING, LIST_ROW_HEIGHT, LIST_ROW_SPACING, LOCATION_INPUT_ID, Message,
+    GRID_SPACING, HeaderMenu, LIST_ROW_HEIGHT, LIST_ROW_SPACING, LOCATION_INPUT_ID, Message,
     NEW_FOLDER_INPUT_ID, Page, RENAME_INPUT_ID, SCROLL_ID, SEARCH_INPUT_ID, StatusKind,
-    StatusMessage,
+    StatusMessage, VDISK_HOST_INPUT_ID, VDISK_NAME_INPUT_ID, VDISK_PASSWORD_INPUT_ID,
+    VDISK_PORT_INPUT_ID, VDISK_REMOTE_INPUT_ID, VDISK_USER_INPUT_ID, VirtualDiskBusy,
+    VirtualDiskField,
 };
 use crate::config::ViewMode;
-use crate::fs::{self, EntryCategory, EntryInfo, Place, PlaceKind, SortKey};
+use crate::fs::{
+    self, DateFilter, EntryCategory, EntryInfo, Place, PlaceKind, SizeFilter, SortKey, TypeFilter,
+};
+use crate::marquee::MarqueeArea;
+use crate::thumbs::ThumbCacheEntry;
 use iced::widget::text::IntoFragment;
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Grid, Space, column, container, mouse_area, opaque, row, scrollable, stack, svg,
+    Grid, Space, column, container, image, mouse_area, opaque, row, scrollable, stack, svg,
     text as iced_text, text_input,
 };
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use rde_core::truncate_label;
 use rde_platform::archive::ArchiveFormat;
 use rde_platform::storage::{DiskGroup, DiskInfo, Filesystem, VolumeInfo};
+use rde_platform::vdisk::{self, VirtualDisk};
 use rde_ui::prelude::*;
 use std::path::{Component, Path, PathBuf};
 
@@ -46,21 +53,45 @@ pub(crate) fn view(app: &FilesApp) -> Element<'_, Message> {
         Page::Files => main_pane(theme, app),
         Page::Devices => devices_page(theme, app),
     };
+    // CSD: a barra de título própria substitui também a toolbar do app; os
+    // botões que ficavam no topo do conteúdo agora vivem no slot central da
+    // HeaderBar.
+    let header_content = match app.page {
+        Page::Files => toolbar(theme, app),
+        Page::Devices => devices_header_actions(theme, app),
+    };
+    let header = header_bar(
+        theme,
+        HeaderBarProps {
+            title: std::borrow::Cow::Borrowed("Arquivos"),
+            icon: Some(icons::folder_open().clone()),
+            content: Some(header_content),
+            focused: app.window_focused,
+            on_drag: Message::HeaderBar(rde_ui::HeaderBarAction::Drag),
+            on_minimize: Message::HeaderBar(rde_ui::HeaderBarAction::Minimize),
+            on_toggle_maximize: Message::HeaderBar(rde_ui::HeaderBarAction::ToggleMaximize),
+            on_close: Message::HeaderBar(rde_ui::HeaderBarAction::Close),
+        },
+    );
     let body = row![sidebar_view(theme, app), main]
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let base: Element<'_, Message> = container(body)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color_rgba(
-                theme.tokens.surfaces.window_bg_rgba,
-            ))),
-            text_color: Some(theme.text_primary()),
-            ..container::Style::default()
-        })
-        .into();
+    let base: Element<'_, Message> = container(
+        column![header, body]
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(color_rgba(
+            theme.tokens.surfaces.window_bg_rgba,
+        ))),
+        text_color: Some(theme.text_primary()),
+        ..container::Style::default()
+    })
+    .into();
 
     match &app.dialog {
         Some(dialog) => {
@@ -78,8 +109,79 @@ pub(crate) fn view(app: &FilesApp) -> Element<'_, Message> {
             let overlay = context_menu_overlay(theme, app, menu);
             stack([base, overlay]).into()
         }
-        None => base,
+        None if app.page == Page::Files && app.header_menu != HeaderMenu::None => {
+            let overlay = header_popover_overlay(theme, app);
+            stack([base, overlay]).into()
+        }
+        None => match drag_ghost(theme, app) {
+            Some(ghost) => stack([base, ghost]).into(),
+            None => base,
+        },
     }
+}
+
+/// Cartão flutuante que acompanha o ponteiro durante o arrasto de arquivos.
+fn drag_ghost<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Option<Element<'a, Message>> {
+    let drag = app.drag.as_ref().filter(|drag| drag.active)?;
+    let pointer = app.drag_pointer()?;
+    let count = drag.paths.len();
+    let label = if count == 1 {
+        drag.paths
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "1 item".to_string())
+    } else {
+        format!("{count} itens")
+    };
+    let label = truncate_label(&label, 26).0.into_owned();
+    let mut line = row![
+        icons::icon(icons::copy().clone(), 14.0, theme.accent()),
+        Space::new().width(6),
+        strong(theme, label, 12.0, theme.text_primary()),
+    ]
+    .align_y(Alignment::Center);
+    if let Some(hover) = &drag.hover {
+        let target = hover
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| hover.display().to_string());
+        let verb = if app.drag_copies() {
+            "copiar para"
+        } else {
+            "mover para"
+        };
+        line = line.push(text(
+            theme,
+            format!("  →  {verb} {}", truncate_label(&target, 18).0),
+            11.0,
+            theme.accent(),
+        ));
+    }
+
+    let card = container(line)
+        .padding(Padding::from([6.0, 10.0]))
+        .style(move |_| {
+            let mut style = style::popover(theme);
+            style.background = Some(Background::Color(theme.card()));
+            style.border.color = alpha(theme.accent(), 0.75);
+            style.border.width = 1.0;
+            style.border.radius = theme.radius_button().into();
+            style
+        });
+    let size = app.window_size();
+    let left = (pointer.x + 14.0).clamp(8.0, (size.width - 240.0).max(8.0));
+    let top = (pointer.y + 14.0).clamp(8.0, (size.height - 48.0).max(8.0));
+
+    Some(
+        container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .padding(pad(top, 0.0, 0.0, left))
+            .into(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -92,6 +194,9 @@ enum ContextEntry {
     Header {
         title: String,
         subtitle: String,
+    },
+    Section {
+        label: &'static str,
     },
     Separator,
     Item {
@@ -107,6 +212,7 @@ impl ContextEntry {
     fn height(&self) -> f32 {
         match self {
             Self::Header { .. } => 40.0,
+            Self::Section { .. } => 24.0,
             Self::Separator => 9.0,
             Self::Item { .. } => 32.0,
         }
@@ -277,6 +383,44 @@ fn context_menu_entries(app: &FilesApp, menu: &ContextMenu) -> Vec<ContextEntry>
             subtitle: "Pasta atual".to_string(),
         });
         entries.push(ContextEntry::Separator);
+        if has_selection {
+            entries.push(context_entry(
+                "Copiar",
+                Some("Ctrl+C"),
+                icons::copy().clone(),
+                false,
+                Some(Message::CopySelection),
+            ));
+            entries.push(context_entry(
+                "Recortar",
+                Some("Ctrl+X"),
+                icons::scissors().clone(),
+                false,
+                Some(Message::CutSelection),
+            ));
+            entries.push(context_entry(
+                "Compactar…",
+                None,
+                icons::archive().clone(),
+                false,
+                can_mutate.then_some(Message::CompressStart),
+            ));
+            entries.push(context_entry(
+                "Renomear…",
+                Some("F2"),
+                icons::pencil().clone(),
+                false,
+                (single.is_some() && can_mutate).then_some(Message::RenameStart),
+            ));
+            entries.push(context_entry(
+                "Mover para a lixeira",
+                Some("Delete"),
+                icons::trash().clone(),
+                true,
+                can_mutate.then_some(Message::DeleteStart),
+            ));
+            entries.push(ContextEntry::Separator);
+        }
         entries.push(context_entry(
             "Nova pasta",
             Some("Ctrl+Shift+N"),
@@ -336,30 +480,23 @@ fn context_menu_entries(app: &FilesApp, menu: &ContextMenu) -> Vec<ContextEntry>
             false,
             Some(Message::SetViewMode(next_mode)),
         ));
+        entries.push(ContextEntry::Separator);
+        entries.push(context_entry(
+            "Atalhos de teclado",
+            Some("F1"),
+            icons::mouse_pointer_click().clone(),
+            false,
+            Some(Message::ShortcutsOpen),
+        ));
     }
 
     entries
 }
 
-fn context_menu_overlay<'a>(
+fn menu_entries_column<'a>(
     theme: &'a RdeTheme,
-    app: &'a FilesApp,
-    menu: &ContextMenu,
+    entries: Vec<ContextEntry>,
 ) -> Element<'a, Message> {
-    let entries = context_menu_entries(app, menu);
-    let content_height: f32 = entries.iter().map(ContextEntry::height).sum();
-    let gaps = entries.len().saturating_sub(1) as f32 * 2.0;
-    let estimated_height = 16.0 + content_height + gaps + 4.0;
-    let size = app.window_size();
-    let x = menu
-        .position
-        .x
-        .clamp(8.0, (size.width - CONTEXT_MENU_WIDTH - 8.0).max(8.0));
-    let y = menu
-        .position
-        .y
-        .clamp(8.0, (size.height - estimated_height - 8.0).max(8.0));
-
     let mut items = column![].spacing(2).width(Length::Fill);
     for entry in entries {
         match entry {
@@ -375,6 +512,13 @@ fn context_menu_overlay<'a>(
                     )
                     .width(Length::Fill)
                     .padding(Padding::from([4.0, 8.0])),
+                );
+            }
+            ContextEntry::Section { label } => {
+                items = items.push(
+                    container(section_label(theme, label))
+                        .width(Length::Fill)
+                        .padding(Padding::from([5.0, 8.0])),
                 );
             }
             ContextEntry::Separator => {
@@ -397,7 +541,29 @@ fn context_menu_overlay<'a>(
             }
         }
     }
+    items.into()
+}
 
+fn context_menu_overlay<'a>(
+    theme: &'a RdeTheme,
+    app: &'a FilesApp,
+    menu: &ContextMenu,
+) -> Element<'a, Message> {
+    let entries = context_menu_entries(app, menu);
+    let content_height: f32 = entries.iter().map(ContextEntry::height).sum();
+    let gaps = entries.len().saturating_sub(1) as f32 * 2.0;
+    let estimated_height = 16.0 + content_height + gaps + 4.0;
+    let size = app.window_size();
+    let x = menu
+        .position
+        .x
+        .clamp(8.0, (size.width - CONTEXT_MENU_WIDTH - 8.0).max(8.0));
+    let y = menu
+        .position
+        .y
+        .clamp(8.0, (size.height - estimated_height - 8.0).max(8.0));
+
+    let items = menu_entries_column(theme, entries);
     let card = container(items)
         .width(Length::Fixed(CONTEXT_MENU_WIDTH))
         .padding(Padding::from([8.0, 8.0]))
@@ -425,10 +591,293 @@ fn context_menu_overlay<'a>(
 }
 
 // ---------------------------------------------------------------------------
+// Popovers do cabeçalho: menu hambúrguer e painel de filtros
+// ---------------------------------------------------------------------------
+
+fn main_menu_entries(app: &FilesApp) -> Vec<ContextEntry> {
+    let mut entries = Vec::new();
+
+    entries.push(ContextEntry::Section {
+        label: "VISUALIZAÇÃO",
+    });
+    let (view_label, view_icon, next_mode) = match app.config.view_mode {
+        ViewMode::List => (
+            "Visualizar em grade",
+            icons::grid_apps().clone(),
+            ViewMode::Grid,
+        ),
+        ViewMode::Grid => ("Visualizar em lista", icons::list().clone(), ViewMode::List),
+    };
+    entries.push(context_entry(
+        view_label,
+        Some("Ctrl+1 / Ctrl+2"),
+        view_icon,
+        false,
+        Some(Message::SetViewMode(next_mode)),
+    ));
+    entries.push(context_entry(
+        if app.config.show_hidden {
+            "Ocultar arquivos ocultos"
+        } else {
+            "Mostrar arquivos ocultos"
+        },
+        Some("Ctrl+H"),
+        if app.config.show_hidden {
+            icons::eye_off().clone()
+        } else {
+            icons::eye().clone()
+        },
+        false,
+        Some(Message::ToggleHidden),
+    ));
+    entries.push(ContextEntry::Separator);
+
+    entries.push(ContextEntry::Section {
+        label: "ORDENAR POR",
+    });
+    for key in SortKey::ALL {
+        let active = app.config.sort_key == key;
+        let hint = active.then_some(if app.config.sort_ascending {
+            "↑"
+        } else {
+            "↓"
+        });
+        let icon = if active {
+            icons::check().clone()
+        } else {
+            icons::sort().clone()
+        };
+        entries.push(context_entry(
+            key.label(),
+            hint,
+            icon,
+            false,
+            Some(Message::SetSort(key)),
+        ));
+    }
+    entries.push(ContextEntry::Separator);
+    entries.push(context_entry(
+        "Atalhos de teclado",
+        Some("F1"),
+        icons::mouse_pointer_click().clone(),
+        false,
+        Some(Message::ShortcutsOpen),
+    ));
+    entries
+}
+
+fn header_popover_overlay<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
+    let (card_body, width, content_height) = match app.header_menu {
+        HeaderMenu::Main => {
+            let entries = main_menu_entries(app);
+            let total: f32 = entries.iter().map(ContextEntry::height).sum();
+            let height = total + entries.len().saturating_sub(1) as f32 * 2.0 + 16.0;
+            (menu_entries_column(theme, entries), 272.0, height)
+        }
+        HeaderMenu::Filter => (filter_popover_body(theme, app), 344.0, 430.0),
+        HeaderMenu::None => (Space::new().into(), 0.0, 0.0),
+    };
+    let size = app.window_size();
+    // Controles de janela (3×26) + padding direito da headerbar (8): o botão
+    // hambúrguer termina em `width - 86`; o popover alinha a borda direita ali.
+    let anchor_right = (size.width - 86.0).max(8.0);
+    let x = (anchor_right - width).max(8.0);
+    let y =
+        (rde_ui::HEADER_BAR_HEIGHT + 4.0).clamp(8.0, (size.height - content_height - 8.0).max(8.0));
+
+    let card = container(card_body)
+        .width(Length::Fixed(width))
+        .padding(Padding::from([8.0, 8.0]))
+        .style(move |_| style::popover(theme));
+    let card = mouse_area(card)
+        .on_press(Message::Noop)
+        .on_right_press(Message::Noop);
+
+    let layer = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Start)
+        .padding(Padding {
+            top: y,
+            left: x,
+            right: 0.0,
+            bottom: 0.0,
+        });
+    mouse_area(layer)
+        .on_press(Message::HeaderMenuClose)
+        .on_right_press(Message::HeaderMenuClose)
+        .into()
+}
+
+fn filter_popover_body<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
+    let header = row![
+        icon_badge(
+            theme,
+            icons::filter().clone(),
+            app.filters.is_active(),
+            28.0
+        ),
+        Space::new().width(8),
+        column![
+            strong(theme, "Filtros", 12.5, theme.text_primary()),
+            text(
+                theme,
+                "Refine os itens exibidos nesta pasta.",
+                10.5,
+                theme.text_muted(),
+            ),
+        ]
+        .spacing(1)
+        .width(Length::Fill),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let type_section = filter_section(
+        theme,
+        "TIPO",
+        &TypeFilter::ALL,
+        app.filters.kind,
+        TypeFilter::label,
+        Message::SetTypeFilter,
+    );
+    let date_section = filter_section(
+        theme,
+        "MODIFICADO",
+        &DateFilter::ALL,
+        app.filters.date,
+        DateFilter::label,
+        Message::SetDateFilter,
+    );
+    let size_section = filter_section(
+        theme,
+        "TAMANHO (ARQUIVOS)",
+        &SizeFilter::ALL,
+        app.filters.size,
+        SizeFilter::label,
+        Message::SetSizeFilter,
+    );
+
+    let clear = text_button(
+        theme,
+        "Limpar filtros",
+        ButtonTone::Ghost,
+        app.filters.is_active().then_some(Message::ClearFilters),
+    );
+
+    column![
+        header,
+        Space::new().height(4),
+        type_section,
+        Space::new().height(8),
+        date_section,
+        Space::new().height(8),
+        size_section,
+        Space::new().height(4),
+        row![
+            text(
+                theme,
+                if app.filters.is_active() {
+                    "Filtros ativos"
+                } else {
+                    "Nenhum filtro ativo"
+                },
+                10.5,
+                theme.text_muted(),
+            ),
+            Space::new().width(Length::Fill),
+            clear,
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    ]
+    .spacing(2)
+    .width(Length::Fill)
+    .into()
+}
+
+fn filter_section<'a, T: Copy + PartialEq + 'a>(
+    theme: &'a RdeTheme,
+    title: &'a str,
+    options: &[T],
+    selected: T,
+    label: fn(T) -> &'static str,
+    message: fn(T) -> Message,
+) -> Element<'a, Message> {
+    let mut body = column![section_label(theme, title), Space::new().height(4)]
+        .spacing(0)
+        .width(Length::Fill);
+    for chunk in options.chunks(3) {
+        let mut line = row![].spacing(4).width(Length::Fill);
+        for &option in chunk {
+            line = line.push(
+                container(filter_chip(
+                    theme,
+                    label(option),
+                    option == selected,
+                    message(option),
+                ))
+                .width(Length::FillPortion(1)),
+            );
+        }
+        for _ in chunk.len()..3 {
+            line = line.push(Space::new().width(Length::FillPortion(1)));
+        }
+        body = body.push(line);
+        body = body.push(Space::new().height(4));
+    }
+    body.into()
+}
+
+fn filter_chip<'a>(
+    theme: &'a RdeTheme,
+    label: &'a str,
+    selected: bool,
+    message: Message,
+) -> Element<'a, Message> {
+    let fg = if selected {
+        theme.accent()
+    } else {
+        theme.text_secondary()
+    };
+    let content = container(text(theme, label, 11.0, fg))
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .padding(Padding::from([5.0, 7.0]));
+    pressable(content, Some(message), move |hover, press| {
+        container::Style {
+            background: Some(Background::Color(if selected {
+                alpha(theme.accent(), 0.15 + hover * 0.05)
+            } else {
+                alpha(theme.text_primary(), 0.05 + hover * 0.05 + press * 0.04)
+            })),
+            text_color: Some(fg),
+            border: Border {
+                color: if selected {
+                    alpha(theme.accent(), 0.38)
+                } else {
+                    alpha(theme.text_primary(), 0.10)
+                },
+                width: 1.0,
+                radius: theme.radius_button().into(),
+            },
+            ..container::Style::default()
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Sidebar
 // ---------------------------------------------------------------------------
 
 fn sidebar_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
+    let drag_active = app.drag.as_ref().is_some_and(|drag| drag.active);
+    let drag_hover = app
+        .drag
+        .as_ref()
+        .filter(|drag| drag.active)
+        .and_then(|drag| drag.hover.as_deref());
     let active_user_place: Option<&Path> = if app.page == Page::Files {
         app.user_places
             .iter()
@@ -444,7 +893,11 @@ fn sidebar_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Messa
     let local_items = app
         .user_places
         .iter()
-        .map(|place| place_item(place, active_user_place == Some(place.path.as_path())))
+        .map(|place| {
+            let active = active_user_place == Some(place.path.as_path())
+                || (drag_active && drag_hover == Some(place.path.as_path()));
+            place_item(place, active)
+        })
         .collect();
     groups.push(SidebarGroup::new("LOCAIS", local_items));
 
@@ -455,6 +908,15 @@ fn sidebar_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Messa
             .map(|volume| device_sidebar_item(theme, app, volume)),
     );
     groups.push(SidebarGroup::new("DISPOSITIVOS", device_items));
+
+    let mut virtual_items = app
+        .config
+        .virtual_disks
+        .iter()
+        .map(|disk| virtual_disk_sidebar_item(theme, app, disk))
+        .collect::<Vec<_>>();
+    virtual_items.push(virtual_add_sidebar_item());
+    groups.push(SidebarGroup::new("DISCOS VIRTUAIS", virtual_items));
 
     let device_mounts: Vec<&Path> = app
         .devices
@@ -480,36 +942,20 @@ fn sidebar_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Messa
         };
         let system_items = system_places
             .iter()
-            .map(|place| place_item(place, active_system_place == Some(place.path.as_path())))
+            .map(|place| {
+                let active = active_system_place == Some(place.path.as_path())
+                    || (drag_active && drag_hover == Some(place.path.as_path()));
+                place_item(place, active)
+            })
             .collect();
         groups.push(SidebarGroup::new("SISTEMA", system_items));
     }
 
-    let footer = column![
-        text(
-            theme,
-            "F2 renomeia · Delete envia à lixeira",
-            10.0,
-            theme.text_muted()
-        ),
-        text(
-            theme,
-            "Ctrl+L edita o caminho · Ctrl+F filtra",
-            10.0,
-            theme.text_muted()
-        ),
-    ]
-    .spacing(3)
-    .into();
-
     sidebar(
         theme,
         SidebarProps {
-            icon: icons::folder_open().clone(),
-            title: "Arquivos",
-            subtitle: "RocketDesktop",
             groups,
-            footer,
+            footer: None,
         },
     )
 }
@@ -533,6 +979,8 @@ fn place_item<'a>(place: &'a Place, active: bool) -> SidebarItem<'a, Message> {
         active,
         Message::Navigate(place.path.clone()),
     )
+    .on_enter(Message::DragTargetHover(place.path.clone()))
+    .on_exit(Message::DragTargetLeave(place.path.clone()))
 }
 
 fn device_manager_item<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> SidebarItem<'a, Message> {
@@ -583,11 +1031,18 @@ fn device_sidebar_item<'a>(
     volume: &'a VolumeInfo,
 ) -> SidebarItem<'a, Message> {
     let mounted = volume.is_mounted();
-    let active = app.page == Page::Files
+    let drop_hover = app
+        .drag
+        .as_ref()
+        .filter(|drag| drag.active)
+        .and_then(|drag| drag.hover.as_deref())
+        .is_some_and(|hover| volume.mount_points.iter().any(|mount| mount == hover));
+    let active = (app.page == Page::Files
         && volume
             .mount_points
             .iter()
-            .any(|mount| app.current_dir.starts_with(mount));
+            .any(|mount| app.current_dir.starts_with(mount)))
+        || drop_hover;
     let title = truncate_label(&volume.title(), 16).0.into_owned();
     let dot_color = if mounted {
         theme.success()
@@ -611,9 +1066,79 @@ fn device_sidebar_item<'a>(
     } else {
         Message::DevicesOpen
     };
-    SidebarItem::new(icons::usb().clone(), title, active, message)
+    let mut item = SidebarItem::new(icons::usb().clone(), title, active, message)
         .muted(!mounted)
-        .trailing(dot, true)
+        .trailing(dot, true);
+    if mounted && let Some(mount) = volume.mount_points.first() {
+        item = item
+            .on_enter(Message::DragTargetHover(mount.clone()))
+            .on_exit(Message::DragTargetLeave(mount.clone()));
+    }
+    item
+}
+
+fn virtual_disk_sidebar_item<'a>(
+    theme: &'a RdeTheme,
+    app: &'a FilesApp,
+    disk: &'a VirtualDisk,
+) -> SidebarItem<'a, Message> {
+    let id = disk.id;
+    let mountpoint = app.vdisk_mounts.get(&id);
+    let busy = app.vdisk_busy.get(&id).copied();
+    let mounted = mountpoint.is_some();
+    let drop_hover = app
+        .drag
+        .as_ref()
+        .filter(|drag| drag.active)
+        .and_then(|drag| drag.hover.as_deref())
+        .is_some_and(|hover| mountpoint.is_some_and(|mount| mount == hover));
+    let active = (app.page == Page::Files
+        && mountpoint.is_some_and(|mount| app.current_dir.starts_with(mount)))
+        || drop_hover;
+    let title = truncate_label(&disk.display_name(), 16).0.into_owned();
+    let dot_color = match busy {
+        Some(_) => theme.accent(),
+        _ if mounted => theme.success(),
+        _ => alpha(theme.text_muted(), 0.45),
+    };
+    let dot = container(Space::new())
+        .width(Length::Fixed(7.0))
+        .height(Length::Fixed(7.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(dot_color)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 99.0.into(),
+            },
+            ..container::Style::default()
+        });
+    let mut item = SidebarItem::new(
+        icons::server().clone(),
+        title,
+        active,
+        Message::VirtualDiskOpen(id),
+    )
+    .muted(!mounted && busy.is_none())
+    .trailing(dot, true);
+    if mounted
+        && busy.is_none()
+        && let Some(mount) = mountpoint
+    {
+        item = item
+            .on_enter(Message::DragTargetHover(mount.clone()))
+            .on_exit(Message::DragTargetLeave(mount.clone()));
+    }
+    item
+}
+
+fn virtual_add_sidebar_item<'a>() -> SidebarItem<'a, Message> {
+    SidebarItem::new(
+        icons::plus().clone(),
+        "Adicionar disco virtual",
+        false,
+        Message::VirtualDiskAddStart,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -629,15 +1154,10 @@ fn main_pane<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message>
         })
         .into();
 
-    column![
-        toolbar(theme, app),
-        search_bar(theme, app),
-        content_area,
-        footer(theme, app, visible_count),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    column![content_area, footer(theme, app, visible_count)]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn toolbar<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
@@ -673,23 +1193,27 @@ fn toolbar<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
         Some(Message::Refresh),
         32.0,
     );
+    let search_button = icon_button(
+        theme,
+        icons::search().clone(),
+        Some("Buscar nesta pasta (Ctrl+F)"),
+        app.search_active,
+        Some(Message::SearchToggle),
+        32.0,
+    );
 
     let location: Element<'a, Message> = match &app.location_edit {
         Some(value) => row![
             text_input("Caminho ou pasta…", value)
                 .id(LOCATION_INPUT_ID)
+                .font(ui_font(&theme.tokens))
+                .size(style::INPUT_TEXT_SIZE)
                 .on_input(Message::LocationInput)
                 .on_submit(Message::LocationSubmit)
-                .padding(Padding::from([7.0, 10.0]))
-                .size(13.0)
+                .line_height(style::INPUT_LINE_HEIGHT)
+                .padding(style::INPUT_PADDING_COMPACT)
                 .width(Length::Fill)
-                .style(move |_, status| {
-                    let mut style = style::text_input(theme, 9.0);
-                    if matches!(status, text_input::Status::Focused { .. }) {
-                        style.border.color = alpha(theme.accent(), 0.55);
-                    }
-                    style
-                }),
+                .style(style::text_input_status(theme, 9.0)),
             Space::new().width(4),
             icon_button(
                 theme,
@@ -703,71 +1227,64 @@ fn toolbar<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .into(),
-        None => row![
-            container(breadcrumbs(theme, &app.current_dir))
+        None if app.search_active => {
+            let input = text_input("Buscar nesta pasta…", &app.query)
+                .id(SEARCH_INPUT_ID)
+                .font(ui_font(&theme.tokens))
+                .size(style::INPUT_TEXT_SIZE)
+                .on_input(Message::SearchInput)
+                .on_submit(Message::ActivateSelection)
+                .line_height(style::INPUT_LINE_HEIGHT)
+                .padding(Padding::from([0.0, 3.0]))
                 .width(Length::Fill)
-                .height(Length::Fixed(32.0))
+                .style(move |_, _| style::search_input(theme));
+            let mut contents = row![
+                icons::icon(icons::search().clone(), 14.0, theme.text_muted()),
+                Space::new().width(6),
+                input,
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+            if !app.query.is_empty() {
+                contents = contents.push(icon_button(
+                    theme,
+                    icons::x().clone(),
+                    Some("Limpar busca (Esc)"),
+                    false,
+                    Some(Message::SearchClear),
+                    24.0,
+                ));
+            }
+            container(contents)
+                .height(Length::Fixed(style::SEARCH_BAR_HEIGHT))
+                .padding(Padding::from([0.0, 8.0]))
                 .align_y(Alignment::Center)
-                .clip(true),
-            icon_button(
-                theme,
-                icons::pencil().clone(),
-                Some("Editar localização (Ctrl+L)"),
-                false,
-                Some(Message::LocationEditStart),
-                30.0,
-            ),
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into(),
+                .width(Length::Fill)
+                .style(move |_| style::search_box(theme))
+                .into()
+        }
+        None => container(breadcrumbs(theme, app))
+            .width(Length::Fill)
+            .height(Length::Fixed(32.0))
+            .align_y(Alignment::Center)
+            .clip(true)
+            .into(),
     };
 
-    let new_folder = icon_button(
+    let filter_button = icon_button(
         theme,
-        icons::folder_plus().clone(),
-        Some("Nova pasta (Ctrl+Shift+N)"),
-        false,
-        Some(Message::NewFolderStart),
+        icons::filter().clone(),
+        Some("Filtros (tipo, data e tamanho)"),
+        app.filters.is_active(),
+        Some(Message::FilterMenuToggle),
         32.0,
     );
-
-    let (view_icon, view_tip, next_mode) = match app.config.view_mode {
-        ViewMode::List => (
-            icons::grid_apps().clone(),
-            "Visualizar em grade",
-            ViewMode::Grid,
-        ),
-        ViewMode::Grid => (icons::list().clone(), "Visualizar em lista", ViewMode::List),
-    };
-    let view_toggle = icon_button(
+    let menu_button = icon_button(
         theme,
-        view_icon,
-        Some(view_tip),
-        false,
-        Some(Message::SetViewMode(next_mode)),
-        32.0,
-    );
-
-    let hidden_toggle = icon_button(
-        theme,
-        if app.config.show_hidden {
-            icons::eye().clone()
-        } else {
-            icons::eye_off().clone()
-        },
-        Some("Mostrar arquivos ocultos (Ctrl+H)"),
-        app.config.show_hidden,
-        Some(Message::ToggleHidden),
-        32.0,
-    );
-
-    let devices_button = icon_button(
-        theme,
-        icons::hard_drive().clone(),
-        Some("Dispositivos e unidades (Ctrl+D)"),
-        false,
-        Some(Message::DevicesOpen),
+        icons::menu().clone(),
+        Some("Menu"),
+        app.header_menu == HeaderMenu::Main,
+        Some(Message::MainMenuToggle),
         32.0,
     );
 
@@ -777,25 +1294,61 @@ fn toolbar<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
         up,
         refresh,
         Space::new().width(6),
+        search_button,
+        Space::new().width(4),
         container(location).width(Length::Fill),
-        Space::new().width(6),
-        new_folder,
-        devices_button,
-        view_toggle,
-        hidden_toggle,
+        Space::new().width(4),
+        filter_button,
+        menu_button,
     ]
     .align_y(Alignment::Center)
     .spacing(2)
     .width(Length::Fill);
 
     container(bar)
-        .padding(pad(10.0, 12.0, 6.0, 12.0))
+        .padding(pad(0.0, 0.0, 0.0, 0.0))
         .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
         .into()
 }
 
-fn breadcrumbs<'a>(theme: &'a RdeTheme, path: &Path) -> Element<'a, Message> {
-    let crumbs = breadcrumb_segments(path);
+/// Ações da página de Dispositivos exibidas no slot central da HeaderBar.
+fn devices_header_actions<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
+    let mut actions = row![].align_y(Alignment::Center).spacing(4);
+    if app.devices_loading {
+        actions = actions.push(text(theme, "Atualizando…", 11.0, theme.text_muted()));
+    }
+    actions = actions
+        .push(icon_button(
+            theme,
+            icons::rotate_cw().clone(),
+            Some("Atualizar dispositivos (F5)"),
+            false,
+            Some(Message::DevicesRefresh),
+            30.0,
+        ))
+        .push(text_button(
+            theme,
+            "Voltar aos arquivos",
+            ButtonTone::Ghost,
+            Some(Message::DevicesClose),
+        ));
+    container(actions)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn breadcrumbs<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
+    let crumbs = breadcrumb_segments(&app.current_dir);
+    let drag_hover = app
+        .drag
+        .as_ref()
+        .filter(|drag| drag.active)
+        .and_then(|drag| drag.hover.as_deref());
     let total = crumbs.len();
     let mut line = row![].align_y(Alignment::Center).spacing(0);
 
@@ -808,7 +1361,8 @@ fn breadcrumbs<'a>(theme: &'a RdeTheme, path: &Path) -> Element<'a, Message> {
             ));
         }
         let last = index + 1 == total;
-        line = line.push(crumb(theme, label, target, last));
+        let drop_hover = drag_hover == Some(target.as_path());
+        line = line.push(crumb(theme, label, target, last, drop_hover));
     }
 
     line.into()
@@ -844,72 +1398,42 @@ fn crumb<'a>(
     label: String,
     target: PathBuf,
     last: bool,
+    drop_hover: bool,
 ) -> Element<'a, Message> {
-    let fg = if last {
+    let fg = if drop_hover {
+        theme.accent()
+    } else if last {
         theme.text_primary()
     } else {
         theme.text_secondary()
     };
     let content = container(text(theme, label, 12.5, fg)).padding(Padding::from([5.0, 7.0]));
 
-    pressable(
+    let base = pressable(
         content,
-        Some(Message::Navigate(target)),
+        Some(Message::Navigate(target.clone())),
         move |hover, press| container::Style {
-            background: Some(Background::Color(alpha(
-                theme.text_primary(),
-                hover * 0.07 + press * 0.06,
-            ))),
+            background: Some(Background::Color(if drop_hover {
+                alpha(theme.accent(), 0.18 + hover * 0.05 + press * 0.04)
+            } else {
+                alpha(theme.text_primary(), hover * 0.07 + press * 0.06)
+            })),
             text_color: Some(theme.text_primary()),
             border: Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
+                color: if drop_hover {
+                    alpha(theme.accent(), 0.72)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if drop_hover { 1.0 } else { 0.0 },
                 radius: 7.0.into(),
             },
             ..container::Style::default()
         },
-    )
-}
-
-fn search_bar<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
-    let input = text_input("Filtrar nesta pasta…", &app.query)
-        .id(SEARCH_INPUT_ID)
-        .on_input(Message::SearchInput)
-        .on_submit(Message::ActivateSelection)
-        .padding(Padding::from([8.0, 12.0]))
-        .size(13.0)
-        .width(Length::Fill)
-        .style(move |_, status| {
-            let mut style = style::text_input(theme, 10.0);
-            if matches!(status, text_input::Status::Focused { .. }) {
-                style.border.color = alpha(theme.accent(), 0.55);
-            }
-            style
-        });
-
-    let mut bar = row![
-        Space::new().width(2),
-        icons::icon(icons::search().clone(), 14.0, theme.text_muted()),
-        Space::new().width(4),
-        input,
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-
-    if !app.query.is_empty() {
-        bar = bar.push(icon_button(
-            theme,
-            icons::x().clone(),
-            Some("Limpar filtro (Esc)"),
-            false,
-            Some(Message::SearchClear),
-            28.0,
-        ));
-    }
-
-    container(bar)
-        .padding(pad(0.0, 12.0, 8.0, 12.0))
-        .width(Length::Fill)
+    );
+    mouse_area(base)
+        .on_enter(Message::DragTargetHover(target.clone()))
+        .on_exit(Message::DragTargetLeave(target))
         .into()
 }
 
@@ -925,34 +1449,13 @@ fn devices_page<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Messa
             strong(theme, "Dispositivos e unidades", 15.0, theme.text_primary()),
             text(
                 theme,
-                "Monte, desmonte e formate pendrives e partições com segurança.",
+                "Pendrives, partições e discos virtuais SSH/SFTP em um só lugar.",
                 11.5,
                 theme.text_muted(),
             ),
         ]
         .spacing(2)
         .width(Length::Fill),
-        if app.devices_loading {
-            text(theme, "Atualizando…", 11.0, theme.text_muted())
-        } else {
-            Space::new().height(Length::Fixed(0.0)).into()
-        },
-        Space::new().width(6),
-        icon_button(
-            theme,
-            icons::rotate_cw().clone(),
-            Some("Atualizar dispositivos (F5)"),
-            false,
-            Some(Message::DevicesRefresh),
-            32.0,
-        ),
-        Space::new().width(4),
-        text_button(
-            theme,
-            "Voltar aos arquivos",
-            ButtonTone::Ghost,
-            Some(Message::DevicesClose),
-        ),
     ]
     .align_y(Alignment::Center)
     .width(Length::Fill);
@@ -974,6 +1477,8 @@ fn devices_page<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Messa
     if let Some(error) = &app.devices_error {
         content = content.push(error_banner(theme, error));
     }
+
+    content = content.push(virtual_disks_section(theme, app));
 
     if app.devices.groups.is_empty() && app.devices_loading {
         content = content.push(centered_state(
@@ -1042,6 +1547,8 @@ fn devices_page<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Messa
             .padding(pad(14.0, 14.0, 18.0, 14.0))
             .width(Length::Fill),
     )
+    .direction(style::thin_scrollbar())
+    .style(style::scrollbar(theme))
     .width(Length::Fill)
     .height(Length::Fill);
 
@@ -1074,6 +1581,174 @@ fn device_section_heading<'a>(
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .into()
+}
+
+fn virtual_disks_section<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
+    let count = app.config.virtual_disks.len();
+    let heading = row![
+        section_label(theme, "Discos virtuais"),
+        Space::new().width(6),
+        container(text(theme, count.to_string(), 10.5, theme.text_muted()))
+            .padding(Padding::from([1.0, 6.0]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(alpha(theme.text_primary(), 0.06))),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: theme.radius_pill().into(),
+                },
+                ..container::Style::default()
+            }),
+        Space::new().width(Length::Fill),
+        text_button(
+            theme,
+            "Adicionar disco virtual",
+            ButtonTone::Primary,
+            Some(Message::VirtualDiskAddStart),
+        ),
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    let mut section = column![heading].spacing(8).width(Length::Fill);
+    if app.config.virtual_disks.is_empty() {
+        section = section.push(empty_devices_card(
+            theme,
+            icons::server().clone(),
+            "Nenhum disco virtual configurado",
+            "Adicione um servidor SSH/SFTP para acessar arquivos remotos e transferi-los como uma pasta local.",
+        ));
+    } else {
+        for disk in &app.config.virtual_disks {
+            section = section.push(virtual_disk_card(theme, app, disk));
+        }
+    }
+    column![section, Space::new().height(4)]
+        .width(Length::Fill)
+        .into()
+}
+
+fn virtual_disk_card<'a>(
+    theme: &'a RdeTheme,
+    app: &'a FilesApp,
+    disk: &'a VirtualDisk,
+) -> Element<'a, Message> {
+    let id = disk.id;
+    let busy = app.vdisk_busy.get(&id).copied();
+    let mounted = app.vdisk_mounts.get(&id);
+    let error = app.vdisk_errors.get(&id);
+    let interactive = busy.is_none();
+
+    let title = truncate_label(&disk.display_name(), 26).0.into_owned();
+    let mut title_row = row![strong(theme, title, 12.5, theme.text_primary())]
+        .align_y(Alignment::Center)
+        .spacing(6);
+    title_row = title_row.push(device_badge(theme, "SSH / SFTP", theme.accent()));
+
+    let connection = truncate_label(&disk.connection_label(), 58).0.into_owned();
+    let (status_text, status_color) = match busy {
+        Some(VirtualDiskBusy::Mounting) => (
+            "Conectando… estabelecendo sessão SSH/SFTP".to_string(),
+            theme.accent(),
+        ),
+        Some(VirtualDiskBusy::Unmounting) => ("Desconectando…".to_string(), theme.accent()),
+        Some(VirtualDiskBusy::Removing) => (
+            "Desconectando e removendo o disco virtual…".to_string(),
+            theme.danger(),
+        ),
+        None if let Some(mount) = mounted => (
+            format!(
+                "Conectado · montado em {}",
+                truncate_label(&mount.display().to_string(), 38).0
+            ),
+            theme.success(),
+        ),
+        None if let Some(error) = error => {
+            (truncate_label(error, 72).0.into_owned(), theme.danger())
+        }
+        None => (
+            "Desconectado · clique na barra lateral para conectar.".to_string(),
+            theme.text_muted(),
+        ),
+    };
+
+    let mut actions = row![].spacing(6).align_y(Alignment::Center);
+    if mounted.is_some() {
+        actions = actions.push(text_button(
+            theme,
+            "Abrir",
+            ButtonTone::Ghost,
+            interactive.then_some(Message::VirtualDiskOpen(id)),
+        ));
+        actions = actions.push(text_button(
+            theme,
+            "Desmontar",
+            ButtonTone::Ghost,
+            interactive.then_some(Message::VirtualDiskUnmount(id)),
+        ));
+    } else {
+        let mount_label = match busy {
+            Some(VirtualDiskBusy::Mounting) => "Conectando…",
+            _ => "Montar",
+        };
+        actions = actions.push(text_button(
+            theme,
+            mount_label,
+            ButtonTone::Primary,
+            interactive.then_some(Message::VirtualDiskMount(id)),
+        ));
+        actions = actions.push(text_button(
+            theme,
+            "Editar",
+            ButtonTone::Ghost,
+            interactive.then_some(Message::VirtualDiskEditStart(id)),
+        ));
+    }
+    actions = actions.push(text_button(
+        theme,
+        if busy == Some(VirtualDiskBusy::Removing) {
+            "Removendo…"
+        } else {
+            "Remover"
+        },
+        ButtonTone::Danger,
+        interactive.then_some(Message::VirtualDiskRemoveStart(id)),
+    ));
+
+    let body = row![
+        icon_badge(
+            theme,
+            icons::server().clone(),
+            mounted.is_some() || busy.is_some(),
+            34.0
+        ),
+        Space::new().width(10),
+        column![
+            title_row,
+            text(theme, connection, 11.0, theme.text_secondary()),
+            text(theme, status_text, 11.0, status_color),
+        ]
+        .spacing(3)
+        .width(Length::Fill),
+        Space::new().width(8),
+        actions,
+    ]
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+
+    container(body)
+        .padding(Padding::from([9.0, 10.0]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(alpha(theme.text_primary(), 0.025))),
+            border: Border {
+                color: alpha(theme.text_primary(), 0.07),
+                width: 1.0,
+                radius: theme.radius_button().into(),
+            },
+            ..container::Style::default()
+        })
+        .into()
 }
 
 fn empty_devices_card<'a>(
@@ -1540,9 +2215,22 @@ fn content<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
                 format!("Nada nesta pasta corresponde a “{}”.", app.query.trim()),
                 Some(text_button(
                     theme,
-                    "Limpar filtro",
+                    "Limpar busca",
                     ButtonTone::Ghost,
                     Some(Message::SearchClear),
+                )),
+            )
+        } else if app.filters.is_active() {
+            centered_state(
+                theme,
+                icons::filter().clone(),
+                "Nenhum resultado",
+                "Nenhum item corresponde aos filtros ativos.",
+                Some(text_button(
+                    theme,
+                    "Limpar filtros",
+                    ButtonTone::Ghost,
+                    Some(Message::ClearFilters),
                 )),
             )
         } else if app.entries.is_empty() {
@@ -1610,7 +2298,7 @@ fn clipped_name<'a>(
 
 fn list_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
     let header = row![
-        Space::new().width(27),
+        Space::new().width(28),
         sort_header(theme, app, SortKey::Name, Length::Fill),
         sort_header(theme, app, SortKey::Size, Length::Fixed(COL_SIZE)),
         sort_header(theme, app, SortKey::Modified, Length::Fixed(COL_MODIFIED)),
@@ -1660,8 +2348,11 @@ fn list_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message>
     let scroll = scrollable(container(rows).padding(pad(0.0, 8.0, 8.0, 8.0)))
         .id(SCROLL_ID)
         .on_scroll(viewport_msg)
+        .direction(style::thin_scrollbar())
+        .style(style::scrollbar(theme))
         .width(Length::Fill)
         .height(Length::Fill);
+    let scroll = MarqueeArea::new(scroll, theme.accent());
 
     column![header, scroll]
         .width(Length::Fill)
@@ -1723,11 +2414,15 @@ fn list_row<'a>(
     entry: &'a EntryInfo,
 ) -> Element<'a, Message> {
     let selected = app.selection.contains(&entry.path);
+    let drop_hover = app
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.active && drag.hover.as_deref() == Some(entry.path.as_path()));
 
     let content = container(
         row![
-            entry_icon_element(theme, entry, 18.0, selected),
-            Space::new().width(9),
+            entry_icon_element(theme, app, entry, 20.0, selected),
+            Space::new().width(8),
             container(clipped_name(theme, &entry.name, 13.0, theme.text_primary()))
                 .width(Length::Fill)
                 .align_y(Alignment::Center)
@@ -1762,11 +2457,13 @@ fn list_row<'a>(
     .height(Length::Fixed(LIST_ROW_HEIGHT))
     .align_y(Alignment::Center);
 
-    let row = pressable(
+    let row = Pressable::new(
         content,
         Some(Message::EntryClicked(entry.path.clone())),
         move |hover, press| container::Style {
-            background: Some(Background::Color(if selected {
+            background: Some(Background::Color(if drop_hover {
+                alpha(theme.accent(), 0.25 + hover * 0.05 + press * 0.04)
+            } else if selected {
                 alpha(theme.accent(), 0.17 + hover * 0.05 + press * 0.04)
             } else if hover > 0.0 || press > 0.0 {
                 alpha(theme.text_primary(), hover * 0.055 + press * 0.06)
@@ -1775,7 +2472,9 @@ fn list_row<'a>(
             })),
             text_color: Some(theme.text_primary()),
             border: Border {
-                color: if selected {
+                color: if drop_hover {
+                    alpha(theme.accent(), 0.72)
+                } else if selected {
                     alpha(theme.accent(), 0.38)
                 } else {
                     Color::TRANSPARENT
@@ -1785,13 +2484,16 @@ fn list_row<'a>(
             },
             ..container::Style::default()
         },
-    );
+    )
+    .on_press_start(Message::EntryPressStart(entry.path.clone()));
     let context_path = entry.path.clone();
-    RightClickArea::new(row, move |position| Message::ContextMenuOpen {
-        path: Some(context_path.clone()),
-        position,
-    })
-    .into()
+    let base: Element<'a, Message> =
+        RightClickArea::new(row, move |position| Message::ContextMenuOpen {
+            path: Some(context_path.clone()),
+            position,
+        })
+        .into();
+    wrap_drag_item(base, entry)
 }
 
 fn grid_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
@@ -1856,71 +2558,16 @@ fn grid_view<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message>
     )
     .id(SCROLL_ID)
     .on_scroll(viewport_msg)
+    .direction(style::thin_scrollbar())
+    .style(style::scrollbar(theme))
     .width(Length::Fill)
     .height(Length::Fill);
+    let scroll = MarqueeArea::new(scroll, theme.accent());
 
-    column![
-        container(sort_choices(theme, app))
-            .padding(pad(2.0, 12.0, 6.0, 12.0))
-            .width(Length::Fill),
-        scroll,
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-fn sort_choices<'a>(theme: &'a RdeTheme, app: &'a FilesApp) -> Element<'a, Message> {
-    let mut line = row![
-        text(theme, "Ordenar por", 11.0, theme.text_muted()),
-        Space::new().width(4),
-    ]
-    .align_y(Alignment::Center);
-    for key in SortKey::ALL {
-        line = line.push(sort_chip(theme, app, key));
-    }
-    line.into()
-}
-
-fn sort_chip<'a>(theme: &'a RdeTheme, app: &'a FilesApp, key: SortKey) -> Element<'a, Message> {
-    let active = app.config.sort_key == key;
-    let arrow = if active {
-        if app.config.sort_ascending {
-            " ↑"
-        } else {
-            " ↓"
-        }
-    } else {
-        ""
-    };
-    let label = format!("{}{arrow}", key.label());
-    let fg = if active {
-        theme.accent()
-    } else {
-        theme.text_secondary()
-    };
-    let content = container(text(theme, label, 11.5, fg)).padding(Padding::from([4.0, 8.0]));
-
-    pressable(content, Some(Message::SetSort(key)), move |hover, press| {
-        container::Style {
-            background: Some(Background::Color(if active {
-                alpha(theme.accent(), 0.15 + hover * 0.05)
-            } else {
-                alpha(theme.text_primary(), hover * 0.06 + press * 0.05)
-            })),
-            text_color: Some(fg),
-            border: Border {
-                color: if active {
-                    alpha(theme.accent(), 0.32)
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: 1.0,
-                radius: theme.radius_pill().into(),
-            },
-            ..container::Style::default()
-        }
-    })
+    column![scroll]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn grid_cell<'a>(
@@ -1929,42 +2576,37 @@ fn grid_cell<'a>(
     entry: &'a EntryInfo,
 ) -> Element<'a, Message> {
     let selected = app.selection.contains(&entry.path);
+    let drop_hover = app
+        .drag
+        .as_ref()
+        .is_some_and(|drag| drag.active && drag.hover.as_deref() == Some(entry.path.as_path()));
 
     let content = container(
         column![
-            entry_icon_element(theme, entry, 34.0, selected),
-            Space::new().height(8),
+            entry_icon_element(theme, app, entry, 80.0, selected),
+            Space::new().height(6),
             container(clipped_name(theme, &entry.name, 12.0, theme.text_primary()))
                 .width(Length::Fill)
                 .align_x(Alignment::Center)
                 .clip(true),
-            Space::new().height(2),
-            text(
-                theme,
-                if entry.is_symlink {
-                    entry.kind_label.clone()
-                } else {
-                    entry.size_label.clone()
-                },
-                10.5,
-                theme.text_muted(),
-            ),
         ]
         .align_x(Alignment::Center)
         .spacing(0)
         .width(Length::Fill),
     )
-    .padding(Padding::from([12.0, 8.0]))
+    .padding(Padding::from([8.0, 8.0]))
     .width(Length::Fill)
     .height(Length::Fixed(GRID_CELL_HEIGHT))
     .align_x(Alignment::Center)
     .align_y(Alignment::Center);
 
-    let cell = pressable(
+    let cell = Pressable::new(
         content,
         Some(Message::EntryClicked(entry.path.clone())),
         move |hover, press| container::Style {
-            background: Some(Background::Color(if selected {
+            background: Some(Background::Color(if drop_hover {
+                alpha(theme.accent(), 0.25 + hover * 0.05 + press * 0.04)
+            } else if selected {
                 alpha(theme.accent(), 0.17 + hover * 0.05 + press * 0.04)
             } else if hover > 0.0 || press > 0.0 {
                 alpha(theme.text_primary(), hover * 0.055 + press * 0.06)
@@ -1973,7 +2615,9 @@ fn grid_cell<'a>(
             })),
             text_color: Some(theme.text_primary()),
             border: Border {
-                color: if selected {
+                color: if drop_hover {
+                    alpha(theme.accent(), 0.72)
+                } else if selected {
                     alpha(theme.accent(), 0.38)
                 } else {
                     Color::TRANSPARENT
@@ -1983,13 +2627,25 @@ fn grid_cell<'a>(
             },
             ..container::Style::default()
         },
-    );
+    )
+    .on_press_start(Message::EntryPressStart(entry.path.clone()));
     let context_path = entry.path.clone();
-    RightClickArea::new(cell, move |position| Message::ContextMenuOpen {
-        path: Some(context_path.clone()),
-        position,
-    })
-    .into()
+    let base: Element<'a, Message> =
+        RightClickArea::new(cell, move |position| Message::ContextMenuOpen {
+            path: Some(context_path.clone()),
+            position,
+        })
+        .into();
+    wrap_drag_item(base, entry)
+}
+
+/// Envolve um item da lista/grade com os alvos de drop. O início do arrasto
+/// vem do `Pressable::on_press_start`, que recebe o evento antes de capturá-lo.
+fn wrap_drag_item<'a>(element: Element<'a, Message>, entry: &'a EntryInfo) -> Element<'a, Message> {
+    mouse_area(element)
+        .on_enter(Message::DragTargetHover(entry.path.clone()))
+        .on_exit(Message::DragTargetLeave(entry.path.clone()))
+        .into()
 }
 
 fn entry_icon(entry: &EntryInfo) -> svg::Handle {
@@ -1998,19 +2654,22 @@ fn entry_icon(entry: &EntryInfo) -> svg::Handle {
     }
     match entry.category {
         EntryCategory::Folder => icons::folder().clone(),
-        EntryCategory::Image => icons::image().clone(),
-        EntryCategory::Audio => icons::music().clone(),
-        EntryCategory::Video => icons::video().clone(),
-        EntryCategory::Archive => icons::archive().clone(),
+        EntryCategory::Image => icons::file_image().clone(),
+        EntryCategory::Audio => icons::file_audio().clone(),
+        EntryCategory::Video => icons::file_video().clone(),
+        EntryCategory::Archive => icons::file_archive().clone(),
         EntryCategory::AppImage => icons::package().clone(),
         EntryCategory::Code => icons::file_code().clone(),
         EntryCategory::Document => icons::file_text().clone(),
+        EntryCategory::Pdf => icons::file_pdf().clone(),
+        EntryCategory::Spreadsheet => icons::file_sheet().clone(),
         EntryCategory::Generic => icons::file().clone(),
     }
 }
 
 fn entry_icon_element<'a>(
     theme: &'a RdeTheme,
+    app: &'a FilesApp,
     entry: &'a EntryInfo,
     size: f32,
     selected: bool,
@@ -2020,6 +2679,27 @@ fn entry_icon_element<'a>(
         && let Some(element) = appimage_icon_from_file(path, size)
     {
         return element;
+    }
+    if let Some(ThumbCacheEntry::Ready(handle)) = app.thumbnail(entry) {
+        return container(
+            image(handle)
+                .width(Length::Fixed(size))
+                .height(Length::Fixed(size))
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(alpha(theme.text_primary(), 0.05))),
+            border: Border {
+                color: alpha(theme.text_primary(), 0.10),
+                width: 1.0,
+                radius: theme.radius_button().min(8.0).into(),
+            },
+            ..container::Style::default()
+        })
+        .into();
     }
     icons::icon(
         entry_icon(entry),
@@ -2157,160 +2837,56 @@ fn footer<'a>(
         .map(|entry| entry.size)
         .sum();
 
-    let info: Element<'a, Message> = if let Some(status) = &app.status {
-        let color = match status.kind {
-            StatusKind::Info => theme.text_secondary(),
-            StatusKind::Success => theme.success(),
-            StatusKind::Error => theme.danger(),
-        };
-        row![
+    // Rodapé puramente informativo: nenhum botão/controle fica aqui; todas as
+    // ações vivem no menu de contexto (botão direito) e no menu hambúrguer.
+    let info: Element<'a, Message> =
+        if let Some(drag) = app.drag.as_ref().filter(|drag| drag.active) {
+            let message = match &drag.hover {
+                Some(target) => {
+                    let name = target
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("destino");
+                    format!("Solte para mover/copiar em “{name}”")
+                }
+                None => "Arraste até uma pasta ou local da barra lateral (Ctrl copia)".to_string(),
+            };
+            text(theme, message, 11.5, theme.accent()).into()
+        } else if let Some(status) = &app.status {
+            let color = match status.kind {
+                StatusKind::Info => theme.text_secondary(),
+                StatusKind::Success => theme.success(),
+                StatusKind::Error => theme.danger(),
+            };
             text(
                 theme,
-                truncate_label(&status.text, 86).0.into_owned(),
+                truncate_label(&status.text, 110).0.into_owned(),
                 11.5,
-                color
-            ),
-            Space::new().width(2),
-            icon_button(
+                color,
+            )
+        } else if app.loading && !app.entries.is_empty() {
+            text(theme, "Atualizando…", 11.5, theme.text_muted())
+        } else if selected_count > 0 {
+            let extra = if selected_bytes > 0 {
+                format!(" · {}", fs::format_size(selected_bytes))
+            } else {
+                String::new()
+            };
+            text(
                 theme,
-                icons::x().clone(),
-                Some("Dispensar"),
-                false,
-                Some(Message::DismissStatus),
-                24.0,
-            ),
-        ]
-        .align_y(Alignment::Center)
-        .into()
-    } else if selected_count > 0 {
-        let extra = if selected_bytes > 0 {
-            format!(" · {}", fs::format_size(selected_bytes))
+                format!("{selected_count} selecionado(s){extra}"),
+                11.5,
+                theme.text_secondary(),
+            )
         } else {
-            String::new()
+            let word = if visible_count == 1 { "item" } else { "itens" };
+            text(
+                theme,
+                format!("{visible_count} {word}"),
+                11.5,
+                theme.text_muted(),
+            )
         };
-        text(
-            theme,
-            format!("{selected_count} selecionado(s){extra}"),
-            11.5,
-            theme.text_secondary(),
-        )
-    } else {
-        let word = if visible_count == 1 { "item" } else { "itens" };
-        text(
-            theme,
-            format!("{visible_count} {word}"),
-            11.5,
-            theme.text_muted(),
-        )
-    };
-
-    let single = selected_count == 1;
-    let has_selection = selected_count > 0;
-    let has_clipboard = app.clipboard.is_some();
-    let busy = app.appimage_busy.is_some() || app.archive_busy.is_some();
-    let selected_entry = if single {
-        app.selection
-            .iter()
-            .next()
-            .and_then(|path| app.entry_index.get(path))
-            .and_then(|&index| app.entries.get(index))
-    } else {
-        None
-    };
-    let appimage_selected = selected_entry
-        .filter(|entry| entry.category == EntryCategory::AppImage)
-        .map(|entry| entry.path.clone());
-    let archive_selected = selected_entry
-        .filter(|entry| entry.category == EntryCategory::Archive && entry.extractable_archive)
-        .map(|entry| entry.path.clone());
-
-    let mut actions = row![].align_y(Alignment::Center).spacing(4);
-    if app.loading && !app.entries.is_empty() {
-        actions = actions.push(text(theme, "Atualizando…", 11.0, theme.text_muted()));
-        actions = actions.push(Space::new().width(6));
-    }
-    if let Some(path) = &appimage_selected {
-        actions = actions.push(text_button(
-            theme,
-            "Executar",
-            ButtonTone::Primary,
-            (!busy).then_some(Message::AppImageRun(path.clone())),
-        ));
-        actions = actions.push(text_button(
-            theme,
-            "Instalar no sistema",
-            ButtonTone::Ghost,
-            (!busy).then_some(Message::AppImageInstall(path.clone())),
-        ));
-    } else if let Some(path) = &archive_selected {
-        actions = actions.push(text_button(
-            theme,
-            "Extrair",
-            ButtonTone::Primary,
-            (!busy).then_some(Message::ExtractArchive(path.clone())),
-        ));
-    }
-    if has_selection && appimage_selected.is_none() {
-        actions = actions.push(text_button(
-            theme,
-            "Compactar",
-            ButtonTone::Ghost,
-            (!busy).then_some(Message::CompressStart),
-        ));
-    }
-    if appimage_selected.is_some() || archive_selected.is_some() || has_selection {
-        actions = actions.push(Space::new().width(4));
-    }
-    actions = actions.push(icon_button(
-        theme,
-        icons::copy().clone(),
-        Some("Copiar (Ctrl+C)"),
-        false,
-        has_selection.then_some(Message::CopySelection),
-        28.0,
-    ));
-    actions = actions.push(icon_button(
-        theme,
-        icons::scissors().clone(),
-        Some("Recortar (Ctrl+X)"),
-        false,
-        has_selection.then_some(Message::CutSelection),
-        28.0,
-    ));
-    actions = actions.push(icon_button(
-        theme,
-        icons::clipboard().clone(),
-        Some("Colar (Ctrl+V)"),
-        false,
-        has_clipboard.then_some(Message::Paste),
-        28.0,
-    ));
-    actions = actions.push(Space::new().width(4));
-    actions = actions.push(icon_button(
-        theme,
-        icons::pencil().clone(),
-        Some("Renomear (F2)"),
-        false,
-        single.then_some(Message::RenameStart),
-        28.0,
-    ));
-    actions = actions.push(icon_button(
-        theme,
-        icons::trash().clone(),
-        Some("Mover para a lixeira (Delete)"),
-        false,
-        has_selection.then_some(Message::DeleteStart),
-        28.0,
-    ));
-
-    let bar = row![
-        container(info)
-            .width(Length::Fill)
-            .align_y(Alignment::Center),
-        actions,
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
 
     let line = container(Space::new())
         .width(Length::Fill)
@@ -2326,9 +2902,10 @@ fn footer<'a>(
     }
     footer
         .push(
-            container(bar)
+            container(info)
                 .padding(Padding::from([6.0, 12.0]))
-                .width(Length::Fill),
+                .width(Length::Fill)
+                .align_y(Alignment::Center),
         )
         .into()
 }
@@ -2686,19 +3263,15 @@ fn dialog_panel<'a>(
         } => {
             let input = text_input("", password)
                 .id(ELEVATE_PASSWORD_INPUT_ID)
+                .font(ui_font(&theme.tokens))
                 .secure(true)
+                .size(style::INPUT_TEXT_SIZE)
                 .on_input(Message::DialogInput)
                 .on_submit(Message::DialogSubmit)
-                .padding(Padding::from([8.0, 10.0]))
-                .size(13.0)
+                .line_height(style::INPUT_LINE_HEIGHT)
+                .padding(style::INPUT_PADDING_COMPACT)
                 .width(Length::Fill)
-                .style(move |_, status| {
-                    let mut style = style::text_input(theme, 9.0);
-                    if matches!(status, text_input::Status::Focused { .. }) {
-                        style.border.color = alpha(theme.accent(), 0.55);
-                    }
-                    style
-                });
+                .style(style::text_input_status(theme, 9.0));
 
             let mut password_field = column![
                 text(
@@ -2932,7 +3505,415 @@ fn dialog_panel<'a>(
                 .width(Length::Fixed(510.0))
                 .into()
         }
+        Dialog::VirtualDisk {
+            editing,
+            name,
+            host,
+            port,
+            user,
+            remote_path,
+            error,
+        } => {
+            let title = if editing.is_some() {
+                "Editar disco virtual"
+            } else {
+                "Adicionar disco virtual"
+            };
+            let name_field = dialog_field(
+                theme,
+                VDISK_NAME_INPUT_ID,
+                "Nome (opcional)",
+                "Meu servidor",
+                name,
+                None,
+                |value| Message::VirtualDiskInput {
+                    field: VirtualDiskField::Name,
+                    value,
+                },
+            );
+            let host_field = dialog_field(
+                theme,
+                VDISK_HOST_INPUT_ID,
+                "Servidor",
+                "exemplo.com ou 192.168.1.10",
+                host,
+                None,
+                |value| Message::VirtualDiskInput {
+                    field: VirtualDiskField::Host,
+                    value,
+                },
+            );
+            let port_field = dialog_field(
+                theme,
+                VDISK_PORT_INPUT_ID,
+                "Porta",
+                "22",
+                port,
+                None,
+                |value| Message::VirtualDiskInput {
+                    field: VirtualDiskField::Port,
+                    value,
+                },
+            );
+            let user_field = dialog_field(
+                theme,
+                VDISK_USER_INPUT_ID,
+                "Usuário",
+                "padrão: seu usuário local",
+                user,
+                None,
+                |value| Message::VirtualDiskInput {
+                    field: VirtualDiskField::User,
+                    value,
+                },
+            );
+            let remote_field = dialog_field(
+                theme,
+                VDISK_REMOTE_INPUT_ID,
+                "Pasta remota (opcional)",
+                "/home/usuario",
+                remote_path,
+                None,
+                |value| Message::VirtualDiskInput {
+                    field: VirtualDiskField::RemotePath,
+                    value,
+                },
+            );
+
+            let fields = column![
+                name_field,
+                row![
+                    container(host_field).width(Length::Fill),
+                    Space::new().width(10),
+                    container(port_field).width(Length::Fixed(96.0)),
+                ]
+                .align_y(Alignment::Start),
+                row![
+                    container(user_field).width(Length::Fixed(186.0)),
+                    Space::new().width(10),
+                    container(remote_field).width(Length::Fill),
+                ]
+                .align_y(Alignment::Start),
+            ]
+            .spacing(12)
+            .width(Length::Fill);
+
+            let security = subtle_card(
+                theme,
+                row![
+                    icons::icon(icons::lock().clone(), 15.0, theme.text_secondary()),
+                    Space::new().width(8),
+                    text(
+                        theme,
+                        "Chaves SSH e ssh-agent conectam automaticamente. Se o servidor pedir senha, ela será solicitada ao conectar e não é salva.",
+                        11.0,
+                        theme.text_muted(),
+                    ),
+                ]
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+            );
+
+            let mut body = column![
+                dialog_header(
+                    theme,
+                    icons::server().clone(),
+                    title,
+                    "Acesse arquivos remotos via SSH/SFTP como uma pasta local.",
+                ),
+                Space::new().height(16),
+                if !vdisk::sshfs_available() {
+                    column![
+                        subtle_card(
+                            theme,
+                            row![
+                                icons::icon(icons::lock().clone(), 15.0, theme.danger()),
+                                Space::new().width(8),
+                                text(
+                                    theme,
+                                    "O componente sshfs não foi encontrado. Instale o pacote sshfs (no Arch Linux: sudo pacman -S sshfs) para conectar.",
+                                    11.0,
+                                    theme.danger(),
+                                ),
+                            ]
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill),
+                        ),
+                        Space::new().height(12),
+                    ]
+                    .width(Length::Fill)
+                } else {
+                    column![].width(Length::Fill)
+                },
+                fields,
+                Space::new().height(8),
+                text(
+                    theme,
+                    "Pasta remota vazia monta o diretório inicial do usuário. Porta padrão: 22.",
+                    10.5,
+                    theme.text_muted(),
+                ),
+                Space::new().height(14),
+                security,
+            ]
+            .width(Length::Fill);
+            if let Some(error) = error {
+                body = body.push(Space::new().height(10)).push(text(
+                    theme,
+                    error,
+                    11.5,
+                    theme.danger(),
+                ));
+            }
+            body = body.push(Space::new().height(18)).push(dialog_actions(
+                theme,
+                if editing.is_some() {
+                    "Salvar alterações"
+                } else {
+                    "Adicionar disco virtual"
+                },
+                ButtonTone::Primary,
+                Some(Message::DialogSubmit),
+            ));
+
+            panel(theme, body, Padding::from(20.0))
+                .width(Length::Fixed(520.0))
+                .into()
+        }
+        Dialog::VirtualDiskAuth {
+            target,
+            password,
+            error,
+            open_after,
+        } => {
+            let input = text_input("", password)
+                .id(VDISK_PASSWORD_INPUT_ID)
+                .font(ui_font(&theme.tokens))
+                .secure(true)
+                .size(style::INPUT_TEXT_SIZE)
+                .on_input(Message::VirtualDiskPasswordInput)
+                .on_submit(Message::DialogSubmit)
+                .line_height(style::INPUT_LINE_HEIGHT)
+                .padding(style::INPUT_PADDING_COMPACT)
+                .width(Length::Fill)
+                .style(style::text_input_status(theme, 9.0));
+
+            let mut password_field =
+                column![text(theme, "Senha", 11.5, theme.text_secondary()), input,]
+                    .spacing(6)
+                    .width(Length::Fill);
+            if let Some(error) = error {
+                password_field = password_field.push(text(theme, error, 11.5, theme.danger()));
+            }
+
+            let mut subtitle =
+                format!("{} · porta {}", target.user_host(), target.effective_port());
+            let remote = target.remote_path.trim();
+            if !remote.is_empty() {
+                subtitle.push_str(" · ");
+                subtitle.push_str(remote);
+            }
+
+            let body = column![
+                dialog_header(
+                    theme,
+                    icons::lock().clone(),
+                    "Entrar no servidor SSH",
+                    subtitle,
+                ),
+                Space::new().height(14),
+                subtle_card(
+                    theme,
+                    text(
+                        theme,
+                        format!(
+                            "{} pediu autenticação. A senha é usada apenas para montar este disco virtual e não é armazenada.",
+                            target.user_host()
+                        ),
+                        11.5,
+                        theme.text_muted(),
+                    ),
+                ),
+                Space::new().height(14),
+                password_field,
+                Space::new().height(18),
+                dialog_actions(
+                    theme,
+                    if *open_after {
+                        "Entrar e abrir"
+                    } else {
+                        "Entrar e montar"
+                    },
+                    ButtonTone::Primary,
+                    Some(Message::DialogSubmit),
+                ),
+            ]
+            .width(Length::Fill);
+
+            panel(theme, body, Padding::from(20.0))
+                .width(Length::Fixed(470.0))
+                .into()
+        }
+        Dialog::VirtualDiskRemove { target } => {
+            let mounted = app.vdisk_mounts.contains_key(&target.id);
+            let mut details = column![
+                strong(theme, target.display_name(), 12.5, theme.text_primary()),
+                text(theme, target.connection_label(), 11.5, theme.text_muted()),
+            ]
+            .spacing(4)
+            .width(Length::Fill);
+            if mounted {
+                details = details.push(text(
+                    theme,
+                    "Ele está conectado agora e será desmontado antes de ser removido.",
+                    11.0,
+                    theme.text_secondary(),
+                ));
+            }
+            let body = column![
+                dialog_header(
+                    theme,
+                    icons::trash().clone(),
+                    "Remover disco virtual?",
+                    "O disco virtual será retirado da barra lateral e dos dispositivos.",
+                ),
+                Space::new().height(14),
+                subtle_card(theme, details),
+                Space::new().height(14),
+                text(
+                    theme,
+                    "Os arquivos no servidor remoto não são apagados.",
+                    11.0,
+                    theme.text_muted(),
+                ),
+                Space::new().height(18),
+                dialog_actions(
+                    theme,
+                    "Remover disco virtual",
+                    ButtonTone::Danger,
+                    Some(Message::DialogSubmit),
+                ),
+            ]
+            .width(Length::Fill);
+
+            panel(theme, body, Padding::from(20.0))
+                .width(Length::Fixed(470.0))
+                .into()
+        }
+        Dialog::Shortcuts => {
+            let left = column![
+                shortcut_group(theme, "Arquivos", SHORTCUTS_FILES),
+                shortcut_group(theme, "Seleção e navegação", SHORTCUTS_SELECTION),
+            ]
+            .spacing(16)
+            .width(Length::Fill);
+            let right = column![
+                shortcut_group(theme, "Visualização", SHORTCUTS_VIEW),
+                shortcut_group(theme, "Mouse e arrasto", SHORTCUTS_MOUSE),
+            ]
+            .spacing(16)
+            .width(Length::Fill);
+
+            let body = column![
+                dialog_header(
+                    theme,
+                    icons::mouse_pointer_click().clone(),
+                    "Atalhos de teclado",
+                    "Trabalhe sem precisar clicar nos botões.",
+                ),
+                Space::new().height(16),
+                row![left, Space::new().width(22), right].width(Length::Fill),
+                Space::new().height(6),
+                text(
+                    theme,
+                    "Dica: selecione vários itens arrastando no fundo vazio ou com Ctrl/Shift e arraste-os para uma pasta, barra lateral ou caminho.",
+                    10.5,
+                    theme.text_muted(),
+                ),
+            ]
+            .width(Length::Fill);
+
+            panel(theme, body, Padding::from(20.0))
+                .width(Length::Fixed(720.0))
+                .into()
+        }
     }
+}
+
+const SHORTCUTS_FILES: &[(&str, &str)] = &[
+    ("Copiar seleção", "Ctrl+C"),
+    ("Recortar seleção", "Ctrl+X"),
+    ("Colar na pasta atual", "Ctrl+V"),
+    ("Renomear", "F2"),
+    ("Mover para a lixeira", "Delete"),
+    ("Nova pasta", "Ctrl+Shift+N"),
+];
+
+const SHORTCUTS_SELECTION: &[(&str, &str)] = &[
+    ("Selecionar tudo", "Ctrl+A"),
+    ("Limpar seleção", "Ctrl+Shift+A"),
+    ("Abrir item", "Enter"),
+    ("Pasta acima", "Backspace / Alt+↑"),
+    ("Voltar / avançar", "Alt+← / Alt+→"),
+    ("Início / fim", "Home / End"),
+    ("Página anterior / próxima", "PgUp / PgDn"),
+];
+
+const SHORTCUTS_VIEW: &[(&str, &str)] = &[
+    ("Atualizar", "F5 / Ctrl+R"),
+    ("Mostrar/ocultar ocultos", "Ctrl+H"),
+    ("Lista / grade", "Ctrl+1 / Ctrl+2"),
+    ("Editar caminho", "Ctrl+L"),
+    ("Filtrar nesta pasta", "Ctrl+F"),
+    ("Dispositivos e unidades", "Ctrl+D"),
+    ("Ajuda de atalhos", "F1 / Ctrl+/"),
+];
+
+const SHORTCUTS_MOUSE: &[(&str, &str)] = &[
+    ("Selecionar área", "Arrastar no fundo"),
+    ("Seleção alternada", "Ctrl+clique"),
+    ("Seleção em intervalo", "Shift+clique"),
+    ("Mover itens", "Arrastar até pasta/local"),
+    ("Copiar ao arrastar", "Ctrl+arrastar"),
+    ("Soltar na Lixeira", "Arrastar até Lixeira"),
+    ("Cancelar / fechar", "Esc"),
+];
+
+fn shortcut_group<'a>(
+    theme: &'a RdeTheme,
+    title: &'a str,
+    items: &'static [(&'static str, &'static str)],
+) -> Element<'a, Message> {
+    let mut body = column![
+        container(text(theme, title, 11.0, theme.accent())).width(Length::Fill),
+        Space::new().height(2),
+    ]
+    .spacing(4)
+    .width(Length::Fill);
+    for (label, keys) in items {
+        let key = container(text(theme, *keys, 10.0, theme.text_primary()))
+            .padding(Padding::from([2.0, 6.0]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(alpha(theme.text_primary(), 0.08))),
+                border: Border {
+                    color: alpha(theme.text_primary(), 0.12),
+                    width: 1.0,
+                    radius: 5.0.into(),
+                },
+                ..container::Style::default()
+            });
+        body = body.push(
+            row![
+                text(theme, *label, 11.5, theme.text_secondary()),
+                Space::new().width(Length::Fill),
+                Space::new().width(8),
+                key,
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+        );
+    }
+    body.into()
 }
 
 fn dialog_header<'a>(
@@ -2964,29 +3945,27 @@ fn dialog_header<'a>(
     .into()
 }
 
-fn dialog_input<'a>(
+fn dialog_field<'a>(
     theme: &'a RdeTheme,
     id: &'static str,
     label: impl IntoFragment<'a>,
+    placeholder: &'a str,
     value: &'a str,
     error: Option<&'a str>,
+    on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
     let mut body = column![
         text(theme, label, 11.5, theme.text_secondary()),
-        text_input("", value)
+        text_input(placeholder, value)
             .id(id)
-            .on_input(Message::DialogInput)
+            .font(ui_font(&theme.tokens))
+            .size(style::INPUT_TEXT_SIZE)
+            .on_input(on_input)
             .on_submit(Message::DialogSubmit)
-            .padding(Padding::from([8.0, 10.0]))
-            .size(13.0)
+            .line_height(style::INPUT_LINE_HEIGHT)
+            .padding(style::INPUT_PADDING_COMPACT)
             .width(Length::Fill)
-            .style(move |_, status| {
-                let mut style = style::text_input(theme, 9.0);
-                if matches!(status, text_input::Status::Focused { .. }) {
-                    style.border.color = alpha(theme.accent(), 0.55);
-                }
-                style
-            }),
+            .style(style::text_input_status(theme, 9.0)),
     ]
     .spacing(6)
     .width(Length::Fill);
@@ -2996,6 +3975,16 @@ fn dialog_input<'a>(
     }
 
     body.into()
+}
+
+fn dialog_input<'a>(
+    theme: &'a RdeTheme,
+    id: &'static str,
+    label: impl IntoFragment<'a>,
+    value: &'a str,
+    error: Option<&'a str>,
+) -> Element<'a, Message> {
+    dialog_field(theme, id, label, "", value, error, Message::DialogInput)
 }
 
 fn dialog_actions<'a>(

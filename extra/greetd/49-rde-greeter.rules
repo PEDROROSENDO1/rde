@@ -1,0 +1,21 @@
+// Permite ao usuário `greeter` (que executa o rde-greeter antes do login)
+// desligar, reiniciar, suspender ou hibernar via logind/systemctl.
+polkit.addRule(function (action, subject) {
+    if (subject.user != "greeter") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    var allowed = [
+        "org.freedesktop.login1.power-off",
+        "org.freedesktop.login1.power-off-multiple-sessions",
+        "org.freedesktop.login1.reboot",
+        "org.freedesktop.login1.reboot-multiple-sessions",
+        "org.freedesktop.login1.suspend",
+        "org.freedesktop.login1.suspend-multiple-sessions",
+        "org.freedesktop.login1.hibernate",
+        "org.freedesktop.login1.hibernate-multiple-sessions"
+    ];
+    if (allowed.indexOf(action.id) != -1) {
+        return polkit.Result.YES;
+    }
+    return polkit.Result.NOT_HANDLED;
+});

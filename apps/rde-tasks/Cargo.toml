@@ -1,0 +1,20 @@
+[package]
+name = "rde-tasks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rde-tasks"
+path = "src/main.rs"
+
+[dependencies]
+iced.workspace = true
+libc.workspace = true
+mimalloc.workspace = true
+rde-core.workspace = true
+rde-platform.workspace = true
+rde-ui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

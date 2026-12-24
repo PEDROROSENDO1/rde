@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Tarefas
+Comment=Gerenciador de processos, desempenho, inicialização e serviços do RocketDesktop
+Exec=rde-tasks %U
+Icon=utilities-system-monitor
+StartupWMClass=rde-tasks
+Terminal=false
+Type=Application
+Categories=System;Monitor;Utility;Core;
+Keywords=tasks;monitor;processes;cpu;memory;services;processos;desempenho;servicos;rde;

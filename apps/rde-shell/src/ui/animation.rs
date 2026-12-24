@@ -115,6 +115,9 @@ pub struct UiAnimations {
     pub dock_reveal: Tween,
     pub calendar: Tween,
     pub dialog: Tween,
+    pub autoclick: Tween,
+    pub battery: Tween,
+    pub clipboard_history: Tween,
 }
 
 impl Default for UiAnimations {
@@ -128,6 +131,9 @@ impl Default for UiAnimations {
             dock_reveal: Tween::new(Duration::from_millis(220), Curve::Quint),
             calendar: Tween::new(Duration::from_millis(210), Curve::Cubic),
             dialog: Tween::new(Duration::from_millis(240), Curve::Cubic),
+            autoclick: Tween::new(Duration::from_millis(210), Curve::Cubic),
+            battery: Tween::new(Duration::from_millis(210), Curve::Cubic),
+            clipboard_history: Tween::new(Duration::from_millis(210), Curve::Cubic),
         }
     }
 }
@@ -142,6 +148,9 @@ pub enum Surface {
     DockMenu,
     Calendar,
     Dialog,
+    AutoClick,
+    Battery,
+    ClipboardHistory,
 }
 
 impl UiAnimations {
@@ -156,6 +165,9 @@ impl UiAnimations {
             Surface::DockMenu => &mut self.dock_menu,
             Surface::Calendar => &mut self.calendar,
             Surface::Dialog => &mut self.dialog,
+            Surface::AutoClick => &mut self.autoclick,
+            Surface::Battery => &mut self.battery,
+            Surface::ClipboardHistory => &mut self.clipboard_history,
         };
         tween.reset(0.0);
         tween.set_target(1.0, Instant::now());
@@ -170,7 +182,10 @@ impl UiAnimations {
         let d3 = self.dock_reveal.step(now);
         let e = self.calendar.step(now);
         let f = self.dialog.step(now);
-        a || b || c || d || d2 || d3 || e || f
+        let g = self.autoclick.step(now);
+        let h = self.battery.step(now);
+        let i = self.clipboard_history.step(now);
+        a || b || c || d || d2 || d3 || e || f || g || h || i
     }
 
     pub fn is_active(&self, now: Instant) -> bool {
@@ -182,6 +197,9 @@ impl UiAnimations {
             || self.dock_reveal.is_active(now)
             || self.calendar.is_active(now)
             || self.dialog.is_active(now)
+            || self.autoclick.is_active(now)
+            || self.battery.is_active(now)
+            || self.clipboard_history.is_active(now)
     }
 }
 

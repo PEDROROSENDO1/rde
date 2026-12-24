@@ -6,8 +6,12 @@
 //! recarrega sozinha quando algo muda por fora.
 
 use crate::config::{FilesConfig, ViewMode};
-use crate::fs::{self, ClipboardOp, EntryCategory, EntryInfo, Place, SortKey};
+use crate::fs::{
+    self, ClipboardOp, DateFilter, EntryCategory, EntryInfo, Filters, Place, PlaceKind, SizeFilter,
+    SortKey, TypeFilter,
+};
 use crate::ops::{OpEvent, OpQueue, OperationProgress};
+use crate::thumbs::{self, ThumbCache, ThumbCacheEntry, ThumbEvent, ThumbJob, ThumbQueue};
 use crate::view;
 use iced::futures::StreamExt as _;
 use iced::keyboard::key::Named;
@@ -17,6 +21,7 @@ use rde_core::{RdeConfig, ThemeTokens};
 use rde_platform::appimage::{self, InstalledAppImage};
 use rde_platform::archive::{self, ArchiveFormat};
 use rde_platform::storage::{self, DiskSnapshot, Filesystem, StorageError, VolumeInfo};
+use rde_platform::vdisk::{self, VirtualDisk};
 use rde_ui::RdeTheme;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -34,6 +39,12 @@ pub const SCROLL_ID: &str = "rde_files_scroll";
 pub const FORMAT_LABEL_INPUT_ID: &str = "rde_files_format_label";
 pub const ELEVATE_PASSWORD_INPUT_ID: &str = "rde_files_elevate_password";
 pub const COMPRESS_NAME_INPUT_ID: &str = "rde_files_compress_name";
+pub const VDISK_NAME_INPUT_ID: &str = "rde_files_vdisk_name";
+pub const VDISK_HOST_INPUT_ID: &str = "rde_files_vdisk_host";
+pub const VDISK_PORT_INPUT_ID: &str = "rde_files_vdisk_port";
+pub const VDISK_USER_INPUT_ID: &str = "rde_files_vdisk_user";
+pub const VDISK_REMOTE_INPUT_ID: &str = "rde_files_vdisk_remote";
+pub const VDISK_PASSWORD_INPUT_ID: &str = "rde_files_vdisk_password";
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
@@ -47,7 +58,7 @@ pub(crate) const GRID_PADDING_TOP: f32 = 4.0;
 pub(crate) const GRID_PADDING_X: f32 = 20.0;
 pub(crate) const GRID_MIN_CELL_WIDTH: f32 = 158.0;
 const SIDEBAR_WIDTH: f32 = 225.0;
-const CHROME_HEIGHT: f32 = 185.0;
+const CHROME_HEIGHT: f32 = 177.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusKind {
@@ -111,6 +122,33 @@ impl StatusMessage {
 pub enum Page {
     Files,
     Devices,
+}
+
+/// Popover aberto no cabeçalho (menu hambúrguer ou painel de filtros).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HeaderMenu {
+    #[default]
+    None,
+    Main,
+    Filter,
+}
+
+/// Campo do formulário de disco virtual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualDiskField {
+    Name,
+    Host,
+    Port,
+    User,
+    RemotePath,
+}
+
+/// Operação em andamento em um disco virtual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualDiskBusy {
+    Mounting,
+    Unmounting,
+    Removing,
 }
 
 /// Operação de dispositivo aguardando autenticação administrativa.
@@ -179,6 +217,25 @@ pub enum Dialog {
         level: u8,
         error: Option<String>,
     },
+    VirtualDisk {
+        editing: Option<u64>,
+        name: String,
+        host: String,
+        port: String,
+        user: String,
+        remote_path: String,
+        error: Option<String>,
+    },
+    VirtualDiskAuth {
+        target: VirtualDisk,
+        password: String,
+        error: Option<String>,
+        open_after: bool,
+    },
+    VirtualDiskRemove {
+        target: VirtualDisk,
+    },
+    Shortcuts,
 }
 
 impl fmt::Debug for Dialog {
@@ -233,6 +290,42 @@ impl fmt::Debug for Dialog {
                 .field("level", level)
                 .field("error", error)
                 .finish(),
+            Self::VirtualDisk {
+                editing,
+                name,
+                host,
+                port,
+                user,
+                remote_path,
+                error,
+            } => f
+                .debug_struct("VirtualDisk")
+                .field("editing", editing)
+                .field("name", name)
+                .field("host", host)
+                .field("port", port)
+                .field("user", user)
+                .field("remote_path", remote_path)
+                .field("error", error)
+                .finish(),
+            // Nunca imprime a senha em logs/debug.
+            Self::VirtualDiskAuth {
+                target,
+                error,
+                open_after,
+                ..
+            } => f
+                .debug_struct("VirtualDiskAuth")
+                .field("target", target)
+                .field("password", &"<redacted>")
+                .field("error", error)
+                .field("open_after", open_after)
+                .finish(),
+            Self::VirtualDiskRemove { target } => f
+                .debug_struct("VirtualDiskRemove")
+                .field("target", target)
+                .finish(),
+            Self::Shortcuts => f.write_str("Shortcuts"),
         }
     }
 }
@@ -259,8 +352,35 @@ pub enum Message {
     LocationCancel,
     SearchInput(String),
     SearchClear,
+    SearchToggle,
+    MainMenuToggle,
+    FilterMenuToggle,
+    HeaderMenuClose,
+    SetTypeFilter(TypeFilter),
+    SetDateFilter(DateFilter),
+    SetSizeFilter(SizeFilter),
+    ClearFilters,
 
     EntryClicked(PathBuf),
+    /// Botão esquerdo pressionado sobre um item: candidato a arrasto.
+    EntryPressStart(PathBuf),
+    /// Ponteiro se moveu durante um possível arrasto.
+    PointerMoved(Point),
+    /// O ponteiro está sobre uma pasta/local que aceita drop.
+    DragTargetHover(PathBuf),
+    /// O ponteiro saiu de uma pasta/local de drop.
+    DragTargetLeave(PathBuf),
+    /// Soltou o botão: conclui ou cancela o arrasto.
+    DragEnd,
+    /// Clique esquerdo em área vazia: inicia a seleção por retângulo.
+    MarqueeStart(Point),
+    /// Ponteiro se moveu durante a seleção por retângulo (coordenadas locais
+    /// ao viewport da lista/grade).
+    MarqueeMove(Point),
+    /// Soltou o botão: encerra a seleção por retângulo.
+    MarqueeEnd,
+    /// Arquivo(s) soltos de outro aplicativo (quando o backend suporta).
+    FileDropped(PathBuf),
     ContextMenuOpen {
         path: Option<PathBuf>,
         position: Point,
@@ -280,7 +400,11 @@ pub enum Message {
         viewport_height: f32,
         viewport_width: f32,
     },
-    WindowResized(Size),
+    /// Ações da barra de título CSD (arrastar, minimizar, maximizar, fechar).
+    HeaderBar(rde_ui::HeaderBarAction),
+    WindowResolved(Option<window::Id>),
+    WindowResized(window::Id, Size),
+    WindowFocused(window::Id, bool),
 
     SetViewMode(ViewMode),
     ToggleHidden,
@@ -296,6 +420,7 @@ pub enum Message {
     CopySelection,
     CutSelection,
     Paste,
+    ShortcutsOpen,
 
     FolderCreated(Result<PathBuf, String>),
     Renamed {
@@ -306,6 +431,7 @@ pub enum Message {
         result: Result<(), String>,
     },
     Operation(OpEvent),
+    Thumb(ThumbEvent),
     ConfigSaved(Result<(), String>),
     DismissStatus,
 
@@ -336,6 +462,32 @@ pub enum Message {
         result: Result<(), StorageError>,
     },
 
+    VirtualDiskAddStart,
+    VirtualDiskEditStart(u64),
+    VirtualDiskInput {
+        field: VirtualDiskField,
+        value: String,
+    },
+    VirtualDiskOpen(u64),
+    VirtualDiskMount(u64),
+    VirtualDiskUnmount(u64),
+    VirtualDiskRemoveStart(u64),
+    VirtualDiskPasswordInput(String),
+    VirtualDiskMountResult {
+        target: VirtualDisk,
+        open_after: bool,
+        used_password: bool,
+        result: Result<PathBuf, vdisk::VirtualDiskError>,
+    },
+    VirtualDiskUnmountResult {
+        target: VirtualDisk,
+        result: Result<(), vdisk::VirtualDiskError>,
+    },
+    VirtualDiskRemoved {
+        target: VirtualDisk,
+        result: Result<(), vdisk::VirtualDiskError>,
+    },
+
     AppImageRun(PathBuf),
     AppImageLaunched {
         path: PathBuf,
@@ -363,6 +515,69 @@ pub enum Message {
         level: u8,
         result: Result<(), String>,
     },
+}
+
+/// Mensagens que chegam sem representar uma ação do usuário fora do menu
+/// aberto: eventos de ponteiro/scroll, resultados de tasks/watchers e
+/// miniaturas. Elas nunca devem fechar o menu de contexto/popover.
+fn message_is_passive(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::PointerMoved(_)
+            | Message::DragEnd
+            | Message::DragTargetHover(_)
+            | Message::DragTargetLeave(_)
+            | Message::MarqueeMove(_)
+            | Message::Scrolled { .. }
+            | Message::ModifiersChanged(_)
+            | Message::KeyPressed { .. }
+            | Message::WindowResolved(_)
+            | Message::WindowResized(..)
+            | Message::WindowFocused(..)
+            | Message::AppearanceChanged
+            | Message::DirectoryChanged
+            | Message::Loaded { .. }
+            | Message::Noop
+            | Message::Thumb(_)
+            | Message::Operation(_)
+            | Message::ConfigSaved(_)
+            | Message::DevicesChanged
+            | Message::DevicesLoaded { .. }
+            | Message::FolderCreated(_)
+            | Message::Renamed { .. }
+            | Message::Deleted { .. }
+            | Message::DeviceMountResult { .. }
+            | Message::DeviceUnmountResult { .. }
+            | Message::DeviceFormatResult { .. }
+            | Message::VirtualDiskMountResult { .. }
+            | Message::VirtualDiskUnmountResult { .. }
+            | Message::VirtualDiskRemoved { .. }
+            | Message::AppImageLaunched { .. }
+            | Message::AppImageInstalled { .. }
+            | Message::ArchiveExtracted { .. }
+            | Message::ArchiveCompressed { .. }
+    )
+}
+
+/// Arrasto interno de arquivos (para pasta na lista ou local na barra lateral).
+#[derive(Debug, Clone)]
+pub struct FileDrag {
+    pub paths: Vec<PathBuf>,
+    pub start: Option<Point>,
+    pub active: bool,
+    pub hover: Option<PathBuf>,
+    /// O clique de soltar já foi entregue enquanto o arrasto ainda estava
+    /// ativo; nesse caso não é preciso suprimir o próximo clique.
+    click_consumed: bool,
+}
+
+/// Seleção por retângulo em andamento. As coordenadas são locais ao viewport
+/// rolável do conteúdo (o mesmo espaço da view).
+#[derive(Debug, Clone)]
+pub struct MarqueeDrag {
+    pub start: Point,
+    pub current: Point,
+    base: HashSet<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -398,16 +613,33 @@ pub struct FilesApp {
     cursor: Option<PathBuf>,
     last_click: Option<(PathBuf, Instant)>,
     modifiers: Modifiers,
+    window: Option<window::Id>,
+    pub window_focused: bool,
     window_size: Size,
     scroll_offset_y: f32,
     scroll_viewport_height: f32,
     scroll_viewport_width: f32,
     pub clipboard: Option<ClipboardOp>,
+    /// Arrasto interno em andamento (arquivo → pasta/local).
+    pub drag: Option<FileDrag>,
+    /// Seleção por retângulo (arrastar o fundo azul) em andamento.
+    marquee: Option<MarqueeDrag>,
+    /// Última posição conhecida do ponteiro (coordenadas da janela).
+    pointer: Option<Point>,
+    /// Ignora o clique gerado no fim de um arrasto real.
+    suppress_click: bool,
     pub query: String,
+    pub search_active: bool,
+    pub header_menu: HeaderMenu,
+    pub filters: Filters,
     pub location_edit: Option<String>,
     pub dialog: Option<Dialog>,
     pub context_menu: Option<ContextMenu>,
     pub status: Option<StatusMessage>,
+    pub(crate) thumbnails: ThumbCache,
+    thumb_queue: ThumbQueue,
+    thumb_epoch: u64,
+    thumb_window: Option<(usize, usize, u64)>,
     pub user_places: Vec<Place>,
     pub system_places: Vec<Place>,
     pub page: Page,
@@ -418,6 +650,12 @@ pub struct FilesApp {
     pub available_filesystems: Vec<Filesystem>,
     pub device_busy: Option<PathBuf>,
     pub device_op: Option<DeviceOpKind>,
+    /// Discos virtuais atualmente montados (`id -> ponto de montagem`).
+    pub vdisk_mounts: HashMap<u64, PathBuf>,
+    /// Operações em andamento por disco virtual.
+    pub vdisk_busy: HashMap<u64, VirtualDiskBusy>,
+    /// Último erro associado a cada disco virtual (exibido no cartão).
+    pub vdisk_errors: HashMap<u64, String>,
     pub appimage_busy: Option<PathBuf>,
     pub archive_busy: Option<PathBuf>,
     /// Operação de arquivos (criar/renomear/excluir/colar) em andamento;
@@ -452,8 +690,12 @@ impl FilesApp {
         let user_places = fs::user_places();
         let system_places = fs::system_places();
         let available_filesystems = storage::available_filesystems();
+        vdisk::cleanup_stale_askpass();
+        let vdisk_mounts = vdisk::mounted_map(&config.virtual_disks);
         let (op_queue, op_rx) = OpQueue::start();
         let _ = OP_EVENT_RX.set(Mutex::new(Some(op_rx)));
+        let (thumb_queue, thumb_rx) = ThumbQueue::start();
+        let _ = THUMB_EVENT_RX.set(Mutex::new(Some(thumb_rx)));
 
         let mut app = Self {
             theme,
@@ -468,6 +710,9 @@ impl FilesApp {
             available_filesystems,
             device_busy: None,
             device_op: None,
+            vdisk_mounts,
+            vdisk_busy: HashMap::new(),
+            vdisk_errors: HashMap::new(),
             appimage_busy: None,
             archive_busy: None,
             fs_busy: false,
@@ -494,18 +739,35 @@ impl FilesApp {
             cursor,
             last_click: None,
             modifiers: Modifiers::default(),
+            window: None,
+            window_focused: true,
             window_size: Size::new(1120.0, 720.0),
             scroll_offset_y: 0.0,
             scroll_viewport_height: 0.0,
             scroll_viewport_width: 0.0,
             clipboard: None,
+            drag: None,
+            marquee: None,
+            pointer: None,
+            suppress_click: false,
             query: String::new(),
+            search_active: false,
+            header_menu: HeaderMenu::None,
+            filters: Filters::default(),
             location_edit: None,
             dialog: None,
             context_menu: None,
             status: None,
+            thumbnails: ThumbCache::default(),
+            thumb_queue,
+            thumb_epoch: 0,
+            thumb_window: None,
         };
-        let task = Task::batch([app.reload(), app.load_devices()]);
+        let task = Task::batch([
+            app.reload(),
+            app.load_devices(),
+            window::oldest().map(Message::WindowResolved),
+        ]);
         (app, task)
     }
 
@@ -539,7 +801,13 @@ impl FilesApp {
             Subscription::run_with(DirWatchKey(self.current_dir.clone()), watch_directory)
                 .map(|()| Message::DirectoryChanged);
         let appearance = Subscription::run(watch_appearance).map(|()| Message::AppearanceChanged);
-        let events = iced::event::listen_with(|event, status, _window| match event {
+        let events = iced::event::listen_with(|event, status, window_id| match event {
+            iced::Event::Window(window::Event::Focused) => {
+                Some(Message::WindowFocused(window_id, true))
+            }
+            iced::Event::Window(window::Event::Unfocused) => {
+                Some(Message::WindowFocused(window_id, false))
+            }
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key,
                 modifiers,
@@ -563,29 +831,86 @@ impl FilesApp {
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
                 Some(Message::ModifiersChanged(modifiers))
             }
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                Some(Message::PointerMoved(position))
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                Some(Message::DragEnd)
+            }
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(path))
+            }
             _ => None,
         });
-        let resize = window::resize_events().map(|(_window, size)| Message::WindowResized(size));
+        let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         let devices = Subscription::run(watch_devices).map(|()| Message::DevicesChanged);
         let operations = Subscription::run(operation_events).map(Message::Operation);
+        let thumbnails = Subscription::run(thumbnail_events).map(Message::Thumb);
 
-        Subscription::batch([directory, appearance, events, resize, devices, operations])
+        Subscription::batch([
+            directory, appearance, events, resize, devices, operations, thumbnails,
+        ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        // Qualquer ação fora do próprio menu (ou teclado, que trata Esc e
-        // atalhos em `handle_key`) fecha o menu de contexto.
-        if !matches!(
-            message,
-            Message::ContextMenuOpen { .. }
-                | Message::ContextMenuClose
-                | Message::Noop
-                | Message::KeyPressed { .. }
-                | Message::ModifiersChanged(_)
-        ) {
+        // Mensagens passivas (movimento do ponteiro, fim do clique esquerdo
+        // que abriu o menu, scroll, miniaturas, progresso, watchers etc.) não
+        // podem fechar um menu recém-aberto. O fechamento por clique fora é
+        // feito pelo overlay; ações explícitas e `Esc` fecham normalmente.
+        let passive = message_is_passive(&message);
+        if !passive
+            && !matches!(
+                message,
+                Message::ContextMenuOpen { .. }
+                    | Message::ContextMenuClose
+                    | Message::Noop
+                    | Message::KeyPressed { .. }
+            )
+        {
             self.context_menu = None;
         }
+        if !passive
+            && !matches!(
+                message,
+                Message::MainMenuToggle
+                    | Message::FilterMenuToggle
+                    | Message::HeaderMenuClose
+                    | Message::SetTypeFilter(_)
+                    | Message::SetDateFilter(_)
+                    | Message::SetSizeFilter(_)
+                    | Message::ClearFilters
+                    | Message::Noop
+                    | Message::KeyPressed { .. }
+            )
+        {
+            self.header_menu = HeaderMenu::None;
+        }
         match message {
+            Message::HeaderBar(action) => {
+                let Some(window_id) = self.window else {
+                    return Task::none();
+                };
+                return action.task(window_id);
+            }
+            Message::WindowResolved(id) => {
+                if let Some(id) = id {
+                    self.window = Some(id);
+                }
+            }
+            Message::WindowFocused(id, focused) => {
+                self.window = Some(id);
+                self.window_focused = focused;
+            }
+            Message::WindowResized(id, size) => {
+                self.window = Some(id);
+                self.window_size = size;
+                // Métricas do scrollable podem ter mudado sem evento de
+                // rolagem; voltamos às estimativas até o próximo on_scroll.
+                self.scroll_viewport_height = 0.0;
+                self.scroll_viewport_width = 0.0;
+                self.thumb_window = None;
+                self.refresh_thumbnail_requests();
+            }
             Message::Navigate(path) => {
                 self.status = None;
                 return self.navigate(path, true, None);
@@ -606,6 +931,7 @@ impl FilesApp {
                 self.status = None;
                 if self.page == Page::Devices {
                     self.available_filesystems = storage::available_filesystems();
+                    self.refresh_virtual_disks();
                     return Task::batch([self.load_devices(), unfocus_all()]);
                 }
                 return Task::batch([self.reload(), unfocus_all()]);
@@ -649,6 +975,7 @@ impl FilesApp {
                             followups.push(self.reload());
                             return Task::batch(followups);
                         }
+                        self.refresh_thumbnail_requests();
                         if self.pending_scroll {
                             self.pending_scroll = false;
                             followups.push(self.scroll_to_selection());
@@ -682,6 +1009,7 @@ impl FilesApp {
             }
 
             Message::LocationEditStart => {
+                self.search_active = false;
                 self.location_edit = Some(self.current_dir.display().to_string());
                 self.status = None;
                 return focus_input(LOCATION_INPUT_ID);
@@ -717,6 +1045,7 @@ impl FilesApp {
             }
             Message::SearchInput(value) => {
                 self.query = value;
+                self.search_active = true;
                 self.status = None;
                 self.rebuild_visible();
                 self.retain_visible_selection();
@@ -729,10 +1058,231 @@ impl FilesApp {
                 self.retain_visible_selection();
                 return self.reset_scroll();
             }
+            Message::SearchToggle => {
+                self.status = None;
+                if self.search_active {
+                    self.search_active = false;
+                    self.query.clear();
+                    self.rebuild_visible();
+                    self.retain_visible_selection();
+                    return Task::batch([self.reset_scroll(), unfocus_all()]);
+                }
+                self.location_edit = None;
+                self.search_active = true;
+                return focus_input(SEARCH_INPUT_ID);
+            }
+            Message::MainMenuToggle => {
+                self.header_menu = match self.header_menu {
+                    HeaderMenu::Main => HeaderMenu::None,
+                    _ => HeaderMenu::Main,
+                };
+                self.status = None;
+                return unfocus_all();
+            }
+            Message::FilterMenuToggle => {
+                self.header_menu = match self.header_menu {
+                    HeaderMenu::Filter => HeaderMenu::None,
+                    _ => HeaderMenu::Filter,
+                };
+                self.status = None;
+                return unfocus_all();
+            }
+            Message::HeaderMenuClose => {
+                self.header_menu = HeaderMenu::None;
+            }
+            Message::SetTypeFilter(kind) => {
+                self.filters.kind = kind;
+                self.status = None;
+                return self.apply_filters();
+            }
+            Message::SetDateFilter(date) => {
+                self.filters.date = date;
+                self.status = None;
+                return self.apply_filters();
+            }
+            Message::SetSizeFilter(size) => {
+                self.filters.size = size;
+                self.status = None;
+                return self.apply_filters();
+            }
+            Message::ClearFilters => {
+                self.filters.clear();
+                self.status = None;
+                return self.apply_filters();
+            }
 
             Message::EntryClicked(path) => {
+                if let Some(drag) = &mut self.drag
+                    && drag.active
+                {
+                    // O clique de soltar chegou antes de `DragEnd`: marca como
+                    // consumido para não suprimir o próximo clique legítimo.
+                    drag.click_consumed = true;
+                    return Task::none();
+                }
+                if self.suppress_click {
+                    self.suppress_click = false;
+                    return Task::none();
+                }
+                if self.marquee.is_some() {
+                    return Task::none();
+                }
                 self.status = None;
                 return Task::batch([self.click_entry(path), unfocus_all()]);
+            }
+            Message::EntryPressStart(path) => {
+                if self.page != Page::Files || self.dialog.is_some() || self.location_edit.is_some()
+                {
+                    return Task::none();
+                }
+                self.suppress_click = false;
+                let paths = if self.selection.contains(&path) && self.selection.len() > 1 {
+                    fs::prune_nested(self.selection.iter().cloned())
+                } else {
+                    vec![path.clone()]
+                };
+                self.drag = Some(FileDrag {
+                    paths,
+                    start: self.pointer,
+                    active: false,
+                    hover: None,
+                    click_consumed: false,
+                });
+                return unfocus_all();
+            }
+            Message::PointerMoved(position) => {
+                self.pointer = Some(position);
+                let mut activated_paths = None;
+                if let Some(drag) = &mut self.drag {
+                    if !drag.active {
+                        match drag.start {
+                            None => drag.start = Some(position),
+                            Some(start) => {
+                                let delta = position - start;
+                                if delta.x.abs().max(delta.y.abs()) > 6.0 {
+                                    drag.active = true;
+                                    activated_paths = Some(drag.paths.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(paths) = activated_paths {
+                    // Destaca visualmente a seleção que está sendo arrastada.
+                    self.selection = paths.iter().cloned().collect();
+                    self.anchor = paths.first().cloned();
+                    self.cursor = paths.first().cloned();
+                    self.last_click = None;
+                }
+            }
+            Message::DragTargetHover(path) => {
+                if let Some(drag) = &mut self.drag
+                    && (path.is_dir()
+                        || self
+                            .user_places
+                            .iter()
+                            .any(|place| place.kind == PlaceKind::Trash && place.path == path))
+                    && !drag
+                        .paths
+                        .iter()
+                        .any(|source| path == *source || path.starts_with(source))
+                {
+                    // Guarda o alvo mesmo antes do limite de ativação: o
+                    // evento `CursorMoved` do widget chega antes do
+                    // `PointerMoved` da subscription e ambos podem ocorrer no
+                    // mesmo instante.
+                    drag.hover = Some(path);
+                }
+            }
+            Message::DragTargetLeave(path) => {
+                if let Some(drag) = &mut self.drag
+                    && drag.hover.as_deref() == Some(path.as_path())
+                {
+                    drag.hover = None;
+                }
+            }
+            Message::DragEnd => {
+                if let Some(drag) = self.drag.take() {
+                    if drag.active {
+                        self.suppress_click = !drag.click_consumed;
+                        if let Some(target) = drag.hover {
+                            return self.drop_paths_into(drag.paths, target);
+                        }
+                    }
+                }
+            }
+            Message::MarqueeStart(position) => {
+                if self.page != Page::Files || self.dialog.is_some() || self.location_edit.is_some()
+                {
+                    return unfocus_all();
+                }
+                let additive =
+                    self.modifiers.control() || self.modifiers.logo() || self.modifiers.shift();
+                let base = if additive {
+                    self.selection.clone()
+                } else {
+                    self.selection.clear();
+                    self.anchor = None;
+                    self.cursor = None;
+                    HashSet::new()
+                };
+                self.drag = None;
+                self.suppress_click = false;
+                self.last_click = None;
+                self.status = None;
+                self.marquee = Some(MarqueeDrag {
+                    start: position,
+                    current: position,
+                    base,
+                });
+                return unfocus_all();
+            }
+            Message::MarqueeMove(position) => {
+                let Some((start, base)) = self
+                    .marquee
+                    .as_ref()
+                    .map(|marquee| (marquee.start, marquee.base.clone()))
+                else {
+                    return Task::none();
+                };
+                if let Some(marquee) = &mut self.marquee {
+                    marquee.current = position;
+                }
+                let hits = self.marquee_hits(start, position);
+                let mut selection = base;
+                selection.extend(hits);
+                let first_selected = self
+                    .visible
+                    .iter()
+                    .filter_map(|&index| self.entries.get(index))
+                    .find(|entry| selection.contains(&entry.path))
+                    .map(|entry| entry.path.clone());
+                self.selection = selection;
+                if self
+                    .cursor
+                    .as_ref()
+                    .is_none_or(|path| !self.selection.contains(path))
+                {
+                    self.cursor = first_selected.clone();
+                }
+                if self
+                    .anchor
+                    .as_ref()
+                    .is_none_or(|path| !self.selection.contains(path))
+                {
+                    self.anchor = first_selected;
+                }
+            }
+            Message::MarqueeEnd => {
+                self.marquee = None;
+            }
+            Message::FileDropped(path) => {
+                if self.page != Page::Files || self.dialog.is_some() || self.location_edit.is_some()
+                {
+                    return Task::none();
+                }
+                let dest = self.current_dir.clone();
+                return self.enqueue_file_op(vec![path], dest, false);
             }
             Message::ContextMenuOpen { path, position } => {
                 self.status = None;
@@ -784,20 +1334,10 @@ impl FilesApp {
                 self.scroll_offset_y = offset_y;
                 self.scroll_viewport_height = viewport_height;
                 self.scroll_viewport_width = viewport_width;
+                self.refresh_thumbnail_requests();
             }
-            Message::WindowResized(size) => {
-                self.window_size = size;
-                // Métricas do scrollable podem ter mudado sem evento de
-                // rolagem; voltamos às estimativas até o próximo on_scroll.
-                self.scroll_viewport_height = 0.0;
-                self.scroll_viewport_width = 0.0;
-            }
-
             Message::SetViewMode(mode) => {
-                if self.config.view_mode != mode {
-                    self.config.view_mode = mode;
-                    return Task::batch([self.save_config(), self.reset_scroll(), unfocus_all()]);
-                }
+                return self.set_view_mode(mode);
             }
             Message::ToggleHidden => {
                 let task = self.toggle_hidden();
@@ -811,7 +1351,8 @@ impl FilesApp {
                     self.config.sort_ascending = true;
                 }
                 self.rebuild_sorted();
-                return Task::batch([self.save_config(), self.reset_scroll(), unfocus_all()]);
+                let reset = self.reset_scroll();
+                return Task::batch([self.save_config(), reset, unfocus_all()]);
             }
 
             Message::NewFolderStart => {
@@ -845,16 +1386,60 @@ impl FilesApp {
                             *name = value;
                             *error = None;
                         }
-                        Dialog::Delete { .. } => {}
+                        Dialog::VirtualDisk { error, .. } => {
+                            *error = None;
+                        }
+                        Dialog::Delete { .. }
+                        | Dialog::VirtualDiskAuth { .. }
+                        | Dialog::VirtualDiskRemove { .. }
+                        | Dialog::Shortcuts => {}
                     }
+                }
+            }
+            Message::VirtualDiskInput { field, value } => {
+                if let Some(Dialog::VirtualDisk {
+                    name,
+                    host,
+                    port,
+                    user,
+                    remote_path,
+                    error,
+                    ..
+                }) = &mut self.dialog
+                {
+                    match field {
+                        VirtualDiskField::Name => *name = value,
+                        VirtualDiskField::Host => *host = value,
+                        VirtualDiskField::Port => {
+                            // Mantém só dígitos no campo de porta.
+                            *port = value.chars().filter(char::is_ascii_digit).take(5).collect();
+                        }
+                        VirtualDiskField::User => *user = value,
+                        VirtualDiskField::RemotePath => *remote_path = value,
+                    }
+                    *error = None;
+                }
+            }
+            Message::VirtualDiskPasswordInput(value) => {
+                if let Some(Dialog::VirtualDiskAuth {
+                    password, error, ..
+                }) = &mut self.dialog
+                {
+                    password.zeroize();
+                    *password = value;
+                    *error = None;
                 }
             }
             Message::DialogSubmit => {
                 return self.submit_dialog();
             }
             Message::DialogCancel => {
-                if let Some(Dialog::Elevate { mut password, .. }) = self.dialog.take() {
-                    password.zeroize();
+                if let Some(dialog) = self.dialog.take() {
+                    match dialog {
+                        Dialog::Elevate { mut password, .. } => password.zeroize(),
+                        Dialog::VirtualDiskAuth { mut password, .. } => password.zeroize(),
+                        _ => {}
+                    }
                 }
                 self.status = None;
             }
@@ -867,6 +1452,9 @@ impl FilesApp {
             }
             Message::Paste => {
                 return Task::batch([self.paste_clipboard(), unfocus_all()]);
+            }
+            Message::ShortcutsOpen => {
+                return self.open_shortcuts_dialog();
             }
 
             Message::FolderCreated(result) => {
@@ -1016,6 +1604,9 @@ impl FilesApp {
                     return self.reload();
                 }
             },
+            Message::Thumb(event) => {
+                self.handle_thumb_event(event);
+            }
             Message::ConfigSaved(result) => {
                 if let Err(err) = result {
                     tracing::warn!(%err, "não foi possível salvar as preferências");
@@ -1039,6 +1630,7 @@ impl FilesApp {
             Message::DevicesRefresh => {
                 self.status = None;
                 self.available_filesystems = storage::available_filesystems();
+                self.refresh_virtual_disks();
                 return Task::batch([self.load_devices(), unfocus_all()]);
             }
             Message::DevicesChanged => {
@@ -1054,6 +1646,7 @@ impl FilesApp {
                         self.devices = snapshot;
                         self.devices_error = None;
                         self.available_filesystems = storage::available_filesystems();
+                        self.refresh_virtual_disks();
                     }
                     Err(err) => {
                         self.devices_error = Some(err);
@@ -1215,6 +1808,132 @@ impl FilesApp {
                             self.load_devices(),
                             focus_input(FORMAT_LABEL_INPUT_ID),
                         ]);
+                    }
+                }
+            }
+
+            Message::VirtualDiskAddStart => {
+                return self.open_virtual_disk_add_dialog();
+            }
+            Message::VirtualDiskEditStart(id) => {
+                return self.open_virtual_disk_edit_dialog(id);
+            }
+            Message::VirtualDiskOpen(id) => {
+                return self.open_virtual_disk(id);
+            }
+            Message::VirtualDiskMount(id) => {
+                let Some(disk) = self.virtual_disk(id) else {
+                    self.status = Some(StatusMessage::error(
+                        "O disco virtual não está mais configurado.",
+                    ));
+                    return Task::none();
+                };
+                return self.start_virtual_mount(disk, None, false);
+            }
+            Message::VirtualDiskUnmount(id) => {
+                let Some(disk) = self.virtual_disk(id) else {
+                    self.status = Some(StatusMessage::error(
+                        "O disco virtual não está mais configurado.",
+                    ));
+                    return Task::none();
+                };
+                return self.start_virtual_unmount(disk);
+            }
+            Message::VirtualDiskRemoveStart(id) => {
+                return self.open_virtual_disk_remove_dialog(id);
+            }
+            Message::VirtualDiskMountResult {
+                target,
+                open_after,
+                used_password,
+                result,
+            } => {
+                if self.vdisk_busy.get(&target.id) == Some(&VirtualDiskBusy::Mounting) {
+                    self.vdisk_busy.remove(&target.id);
+                }
+                match result {
+                    Ok(mountpoint) => {
+                        self.vdisk_mounts.insert(target.id, mountpoint.clone());
+                        self.vdisk_errors.remove(&target.id);
+                        self.status = Some(StatusMessage::success(format!(
+                            "“{}” conectado.",
+                            target.display_name()
+                        )));
+                        if open_after {
+                            return self.navigate(mountpoint, true, None);
+                        }
+                    }
+                    Err(err) if err.needs_auth => {
+                        self.status = None;
+                        let error = used_password.then_some(err.message);
+                        self.dialog = Some(Dialog::VirtualDiskAuth {
+                            target,
+                            password: String::new(),
+                            error,
+                            open_after,
+                        });
+                        return focus_input(VDISK_PASSWORD_INPUT_ID);
+                    }
+                    Err(err) => {
+                        self.vdisk_errors.insert(target.id, err.message.clone());
+                        self.status = Some(StatusMessage::error(err.message));
+                    }
+                }
+            }
+            Message::VirtualDiskUnmountResult { target, result } => {
+                if self.vdisk_busy.get(&target.id) == Some(&VirtualDiskBusy::Unmounting) {
+                    self.vdisk_busy.remove(&target.id);
+                }
+                match result {
+                    Ok(()) => {
+                        let mountpoint = self.vdisk_mounts.remove(&target.id);
+                        self.vdisk_errors.remove(&target.id);
+                        self.status = Some(StatusMessage::success(format!(
+                            "“{}” desconectado.",
+                            target.display_name()
+                        )));
+                        if mountpoint
+                            .as_deref()
+                            .is_some_and(|mount| self.current_dir.starts_with(mount))
+                        {
+                            self.reset_files_to_home();
+                            return self.reload();
+                        }
+                    }
+                    Err(err) => {
+                        self.vdisk_errors.insert(target.id, err.message.clone());
+                        self.status = Some(StatusMessage::error(err.message));
+                    }
+                }
+            }
+            Message::VirtualDiskRemoved { target, result } => {
+                if self.vdisk_busy.get(&target.id) == Some(&VirtualDiskBusy::Removing) {
+                    self.vdisk_busy.remove(&target.id);
+                }
+                match result {
+                    Ok(()) => {
+                        let mountpoint = self.vdisk_mounts.remove(&target.id);
+                        self.vdisk_errors.remove(&target.id);
+                        self.config
+                            .virtual_disks
+                            .retain(|disk| disk.id != target.id);
+                        self.status = Some(StatusMessage::success(format!(
+                            "Disco virtual “{}” removido.",
+                            target.display_name()
+                        )));
+                        let save = self.save_config();
+                        if mountpoint
+                            .as_deref()
+                            .is_some_and(|mount| self.current_dir.starts_with(mount))
+                        {
+                            self.reset_files_to_home();
+                            return Task::batch([save, self.reload()]);
+                        }
+                        return save;
+                    }
+                    Err(err) => {
+                        self.vdisk_errors.insert(target.id, err.message.clone());
+                        self.status = Some(StatusMessage::error(err.message));
                     }
                 }
             }
@@ -1477,8 +2196,11 @@ impl FilesApp {
 
     fn open_devices(&mut self) -> Task<Message> {
         self.page = Page::Devices;
+        self.drag = None;
+        self.marquee = None;
         self.status = None;
         self.available_filesystems = storage::available_filesystems();
+        self.refresh_virtual_disks();
         Task::batch([self.load_devices(), unfocus_all()])
     }
 
@@ -1656,6 +2378,170 @@ impl FilesApp {
         )
     }
 
+    fn refresh_virtual_disks(&mut self) {
+        self.vdisk_mounts = vdisk::mounted_map(&self.config.virtual_disks);
+    }
+
+    fn virtual_disk(&self, id: u64) -> Option<VirtualDisk> {
+        self.config
+            .virtual_disks
+            .iter()
+            .find(|disk| disk.id == id)
+            .cloned()
+    }
+
+    fn open_virtual_disk_add_dialog(&mut self) -> Task<Message> {
+        if self.dialog.is_some() || self.location_edit.is_some() {
+            return Task::none();
+        }
+        self.status = None;
+        self.dialog = Some(Dialog::VirtualDisk {
+            editing: None,
+            name: String::new(),
+            host: String::new(),
+            port: "22".to_string(),
+            user: std::env::var("USER").unwrap_or_default(),
+            remote_path: String::new(),
+            error: None,
+        });
+        focus_input(VDISK_HOST_INPUT_ID)
+    }
+
+    fn open_virtual_disk_edit_dialog(&mut self, id: u64) -> Task<Message> {
+        if self.dialog.is_some() || self.location_edit.is_some() {
+            return Task::none();
+        }
+        let Some(disk) = self.virtual_disk(id) else {
+            return Task::none();
+        };
+        if self.vdisk_busy.contains_key(&id) {
+            return Task::none();
+        }
+        if self.vdisk_mounts.contains_key(&id) {
+            self.status = Some(StatusMessage::info(
+                "Desconecte o disco virtual antes de editar a conexão.",
+            ));
+            return Task::none();
+        }
+        self.status = None;
+        let port = disk.effective_port().to_string();
+        self.dialog = Some(Dialog::VirtualDisk {
+            editing: Some(id),
+            name: disk.name,
+            host: disk.host,
+            port,
+            user: disk.user,
+            remote_path: disk.remote_path,
+            error: None,
+        });
+        focus_input(VDISK_HOST_INPUT_ID)
+    }
+
+    fn open_virtual_disk_remove_dialog(&mut self, id: u64) -> Task<Message> {
+        if self.dialog.is_some() || self.location_edit.is_some() {
+            return Task::none();
+        }
+        let Some(target) = self.virtual_disk(id) else {
+            return Task::none();
+        };
+        if self.vdisk_busy.contains_key(&id) {
+            return Task::none();
+        }
+        self.status = None;
+        self.dialog = Some(Dialog::VirtualDiskRemove { target });
+        unfocus_all()
+    }
+
+    /// Clique na barra lateral: se já estiver montado, abre; caso contrário
+    /// conecta automaticamente (pedindo senha só se o servidor exigir) e, ao
+    /// concluir, navega até a pasta remota.
+    fn open_virtual_disk(&mut self, id: u64) -> Task<Message> {
+        let Some(disk) = self.virtual_disk(id) else {
+            self.status = Some(StatusMessage::error(
+                "O disco virtual não está mais configurado.",
+            ));
+            return Task::none();
+        };
+        if self.vdisk_busy.contains_key(&id) {
+            return Task::none();
+        }
+        if let Some(mountpoint) = self.vdisk_mounts.get(&id).cloned() {
+            self.status = None;
+            return self.navigate(mountpoint, true, None);
+        }
+        self.start_virtual_mount(disk, None, true)
+    }
+
+    fn start_virtual_mount(
+        &mut self,
+        disk: VirtualDisk,
+        password: Option<String>,
+        open_after: bool,
+    ) -> Task<Message> {
+        if self.vdisk_busy.contains_key(&disk.id) {
+            return Task::none();
+        }
+        let id = disk.id;
+        self.vdisk_busy.insert(id, VirtualDiskBusy::Mounting);
+        self.vdisk_errors.remove(&id);
+        self.status = Some(StatusMessage::info(format!(
+            "Conectando a “{}”…",
+            disk.display_name()
+        )));
+        let target = disk.clone();
+        let used_password = password.is_some();
+        Task::perform(
+            async move {
+                let mut password = password;
+                let result = vdisk::mount(&disk, password.as_deref());
+                if let Some(password) = password.as_mut() {
+                    password.zeroize();
+                }
+                result
+            },
+            move |result| Message::VirtualDiskMountResult {
+                target,
+                open_after,
+                used_password,
+                result,
+            },
+        )
+    }
+
+    fn start_virtual_unmount(&mut self, disk: VirtualDisk) -> Task<Message> {
+        if self.vdisk_busy.contains_key(&disk.id) {
+            return Task::none();
+        }
+        let id = disk.id;
+        self.vdisk_busy.insert(id, VirtualDiskBusy::Unmounting);
+        self.vdisk_errors.remove(&id);
+        self.status = Some(StatusMessage::info(format!(
+            "Desconectando “{}”…",
+            disk.display_name()
+        )));
+        let target = disk;
+        Task::perform(async move { vdisk::unmount(id) }, move |result| {
+            Message::VirtualDiskUnmountResult { target, result }
+        })
+    }
+
+    fn start_virtual_remove(&mut self, disk: VirtualDisk) -> Task<Message> {
+        if self.vdisk_busy.contains_key(&disk.id) {
+            return Task::none();
+        }
+        let id = disk.id;
+        self.vdisk_busy.insert(id, VirtualDiskBusy::Removing);
+        self.vdisk_errors.remove(&id);
+        self.status = Some(StatusMessage::info(format!(
+            "Desconectando e removendo “{}”…",
+            disk.display_name()
+        )));
+        let target = disk;
+        Task::perform(async move { vdisk::unmount(id) }, move |result| {
+            Message::VirtualDiskRemoved { target, result }
+        })
+    }
+
     /// Volta o estado de arquivos para a pasta inicial sem mudar de página.
     fn reset_files_to_home(&mut self) {
         let home = fs::default_dir();
@@ -1671,6 +2557,8 @@ impl FilesApp {
         self.last_click = None;
         self.query.clear();
         self.location_edit = None;
+        self.drag = None;
+        self.marquee = None;
         self.load_error = None;
         self.history = vec![home];
         self.history_index = 0;
@@ -1681,6 +2569,9 @@ impl FilesApp {
     fn reload(&mut self) -> Task<Message> {
         self.load_revision += 1;
         self.pending_reload = false;
+        self.thumb_epoch = self.thumb_epoch.wrapping_add(1);
+        self.thumb_window = None;
+        self.thumb_queue.reset(self.thumb_epoch);
         let revision = self.load_revision;
         let dir = self.current_dir.clone();
         let requested = dir.clone();
@@ -1693,6 +2584,134 @@ impl FilesApp {
                 result,
             },
         )
+    }
+
+    fn apply_filters(&mut self) -> Task<Message> {
+        self.rebuild_visible();
+        self.retain_visible_selection();
+        self.reset_scroll()
+    }
+
+    /// Consulta o cache em memória para a entrada (sem I/O).
+    pub(crate) fn thumbnail(&self, entry: &EntryInfo) -> Option<ThumbCacheEntry> {
+        let request = thumbs::request_for_entry(entry)?;
+        self.thumbnails.lookup(&entry.path, &request.key)
+    }
+
+    fn handle_thumb_event(&mut self, event: ThumbEvent) {
+        if event.epoch != self.thumb_epoch {
+            return;
+        }
+        let still_current = self
+            .entry_by_path(&event.path)
+            .and_then(thumbs::request_for_entry)
+            .is_some_and(|request| request.key == event.key);
+        if !still_current {
+            return;
+        }
+        match event.result {
+            Ok(cache_path) => {
+                self.thumbnails
+                    .insert_ready(event.path, event.key, cache_path);
+            }
+            Err(err) => {
+                tracing::debug!(
+                    path = %event.path.display(),
+                    %err,
+                    "miniatura indisponível; mantendo ícone padrão"
+                );
+                self.thumbnails.insert_failed(event.path, event.key);
+            }
+        }
+    }
+
+    /// Faixa de posições em `visible` que a view está renderizando agora
+    /// (mesma geometria de virtualização de `list_view`/`grid_view`).
+    fn rendered_visible_range(&self) -> std::ops::Range<usize> {
+        let total = self.visible.len();
+        if total == 0 {
+            return 0..0;
+        }
+        let viewport_height = self.viewport_height();
+        match self.config.view_mode {
+            ViewMode::List => {
+                let step = LIST_ROW_HEIGHT + LIST_ROW_SPACING;
+                let total_height = (total as f32 * step - LIST_ROW_SPACING).max(0.0) + 8.0;
+                let max_offset = (total_height - viewport_height).max(0.0);
+                let offset = self.scroll_offset().clamp(0.0, max_offset);
+                let first = ((offset / step).floor() as usize)
+                    .min(total)
+                    .saturating_sub(4);
+                let last = (((offset + viewport_height) / step).ceil() as usize)
+                    .min(total)
+                    .saturating_add(4);
+                let last = last.max(first).min(total);
+                first..last
+            }
+            ViewMode::Grid => {
+                let columns = self.grid_columns().max(1);
+                let total_rows = total.div_ceil(columns);
+                let row_step = GRID_CELL_HEIGHT + GRID_SPACING;
+                let total_height = GRID_PADDING_TOP
+                    + total_rows as f32 * GRID_CELL_HEIGHT
+                    + total_rows.saturating_sub(1) as f32 * GRID_SPACING
+                    + 10.0;
+                let max_offset = (total_height - viewport_height).max(0.0);
+                let offset = self.scroll_offset().clamp(0.0, max_offset);
+                let relative = (offset - GRID_PADDING_TOP).max(0.0);
+                let first_row = ((relative / row_step).floor() as usize)
+                    .min(total_rows)
+                    .saturating_sub(2);
+                let last_row = ((((relative + viewport_height) / row_step).ceil() as usize)
+                    .min(total_rows)
+                    .saturating_add(4))
+                .max(first_row)
+                .min(total_rows);
+                let start = (first_row * columns).min(total);
+                let end = (last_row * columns).min(total);
+                start..end
+            }
+        }
+    }
+
+    /// Envia ao pool somente as miniaturas da faixa visível (lazy/viewport).
+    fn refresh_thumbnail_requests(&mut self) {
+        if self.page != Page::Files {
+            self.thumb_window = None;
+            self.thumb_queue.reset(self.thumb_epoch);
+            return;
+        }
+        let range = self.rendered_visible_range();
+        if self.thumb_window == Some((range.start, range.end, self.thumb_epoch)) {
+            return;
+        }
+        self.thumb_window = Some((range.start, range.end, self.thumb_epoch));
+
+        let mut candidates = Vec::new();
+        for &entry_index in &self.visible[range] {
+            let Some(entry) = self.entries.get(entry_index) else {
+                continue;
+            };
+            if let Some(request) = thumbs::request_for_entry(entry) {
+                candidates.push((entry.path.clone(), request));
+            }
+        }
+
+        let mut jobs = Vec::new();
+        for (path, request) in candidates {
+            if self.thumbnails.lookup(&path, &request.key).is_some() {
+                self.thumbnails.touch(&path, &request.key);
+                continue;
+            }
+            jobs.push(ThumbJob {
+                path,
+                key: request.key,
+                kind: request.kind,
+                cache_path: request.cache_path,
+                epoch: self.thumb_epoch,
+            });
+        }
+        self.thumb_queue.set_wanted(self.thumb_epoch, jobs);
     }
 
     fn rebuild_entry_index(&mut self) {
@@ -1713,11 +2732,12 @@ impl FilesApp {
     }
 
     fn rebuild_visible(&mut self) {
-        self.visible = fs::visible_indices_from_sorted(
+        self.visible = fs::visible_indices_filtered(
             &self.entries,
             &self.sorted,
             self.config.show_hidden,
             &self.query,
+            self.filters,
         );
         self.visible_pos.clear();
         self.visible_pos.reserve(self.visible.len());
@@ -1726,6 +2746,7 @@ impl FilesApp {
                 self.visible_pos.insert(entry.path.clone(), position);
             }
         }
+        self.thumb_window = None;
     }
 
     /// Mantém seleção/anchor/cursor apenas em itens que continuam visíveis
@@ -1812,13 +2833,69 @@ impl FilesApp {
         self.window_size
     }
 
+    pub(crate) fn drag_pointer(&self) -> Option<Point> {
+        self.pointer
+    }
+
+    pub(crate) fn drag_copies(&self) -> bool {
+        self.modifiers.control() || self.modifiers.logo()
+    }
+
     pub(crate) fn grid_columns(&self) -> usize {
         let available = (self.viewport_width() - GRID_PADDING_X).max(GRID_MIN_CELL_WIDTH);
         (((available + GRID_SPACING) / (GRID_MIN_CELL_WIDTH + GRID_SPACING)).ceil() as usize).max(1)
     }
 
+    /// Itens visíveis cujos retângulos cruzam o retângulo azul de seleção.
+    /// `start`/`end` estão em coordenadas locais do viewport rolável.
+    fn marquee_hits(&self, start: Point, end: Point) -> Vec<PathBuf> {
+        let min_x = start.x.min(end.x);
+        let max_x = start.x.max(end.x);
+        let scroll = self.scroll_offset_y;
+        let min_y = start.y.min(end.y) + scroll;
+        let max_y = start.y.max(end.y) + scroll;
+        let width = self.viewport_width();
+        let mut hits = Vec::new();
+
+        match self.config.view_mode {
+            ViewMode::List => {
+                let left = 8.0;
+                let right = (width - 8.0).max(left);
+                if max_x <= left || min_x >= right {
+                    return hits;
+                }
+                for (position, &index) in self.visible.iter().enumerate() {
+                    let (top, bottom) = list_row_band(position);
+                    if bottom > min_y
+                        && top < max_y
+                        && let Some(entry) = self.entries.get(index)
+                    {
+                        hits.push(entry.path.clone());
+                    }
+                }
+            }
+            ViewMode::Grid => {
+                let columns = self.grid_columns().max(1);
+                for (position, &index) in self.visible.iter().enumerate() {
+                    let (x, y, cell_width, cell_height) = grid_cell_rect(position, columns, width);
+                    if x < max_x
+                        && x + cell_width > min_x
+                        && y < max_y
+                        && y + cell_height > min_y
+                        && let Some(entry) = self.entries.get(index)
+                    {
+                        hits.push(entry.path.clone());
+                    }
+                }
+            }
+        }
+        hits
+    }
+
     fn reset_scroll(&mut self) -> Task<Message> {
         self.scroll_offset_y = 0.0;
+        self.thumb_window = None;
+        self.refresh_thumbnail_requests();
         scroll_to_y(0.0)
     }
 
@@ -1892,11 +2969,17 @@ impl FilesApp {
         self.cursor = None;
         self.last_click = None;
         self.query.clear();
+        self.search_active = false;
+        self.header_menu = HeaderMenu::None;
+        self.filters.clear();
         self.load_error = None;
         self.location_edit = None;
         self.dialog = None;
+        self.drag = None;
+        self.marquee = None;
         self.pending_scroll = select.is_some();
         self.scroll_offset_y = 0.0;
+        self.thumb_window = None;
 
         if let Some(path) = select {
             self.selection.insert(path.clone());
@@ -2089,12 +3172,23 @@ impl FilesApp {
             // Outras teclas fecham o menu e seguem para os atalhos normais.
             self.context_menu = None;
         }
+        if self.header_menu != HeaderMenu::None {
+            if matches!(key.as_ref(), Key::Named(Named::Escape)) {
+                self.header_menu = HeaderMenu::None;
+                return Task::none();
+            }
+            self.header_menu = HeaderMenu::None;
+        }
 
         if self.dialog.is_some() {
             match key.as_ref() {
                 Key::Named(Named::Escape) => {
-                    if let Some(Dialog::Elevate { mut password, .. }) = self.dialog.take() {
-                        password.zeroize();
+                    if let Some(dialog) = self.dialog.take() {
+                        match dialog {
+                            Dialog::Elevate { mut password, .. } => password.zeroize(),
+                            Dialog::VirtualDiskAuth { mut password, .. } => password.zeroize(),
+                            _ => {}
+                        }
                     }
                     self.status = None;
                 }
@@ -2141,15 +3235,28 @@ impl FilesApp {
                     self.status = None;
                     return unfocus_all();
                 }
+                Key::Named(Named::F1) => return self.open_shortcuts_dialog(),
                 Key::Named(Named::F5) => {
                     self.status = None;
                     self.available_filesystems = storage::available_filesystems();
+                    self.refresh_virtual_disks();
                     return self.load_devices();
                 }
                 Key::Character(character) if command && character.eq_ignore_ascii_case("d") => {
                     self.page = Page::Files;
                     self.status = None;
                     return unfocus_all();
+                }
+                Key::Character(character)
+                    if command && matches!(character.to_lowercase().as_str(), "/" | "?") =>
+                {
+                    return self.open_shortcuts_dialog();
+                }
+                Key::Character(character) if command && character.eq_ignore_ascii_case("r") => {
+                    self.status = None;
+                    self.available_filesystems = storage::available_filesystems();
+                    self.refresh_virtual_disks();
+                    return self.load_devices();
                 }
                 _ => {}
             }
@@ -2158,16 +3265,41 @@ impl FilesApp {
 
         match key.as_ref() {
             Key::Named(Named::Escape) => {
+                if self.drag.is_some() {
+                    self.drag = None;
+                    self.suppress_click = true;
+                    self.status = None;
+                    return Task::none();
+                }
+                if self.marquee.take().is_some() {
+                    self.status = None;
+                    return Task::none();
+                }
                 if !self.query.is_empty() {
                     self.query.clear();
                     self.status = None;
                     self.rebuild_visible();
                     self.retain_visible_selection();
-                    return self.reset_scroll();
+                    return Task::batch([self.reset_scroll(), unfocus_all()]);
+                }
+                if self.search_active {
+                    self.search_active = false;
+                    self.status = None;
+                    return unfocus_all();
                 }
                 self.selection.clear();
                 self.anchor = None;
                 self.cursor = None;
+                return unfocus_all();
+            }
+            Key::Named(Named::ArrowUp) if modifiers.alt() => {
+                self.status = None;
+                return self.go_up();
+            }
+            Key::Named(Named::Home) if modifiers.alt() => {
+                self.status = None;
+                let home = fs::default_dir();
+                return self.navigate(home, true, None);
             }
             Key::Named(
                 named @ (Named::ArrowUp
@@ -2202,6 +3334,7 @@ impl FilesApp {
             Key::Named(Named::Delete) => {
                 return self.open_delete_dialog();
             }
+            Key::Named(Named::F1) => return self.open_shortcuts_dialog(),
             Key::Named(Named::F2) => return self.open_rename_dialog(),
             Key::Named(Named::F5) => {
                 self.status = None;
@@ -2213,19 +3346,34 @@ impl FilesApp {
                     "c" => return self.copy_selection(false),
                     "x" => return self.copy_selection(true),
                     "v" => return self.paste_clipboard(),
+                    "a" if shift => {
+                        self.selection.clear();
+                        self.anchor = None;
+                        self.cursor = None;
+                    }
                     "a" => self.select_all_visible(),
                     "h" => return self.toggle_hidden(),
                     "l" => {
+                        self.search_active = false;
                         self.location_edit = Some(self.current_dir.display().to_string());
                         self.status = None;
                         return focus_input(LOCATION_INPUT_ID);
                     }
                     "f" => {
+                        self.location_edit = None;
+                        self.search_active = true;
                         self.status = None;
                         return focus_input(SEARCH_INPUT_ID);
                     }
                     "n" if shift => return self.open_new_folder_dialog(),
                     "d" => return self.open_devices(),
+                    "r" => {
+                        self.status = None;
+                        return self.reload();
+                    }
+                    "1" => return self.set_view_mode(ViewMode::List),
+                    "2" => return self.set_view_mode(ViewMode::Grid),
+                    "/" | "?" => return self.open_shortcuts_dialog(),
                     _ => {}
                 }
             }
@@ -2370,7 +3518,8 @@ impl FilesApp {
         self.status = None;
         self.rebuild_visible();
         self.retain_visible_selection();
-        Task::batch([self.save_config(), self.reset_scroll()])
+        let reset = self.reset_scroll();
+        Task::batch([self.save_config(), reset])
     }
 
     fn open_new_folder_dialog(&mut self) -> Task<Message> {
@@ -2572,7 +3721,134 @@ impl FilesApp {
                     },
                 )
             }
+            Dialog::VirtualDisk {
+                editing,
+                name,
+                host,
+                port,
+                user,
+                remote_path,
+                error: _,
+            } => {
+                let port_text = port.trim();
+                let parsed_port = if port_text.is_empty() {
+                    Ok(22)
+                } else {
+                    port_text
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|port| *port != 0)
+                        .ok_or(())
+                };
+                let port_number = match parsed_port {
+                    Ok(port) => port,
+                    Err(()) => {
+                        self.dialog = Some(Dialog::VirtualDisk {
+                            editing,
+                            name,
+                            host,
+                            port,
+                            user,
+                            remote_path,
+                            error: Some("A porta deve estar entre 1 e 65535.".to_string()),
+                        });
+                        return focus_input(VDISK_PORT_INPUT_ID);
+                    }
+                };
+                let id = editing.unwrap_or_else(|| {
+                    self.config
+                        .virtual_disks
+                        .iter()
+                        .map(|disk| disk.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                });
+                let disk = VirtualDisk {
+                    id,
+                    name: name.trim().to_string(),
+                    host: host.trim().to_string(),
+                    port: port_number,
+                    user: user.trim().to_string(),
+                    remote_path: remote_path.trim().to_string(),
+                };
+                if let Err(err) = disk.validate() {
+                    self.dialog = Some(Dialog::VirtualDisk {
+                        editing,
+                        name,
+                        host,
+                        port,
+                        user,
+                        remote_path,
+                        error: Some(err),
+                    });
+                    return focus_input(VDISK_HOST_INPUT_ID);
+                }
+                let display_name = disk.display_name();
+                if let Some(index) = editing.and_then(|editing_id| {
+                    self.config
+                        .virtual_disks
+                        .iter()
+                        .position(|existing| existing.id == editing_id)
+                }) {
+                    self.config.virtual_disks[index] = disk;
+                } else {
+                    self.config.virtual_disks.push(disk);
+                }
+                self.dialog = None;
+                self.vdisk_errors.remove(&id);
+                self.status = Some(StatusMessage::success(if editing.is_some() {
+                    format!("Disco virtual “{display_name}” atualizado.")
+                } else {
+                    format!("Disco virtual “{display_name}” adicionado. Clique nele para conectar.")
+                }));
+                self.save_config()
+            }
+            Dialog::VirtualDiskAuth {
+                target,
+                password,
+                error: _,
+                open_after,
+            } => {
+                if password.is_empty() {
+                    self.dialog = Some(Dialog::VirtualDiskAuth {
+                        target,
+                        password,
+                        error: Some("Digite a senha para conectar.".to_string()),
+                        open_after,
+                    });
+                    return focus_input(VDISK_PASSWORD_INPUT_ID);
+                }
+                self.dialog = None;
+                self.start_virtual_mount(target, Some(password), open_after)
+            }
+            Dialog::VirtualDiskRemove { target } => {
+                self.dialog = None;
+                self.start_virtual_remove(target)
+            }
+            Dialog::Shortcuts => Task::none(),
         }
+    }
+
+    fn open_shortcuts_dialog(&mut self) -> Task<Message> {
+        if self.dialog.is_some() || self.location_edit.is_some() {
+            return Task::none();
+        }
+        self.drag = None;
+        self.marquee = None;
+        self.context_menu = None;
+        self.status = None;
+        self.dialog = Some(Dialog::Shortcuts);
+        unfocus_all()
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode) -> Task<Message> {
+        if self.config.view_mode == mode {
+            return unfocus_all();
+        }
+        self.config.view_mode = mode;
+        let reset = self.reset_scroll();
+        Task::batch([self.save_config(), reset, unfocus_all()])
     }
 
     fn copy_selection(&mut self, cut: bool) -> Task<Message> {
@@ -2587,6 +3863,73 @@ impl FilesApp {
             items_word(count)
         )));
         self.clipboard = Some(ClipboardOp { paths, cut });
+        Task::none()
+    }
+
+    /// Move (padrão) ou copia (Ctrl) itens soltos sobre uma pasta/local.
+    fn drop_paths_into(&mut self, paths: Vec<PathBuf>, target: PathBuf) -> Task<Message> {
+        let paths = fs::prune_nested(paths);
+        if paths.is_empty() {
+            return Task::none();
+        }
+        // Soltar na Lixeira usa a implementação freedesktop, não move para
+        // a pasta interna `Trash/files`.
+        if self
+            .user_places
+            .iter()
+            .any(|place| place.kind == PlaceKind::Trash && place.path == target)
+        {
+            if self.fs_busy {
+                return Task::none();
+            }
+            self.fs_busy = true;
+            let count = paths.len();
+            self.status = Some(StatusMessage::info(format!(
+                "Movendo {count} {} para a lixeira…",
+                items_word(count)
+            )));
+            let task_paths = paths.clone();
+            return Task::perform(
+                async move { fs::move_to_trash(&task_paths) },
+                move |result| Message::Deleted { paths, result },
+            );
+        }
+        let cut = !self.modifiers.control();
+        self.enqueue_file_op(paths, target, cut)
+    }
+
+    /// Enfileira mover/copiar `paths` para `dest` usando a fila de operações.
+    fn enqueue_file_op(&mut self, paths: Vec<PathBuf>, dest: PathBuf, cut: bool) -> Task<Message> {
+        if self.dialog.is_some() || self.location_edit.is_some() {
+            return Task::none();
+        }
+        let paths = fs::prune_nested(paths);
+        if paths.is_empty() {
+            return Task::none();
+        }
+        if !dest.is_dir() {
+            self.status = Some(StatusMessage::error("A pasta de destino não existe mais."));
+            return Task::none();
+        }
+        self.next_op_id = self.next_op_id.wrapping_add(1);
+        let id = self.next_op_id;
+        let items = paths.len();
+        match self
+            .op_queue
+            .enqueue(id, ClipboardOp { paths, cut }, dest, items)
+        {
+            Ok(()) => {
+                self.pending_ops.push_back(id);
+                let verb = if cut { "mover" } else { "copiar" };
+                self.status = Some(StatusMessage::info(format!(
+                    "{items} {} na fila para {verb}…",
+                    items_word(items)
+                )));
+            }
+            Err(err) => {
+                self.status = Some(StatusMessage::error(err));
+            }
+        }
         Task::none()
     }
 
@@ -2643,9 +3986,22 @@ static CONFIG_TX: OnceLock<Mutex<mpsc::Sender<FilesConfig>>> = OnceLock::new();
 static OP_EVENT_RX: OnceLock<
     Mutex<Option<iced::futures::channel::mpsc::UnboundedReceiver<OpEvent>>>,
 > = OnceLock::new();
+static THUMB_EVENT_RX: OnceLock<
+    Mutex<Option<iced::futures::channel::mpsc::UnboundedReceiver<ThumbEvent>>>,
+> = OnceLock::new();
 
 fn operation_events() -> impl iced::futures::Stream<Item = OpEvent> {
     let receiver = OP_EVENT_RX
+        .get()
+        .and_then(|lock| lock.lock().ok().and_then(|mut guard| guard.take()));
+    iced::futures::stream::unfold(receiver, |state| async move {
+        let mut receiver = state?;
+        receiver.next().await.map(|event| (event, Some(receiver)))
+    })
+}
+
+fn thumbnail_events() -> impl iced::futures::Stream<Item = ThumbEvent> {
+    let receiver = THUMB_EVENT_RX
         .get()
         .and_then(|lock| lock.lock().ok().and_then(|mut guard| guard.take()));
     iced::futures::stream::unfold(receiver, |state| async move {
@@ -2731,6 +4087,27 @@ fn items_word(count: usize) -> &'static str {
     if count == 1 { "item" } else { "itens" }
 }
 
+/// Faixa vertical (em coordenadas de conteúdo) de uma linha da lista.
+fn list_row_band(position: usize) -> (f32, f32) {
+    let top = position as f32 * (LIST_ROW_HEIGHT + LIST_ROW_SPACING);
+    (top, top + LIST_ROW_HEIGHT)
+}
+
+/// Retângulo (x, y, largura, altura) de uma célula da grade em coordenadas de
+/// conteúdo, alinhado ao layout de `grid_view`.
+fn grid_cell_rect(position: usize, columns: usize, viewport_width: f32) -> (f32, f32, f32, f32) {
+    let columns = columns.max(1);
+    let inner_width = (viewport_width - GRID_PADDING_X).max(0.0);
+    let cell_width = ((inner_width - GRID_SPACING * (columns.saturating_sub(1)) as f32)
+        / columns as f32)
+        .max(1.0);
+    let row = position / columns;
+    let column = position % columns;
+    let x = GRID_PADDING_X / 2.0 + column as f32 * (cell_width + GRID_SPACING);
+    let y = GRID_PADDING_TOP + row as f32 * (GRID_CELL_HEIGHT + GRID_SPACING);
+    (x, y, cell_width, GRID_CELL_HEIGHT)
+}
+
 fn watch_directory(key: &DirWatchKey) -> impl iced::futures::Stream<Item = ()> + use<> {
     rde_platform::watch::dir_watch(&key.0)
 }
@@ -2741,6 +4118,31 @@ fn watch_appearance() -> impl iced::futures::Stream<Item = ()> {
 
 fn watch_devices() -> impl iced::futures::Stream<Item = ()> {
     rde_platform::watch::devices_watch()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_geometry_matches_list_and_grid_layout() {
+        assert_eq!(list_row_band(0), (0.0, LIST_ROW_HEIGHT));
+        let step = LIST_ROW_HEIGHT + LIST_ROW_SPACING;
+        assert_eq!(list_row_band(3), (3.0 * step, 3.0 * step + LIST_ROW_HEIGHT));
+
+        let width = 724.0;
+        let columns = 4;
+        let (x, y, cell_w, cell_h) = grid_cell_rect(0, columns, width);
+        assert_eq!(x, 10.0);
+        assert_eq!(y, GRID_PADDING_TOP);
+        assert_eq!(cell_h, GRID_CELL_HEIGHT);
+        let inner = width - GRID_PADDING_X;
+        assert!((cell_w - (inner - GRID_SPACING * 3.0) / 4.0).abs() < 0.01);
+
+        let (x, y, _, _) = grid_cell_rect(5, columns, width);
+        assert!((x - (10.0 + cell_w + GRID_SPACING)).abs() < 0.01);
+        assert!((y - (GRID_PADDING_TOP + GRID_CELL_HEIGHT + GRID_SPACING)).abs() < 0.01);
+    }
 }
 
 pub fn run() -> iced::Result {
@@ -2758,6 +4160,8 @@ pub fn run() -> iced::Result {
             size: Size::new(1120.0, 720.0),
             min_size: Some(Size::new(820.0, 520.0)),
             position: window::Position::Centered,
+            // CSD: barra de título desenhada pelo app (header_bar.rs).
+            decorations: false,
             ..window::Settings::default()
         });
 

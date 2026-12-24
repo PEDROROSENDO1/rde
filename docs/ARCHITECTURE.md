@@ -12,11 +12,14 @@ RocketDesktop/
 ├── apps/
 │   ├── rde-shell/        # shell (headerbar, dock, launcher, control center)
 │   ├── install-rde/      # instalador CLI
-│   ├── rde-settings/     # Configurações: tema, papel de parede, monitores, áudio, energia, rede/Wi-Fi, Bluetooth, apps padrão, conta, dock, barra e greeter
+│   ├── rde-settings/     # Configurações: tema, papel de parede, monitores, áudio, energia, rede/Wi-Fi, Bluetooth, apps padrão, acessibilidade, conta, dock, barra e greeter
 │   ├── rde-wallpaper/    # daemon de papel de parede por monitor (layer-shell + wl_shm + ffmpeg)
 │   ├── rde-files/        # arquivos (locais, lixeira, discos, arquivos compactados, AppImage)
+│   ├── rde-tasks/        # gerenciador de tarefas (processos, desempenho, inicialização, serviços systemd)
+│   ├── rde-editor/       # editor de texto com abas e sessão persistente
+│   ├── rde-terminal/     # terminal virtual com abas e tema persistente
 │   ├── rde-polkit-agent/ # agente Polkit nativo (diálogo gráfico de autenticação)
-│   └── rde-greeter/      # planejado (stub, ainda fora do workspace)
+│   └── rde-greeter/      # tela de login (greetd/PAM, preview e menu de energia)
 ├── crates/
 │   ├── rde-core/         # dados/config/IPC — sem iced
 │   ├── rde-ui/           # design system — sem lógica de OS
@@ -33,8 +36,8 @@ RocketDesktop/
 Não depende de `iced` nem do compositor. Contém:
 
 - `theme`: `ThemeTokens` (cores, raios, espaçamento, tipografia);
-- `config`: `RdeConfig` (dock, headerbar, apps fixados, tema) com escrita
-  atômica em `~/.config/rocket/rde/config.ron`;
+- `config`: `RdeConfig` (dock, headerbar, autoclick, apps fixados, tema) com
+  escrita atômica em `~/.config/rocket/rde/config.ron`;
 - `app`: catálogo de aplicativos `.desktop` (descoberta via `xdg`, parsing,
   field codes de `Exec`, lançamento, truncamento com `unicode-width`).
 
@@ -73,7 +76,9 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
   remover;
 - `power` — bateria, brilho (`/sys/class/backlight` ou `brightnessctl`),
   perfis (`powerprofilesctl`) e ações de sessão/energia (`systemctl --no-block`
-  e `loginctl lock-session`);
+  e `loginctl lock-session`); capacidades reais de desligar/reiniciar/
+  suspender/hibernar consultadas no logind via D-Bus (`Can*`) com fallback
+  `/sys/power/state`/systemd;
 - `defaults` — aplicativos padrão XDG: lê o padrão via `xdg-mime` e atualiza
   `~/.config/mimeapps.list` de forma atômica preservando as demais seções;
 - `account` — dados da conta atual (`getent passwd`/`id`), nome completo via
@@ -87,10 +92,21 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
 - `archive` — compactação/extração de `.tar`, `.tar.gz`, `.tar.bz2`, `.tar.xz`,
   `.tar.zst`, `.zip` e `.7z` via `bsdtar`/libarchive com nível de compressão,
   e fallbacks `tar`/`unzip`/`zip`/`7z`;
+- `vdisk` — discos virtuais SSH/SFTP: definições (`VirtualDisk`) persistidas
+  em `~/.config/rocket/rde-files/config.ron` (sem senha), montagem sob demanda
+  com `sshfs` em `$XDG_RUNTIME_DIR/rocket/rde-files/vdisks/<id>`, detecção de
+  montagem via `/proc/self/mounts`, autenticação por chave/`ssh-agent` com
+  fallback para `SSH_ASKPASS` (senha temporária `0600`, zerizada em memória e
+  apagada ao desmontar) e desmontagem por `fusermount3` sem root;
+- `thumbnail` — miniaturas 256 px para o `rde-files`: imagens com
+  `image`/`fast_image_resize` (limite de bytes/dimensões/pixels), vídeos com
+  `ffmpeg` (1 thread, timeout) e PDFs com `pdftoppm` (fallback `gs`); falhas
+  retornam `Err` para degradação graciosa;
 - `appimage` — leitura do `.desktop`/ícone embutidos (com cache em
   `~/.cache/rocket/rde/rde-files/appimages`), instalação em `~/.local/bin` +
   `~/.local/share/applications` + ícone no tema e execução com `chmod +x`;
-- `status` — volume/brilho e capacidades de hardware;
+- `status` — volume/brilho, capacidades de hardware e suporte a ações de
+  energia (`PowerCapabilities`);
 - `windows` — janelas via IPC do `pila`, com timeout;
 - `capture` — screenshot Wayland (`grim` + WebP via `image`/`ffmpeg`) em
   `~/Pictures/screenshot_<timestamp>.webp`; alvos: tela inteira, região
@@ -101,9 +117,30 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
   `Monitor` (tela/região) ou `Window` (janela) no `SelectSources`;
 - `capture_config` — `~/.config/rocket/rde/capture.ron` (qualidade WebP,
   codecs, origem da gravação, fps, áudio, cursor e teclas desejadas);
+- `nightlight` — modo luz laranja: mantém uma conexão Wayland viva com
+  `wlr-gamma-control` enquanto o filtro está ativo, descobre/reconhece outputs e
+  envia rampas RGB `u16` calculadas pela temperatura de cor (2000–6500 K). O
+  worker recebe a temperatura efetiva do shell (ou `None`), que decide quando
+  aplicar conforme o modo sempre ativo ou a janela programada no relógio local;
+- `autoclick` — worker em thread própria com ponteiro virtual via `evdev` +
+  `/dev/uinput` (eixos absolutos `ABS_X`/`ABS_Y`, `INPUT_PROP_POINTER` e
+  botões esquerdo/direito/meio), funcionando em Wayland sem depender de
+  protocolo do compositor. Dois modos: cliques contínuos (intervalo, jitter,
+  cliques por ciclo, limite e contagem regressiva inicial) e script (executa
+  os passos `move`/`click`/`wait`/`repeat` interpretados por
+  `rde_core::parse_script`, com passo atual, conclusão e cancelamento). A
+  posição absoluta é convertida para a faixa 0..=32767 conforme o tamanho
+  lógico do output; no Pila atual isso corresponde ao primeiro output (em
+  single-monitor, a tela inteira);
 - `hotkeys` — leitura/inspeção de `~/.config/pila/config.toml` (`[bindings]`),
   detecção de conflitos (inclusive padrões do Pila) e instalação sem
   sobrescrever bindings existentes;
+- `ipc` — servidor/cliente Unix socket em `$XDG_RUNTIME_DIR/rde/shell.sock`
+  para `rde toggle-launcher` alternar o Launchpad de fora do shell;
+- `clipboard`/`clipboard_history` — cliente `ext_data_control_v1` sem foco
+  (leitura/escrita e observação do clipboard) e persistência segura (`0600`) dos
+  itens fixados do histórico; o shim local `vendor/clipboard_wayland` usa esse
+  cliente nos apps iced com fallback para `smithay-clipboard`;
 - `workspaces` — lista/troca de workspaces via `pila msg`;
 - `process` — executável/casamento de janela e encerramento best-effort;
 - `clock`/`watch` — streams de ticks e de mudanças de config/apps, da pasta
@@ -123,6 +160,9 @@ Processo único do shell. As superfícies são módulos independentes:
 - `ui/dock_menu.rs` — menu de contexto dos apps da dock;
 - `ui/animation.rs` — transições de abertura das superfícies;
 - `ui/control_center.rs` — sliders de dispositivos (volume, microfone, brilho, bateria) e captura/gravação;
+- `ui/popups.rs` — popovers de Wi-Fi/volume e o popup da bateria com perfis de energia;
+- `ui/clipboard_popup.rs` — histórico de clipboard em memória (fixar só com permissão);
+- `ui/autoclick.rs` — painel do AutoClick (modo cliques e modo script com editor, validação/resumo em tempo real, captura de coordenada em overlay fullscreen, iniciar/parar, intervalo, jitter, botão, cliques por ciclo e limite);
 - `ui/capture_dialog.rs` — diálogo em abas de captura/gravação (tela inteira, região, janelas do Pila, origem do portal);
 - `system/` — leitura de `/sys`, watcher de configuração.
 
@@ -138,9 +178,13 @@ Processo único do shell. As superfícies são módulos independentes:
 - `shell/dock.rs` — itens, hover, arrasto, auto-hide (geometria única em
   `ui::dock::DockMetrics`);
 - `shell/launcher.rs`, `shell/overlays.rs`, `shell/network.rs`,
-  `shell/hardware.rs`, `shell/windows.rs`, `shell/runtime.rs`,
-  `shell/capture.rs` — estado e handlers do respectivo componente; os overlays
-  usam a máquina de estados `Overlay` (apenas uma superfície aberta por vez);
+  `shell/hardware.rs`, `shell/clipboard.rs`, `shell/windows.rs`,
+  `shell/runtime.rs`, `shell/capture.rs`, `shell/autoclick.rs` — estado e handlers do respectivo
+  componente; os overlays usam a máquina de estados `Overlay` (apenas uma
+  superfície aberta por vez). O AutoClick grava o script com debounce e o
+  Settings só altera `show_button`, preservando os demais campos nos dois
+  sentidos; no modo script o overlay pede teclado `OnDemand` e na captura de
+  coordenada usa `Exclusive` + input fullscreen;
 - `capture_cli.rs` — subcomandos `rde capture screenshot|record|hotkeys|config`
   (atalhos do Pila e scripts), sem iniciar o iced;
 - `shell/layer.rs` — superfícies layer-shell persistentes, input e teclado.
@@ -169,11 +213,22 @@ shadcn. Detalhes em [`UI.md`](UI.md).
   `temp + fsync + rename`; ambos são criados no primeiro boot para edição.
   O temporário tem nome único por processo/chamada, então shell e Settings
   podem gravar ao mesmo tempo sem colidir.
+- Os aplicativos seguem o mesmo padrão em `~/.config/rocket/<app>/`:
+  `rde-files/config.ron`, `rde-terminal/{config,theme}.ron` e
+  `text-editor/{config,theme}.ron`. O editor ainda mantém o snapshot das abas
+  abertas em `text-editor/cache/session.json`, restaurado ao reabrir o app
+  (inclusive abas não salvas). A lista completa de arquivos e finalidades está
+  em [`CONFIGS.md`](CONFIGS.md#aplicativos).
 - Os dois arquivos têm `schema_version`. Arquivos antigos (sem o campo) são
   tratados como versão 0 e passam por `normalize()`: valores `NaN`/infinitos
   caem no padrão e tamanhos/margens/raios são limitados a faixas seguras.
 - Gravações disparadas pela UI (histórico da bateria e apps fixados) rodam em
-  `Task`, fora da thread da UI.
+  `Task`, fora da thread da UI. O histórico de clipboard do shell guarda no
+  máximo 10 itens só em memória (zerados ao descartar); apenas itens fixados
+  vão para `clipboard_pins.ron` com permissão `0600`, e somente com a opção de
+  segurança habilitada no Settings.
+- O patch local `vendor/usvg` aceita `circle/ellipse` com raio zero sem aviso
+  (ícones do tema como `org.gnome.DiskUtility.svg`) e `marker-*="none"`.
 - `notify` observa `~/.config/rocket/rde` **e** os diretórios `applications` dos
   `XDG_DATA_HOME/DIRS`; instalar/remover um `.desktop` atualiza dock e launcher
   na hora, sem polling. O debounce tem teto de 1 s para não adiar uma rajada
@@ -229,6 +284,17 @@ outro cliente Polkit exibem o diálogo gráfico do RDE; `rde-polkit-agent --chec
 testa o registro sem abrir janela. `RDE_DISABLE_POLKIT_AGENT=1` desliga o
 auto-start no shell.
 
+## Tela de login (`rde-greeter`)
+
+O greeter autentica via IPC do `greetd` em `$GREETD_SOCK`, encerra com código 0
+após `start_session` e tem menu de energia no canto inferior direito (popup
+para cima) guiado pelas capacidades reais do logind/systemd. O wrapper
+`extra/greetd/rde-greeter-session` preserva `GREETD_SOCK` e usa
+`pila --quit-with-command`, e o instalador adiciona a regra Polkit do usuário
+`greeter`. O preview aberto pelo Settings força `RDE_GREETER_PREVIEW=1`, remove
+`GREETD_SOCK` e pode ser fechado com `Esc` sem travar. Detalhes, causas do bug
+e checklist de teste em [`docs/GREETER.md`](GREETER.md).
+
 ## Instalador
 
 `apps/install-rde` gera exatamente `target/release/install-rde`.
@@ -239,26 +305,44 @@ Características:
   de resolução de caminhos, plano de instalação e relatório de dependências;
 - modos: usuário (`~/.local`, respeitando `XDG_DATA_HOME`), sistema
   (`/usr/local`, exige root) e `--prefix`;
-- instala binários presentes (`rde`, `rde-settings`, `rde-files`,
+- instala binários presentes (`rde`, `rde-settings`, `rde-files`, `rde-tasks`,
   `rde-polkit-agent`, ...) de forma atômica (temporário no mesmo diretório +
   permissões + rename), permitindo sobrescrever binários em execução sem
   `ETXTBSY`;
 - instala sessão Wayland (`extra/rde-session`, `extra/desktop/rde.desktop`) e
   os `.desktop` de apps presentes, reescrevendo o `Exec=` para o caminho
   absoluto do binário instalado (essencial em `--user`/`--prefix`);
-- `--dry-run`, `--yes`, `--uninstall`, `--no-desktop` e `--check-deps`;
-- `--uninstall` e `--check-deps` não exigem o repositório; desinstalar preserva
-  `~/.config/rocket`, caches e AppImages instalados pelo `rde-files`;
+- aponta `launcher` em `~/.config/pila/config.toml` para
+  `<prefixo>/bin/rde toggle-launcher`, preservando comentários e o restante do
+  arquivo (sob `sudo`, usa o usuário original e ajusta a posse);
+- `--dry-run`, `--yes`, `--uninstall`, `--no-desktop`, `--check-deps` e
+  `--install-deps` (alias `--install-packages`);
+- `--uninstall`, `--check-deps` e `--install-deps` não exigem o repositório;
+  desinstalar preserva `~/.config/rocket`, caches e AppImages instalados pelo
+  `rde-files` (e não remove pacotes do sistema);
+- instalação automática de dependências no Arch Linux: o catálogo
+  `ARCH_PACKAGE_GROUPS` cobre base gráfica/compilação, sessão/login/captura,
+  áudio/vídeo/energia, Polkit/discos/formatos, arquivos/compressão/discos
+  virtuais (incluindo `sshfs`, `openssh` e `fuse3`) e configurações do
+  sistema. Antes de instalar os arquivos, o instalador consulta `pacman -Qq`,
+  mostra os pacotes ausentes, pergunta no terminal (ou instala direto com
+  `--yes`) e executa `pacman -S --needed --noconfirm`, elevando com
+  `sudo`/`pkexec` quando necessário. `--install-deps` executa apenas essa
+  etapa; `--dry-run` mostra o comando. `pila`/`rpila` e drivers Vulkan
+  específicos do hardware não são pacotes oficiais e ficam fora do catálogo;
 - o daemon `rde-wallpaper` é instalado junto e iniciado pelo shell quando há
   papel de parede personalizado configurado;
 - relatório de dependências de runtime (`pila`, `polkit`/helper do agente,
-  `udisks2`, `bsdtar`/libarchive ou tar/zip/7z, `lsblk`/`mount`/`umount`,
-  `pkexec`/`sudo`, `mkfs.*`, FUSE/AppImage, `xdg-open`/`gio`), exibido em
-  `--check-deps` e como avisos após instalar; no Arch Linux os pacotes
-  correspondentes são `polkit`, `udisks2`, `util-linux`, `libarchive`,
-  `unzip`, `zip`, `p7zip`, `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `dosfstools`,
-  `exfatprogs`, `ntfs-3g`, `e2fsprogs`, `btrfs-progs`, `fuse2`/`fuse3`,
-  `xdg-utils` e `glib2`.
+  `udisks2`, `sshfs`/`openssh`/FUSE, `bsdtar`/libarchive ou tar/zip/7z,
+  `lsblk`/`mount`/`umount`, `pkexec`/`sudo`, `mkfs.*`, FUSE/AppImage,
+  `xdg-open`/`gio`, miniaturas com `ffmpeg`/`pdftoppm`/`gs`, ferramentas de
+  rede/Bluetooth/energia/captura), exibido em `--check-deps` e como avisos
+  após instalar; no Arch Linux os pacotes correspondentes vêm do catálogo do
+  `ARCH_PACKAGE_GROUPS` (incluindo `libarchive`, `unzip`, `zip`, `p7zip`,
+  `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `dosfstools`, `exfatprogs`,
+  `ntfs-3g`, `e2fsprogs`, `btrfs-progs`, `fuse2`/`fuse3`, `sshfs`, `openssh`,
+  `xdg-utils`, `glib2`, `ffmpeg`, `poppler`, `ghostscript`, `grim`, `slurp`,
+  `networkmanager`, `bluez`, `pipewire` e `greetd`).
 
 Build completo:
 
@@ -272,6 +356,8 @@ Saídas esperadas:
 target/release/rde
 target/release/rde-polkit-agent
 target/release/rde-settings
+target/release/rde-files
+target/release/rde-tasks
 target/release/rde-wallpaper
 target/release/install-rde
 ```
@@ -300,6 +386,13 @@ target/release/install-rde
   defaults, account}`. Ações destrutivas (energia, esquecer conexão, remover
   dispositivo Bluetooth) pedem confirmação na própria página; operações que
   exigem root usam `pkexec` e o agente Polkit do RDE.
+- **Acessibilidade / luz laranja**: a página edita `config.ron` (`night_light`:
+  ativação, temperatura 2000–6500 K, sincronizar com relógio, início/término em
+  `HH:MM`) e valida os horários antes de salvar, incluindo intervalos que
+  atravessam a meia-noite e início igual ao término (24 h). O shell aplica o
+  estado a cada tick de relógio/minuto e em `ConfigChanged` através do worker
+  `rde-platform::nightlight`; o filtro continua ativo com o Settings fechado e
+  cobre todos os outputs via `wlr-gamma-control` (bare metal).
 
 ## Perfis de build
 

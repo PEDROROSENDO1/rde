@@ -29,17 +29,48 @@ O RocketDesktop tem duas camadas de configuração:
         show_network: true,
     ),
     pinned_apps: ["penguimde-files", "org.gnome.Terminal"],
+    // Histórico de clipboard: só memória por padrão; pins em disco exigem
+    // allow_pinned_storage e o aviso de segurança aceito no Settings.
+    clipboard: (
+        show_history: false,
+        allow_pinned_storage: false,
+    ),
+    // Ordem da grade principal do Launchpad: IDs de apps ou "folder:<id>".
+    launchpad_order: ["penguimde-files", "folder:pasta-123", "org.gnome.Terminal"],
     wallpaper: (
         // Cópia do original em ~/.local/share/rocket/rde/wallpapers/originals
         source: Some("/home/usuario/.local/share/rocket/rde/wallpapers/originals/original.png"),
         fit: Fill,             // Fill, Fit, Stretch ou Center
         original_name: Some("foto.jpg"),
     ),
+    night_light: (
+        enabled: false,        // modo luz laranja ligado
+        sync_clock: false,     // seguir a programação horária abaixo
+        start_time: "19:00",   // início local (HH:MM, 24 h)
+        end_time: "07:00",     // término local (HH:MM, 24 h)
+        temperature_k: 3000,   // 2000 (mais laranja) a 6500 (quase neutra)
+    ),
 )
 ```
 
 Campos ausentes usam o padrão e valores fora da faixa são normalizados ao
-carregar/salvar.
+carregar/salvar. `launchpad_order` é mantido pelo arrasto na grade do
+Launchpad; itens fora da lista continuam aparecendo no fim (pastas antes dos
+apps).
+
+### Histórico de clipboard (`clipboard`)
+
+`show_history` exibe o ícone de clipboard na headerbar e captura até 10 textos
+copiados. Esses itens ficam **somente na memória** do shell (nunca em arquivo)
+e são zerados ao sair do histórico. `allow_pinned_storage` permite que itens
+fixados manualmente pelo popup sejam gravados em
+`~/.config/rocket/rde/clipboard_pins.ron` (texto puro, permissão `0600`) para
+sobreviver à próxima sessão; a página **Clipboard** do Settings mostra o aviso
+de segurança e desliga essa permissão (removendo o arquivo) quando o histórico
+é desativado. Sem o consentimento, o botão de fixar não aparece e nenhum
+conteúdo é salvo em disco. O shell lê o clipboard via `ext_data_control_v1`
+(sem depender de foco); nos apps iced, o `clipboard_wayland` local faz o mesmo
+com fallback para `smithay-clipboard`.
 
 ### Papel de parede
 
@@ -60,6 +91,30 @@ superfície layer-shell `Background` por monitor. Se a resolução mudar, o cach
 - AVIF estático usa `ffmpeg` para decodificar; os demais formatos de imagem
   usam a crate `image`.
 - Sem `wallpaper.source`, o fundo padrão do compositor continua valendo.
+
+### Modo luz laranja (`night_light`)
+
+A página **Acessibilidade** de `rde-settings` edita o bloco `night_light`:
+ligar/desligar o modo luz laranja, ajustar a intensidade (2000–6500 K), ativar
+**Sincronizar com o relógio** e programar os horários de início e término
+(`HH:MM`, 24 h). O shell reage ao `config.ron` em tempo real e mantém uma
+conexão `wlr-gamma-control` viva com o compositor enquanto o filtro está ativo;
+fechar o Settings não desliga o filtro.
+
+Regras da programação (relógio local, avaliada a cada minuto):
+
+- `start_time < end_time`: ativo de `start_time` até `end_time` (inclusive o
+  início, exclusive o término), no mesmo dia;
+- `start_time > end_time`: atravessa a meia-noite (ex.: `19:00` → `07:00`);
+- `start_time == end_time`: janela de 24 h (sempre ativo no modo sincronizado);
+- com `sync_clock = false` e `enabled = true`: ativo o tempo todo.
+
+Horários inválidos são rejeitados pela interface com mensagem de erro e não
+substituem os últimos horários válidos. No carregamento, valores fora da faixa
+são normalizados (`temperature_k` para 2000–6500 e horários para `HH:MM`). O
+filtro depende do protocolo `wlr-gamma-control` do Pila e só altera o gamma em
+sessões com acesso ao DRM (bare metal); em sessões aninhadas o compositor pode
+recusar a rampa e a tela permanece sem filtro.
 
 ## Captura de tela e gravação (`capture.ron`)
 
@@ -132,6 +187,74 @@ carregar (qualidade WebP 0–100, fps 1–120, CRF 0–63 etc.):
   oferece tela/região ou janela e, com gravação ativa, o botão **Parar
   gravação**. O overlay é fechado antes da captura para não entrar no arquivo.
 
+## Aplicativos
+
+Cada aplicativo do RDE mantém sua configuração no próprio diretório dentro de
+`~/.config/rocket/<app>/` (ou `$XDG_CONFIG_HOME/rocket/<app>/` quando
+`XDG_CONFIG_HOME` está definido). Os arquivos são gravados de forma atômica
+(`temp + fsync + rename`) e, quando ausentes, são criados com os valores
+padrão no primeiro boot.
+
+### Editor de texto (`rde-editor`)
+
+O editor usa o diretório `~/.config/rocket/text-editor/`:
+
+- **`config.ron`** — preferências do editor. Contém `schema_version` e
+  `theme_mode` (`Dark` ou `Light`). É criado no primeiro boot herdando o modo
+  de tema do shell; alternar o tema pela janela do editor grava o novo valor
+  imediatamente.
+- **`theme.ron`** — tema visual do editor no formato `ThemeTokens` (cores,
+  raios, espaçamento e tipografia). Pode ser editado manualmente. Na primeira
+  execução é criado com o tema embutido correspondente ao `theme_mode`; ao
+  alternar o tema, é regravado com o tema embutido do novo modo.
+- **`cache/session.json`** — cache da sessão de edição. Guarda todas as abas
+  abertas (título, caminho do arquivo, conteúdo atual, texto salvo e título
+  personalizado) e o índice da aba ativa, inclusive notas ainda não salvas. É
+  gravado com debounce de 650 ms durante a edição e imediatamente ao fechar a
+  janela. Ao reabrir o editor, todas as abas são recriadas na ordem salva, com
+  a aba ativa restaurada. O formato antigo em
+  `~/.config/rocket/editor/session.json` é migrado automaticamente para esse
+  caminho na primeira execução.
+
+### Terminal (`rde-terminal`)
+
+O terminal usa `~/.config/rocket/rde-terminal/`:
+
+- **`config.ron`** — preferências do terminal; guarda `schema_version` e
+  `theme_mode`. É criado no primeiro boot herdando o modo de tema do shell e
+  atualizado ao alternar o tema.
+- **`theme.ron`** — tokens visuais do terminal (`ThemeTokens`), criados no
+  primeiro boot e regravados ao alternar o tema.
+
+### Gerenciador de arquivos (`rde-files`)
+
+- **`~/.config/rocket/rde-files/config.ron`** — preferências de exibição do
+  gerenciador de arquivos: `view_mode` (lista ou grade), `show_hidden`,
+  `sort_key` e `sort_ascending`. O tema visual acompanha o tema global do shell
+  em `~/.config/rocket/rde/theme.ron`.
+
+### Shell (`rde`) e demais aplicativos
+
+- **`~/.config/rocket/rde/`** — configuração do shell: `config.ron` (dock,
+  barra superior, apps fixados, papel de parede, luz laranja, autoclick etc.),
+  `theme.ron`, `capture.ron`, `greeter.ron` e, somente com consentimento,
+  `clipboard_pins.ron`. Os detalhes de cada arquivo estão nas seções acima.
+- **`rde-settings`** não possui configuração própria: ele edita
+  `~/.config/rocket/rde/config.ron`, `theme.ron`, `greeter.ron` e os arquivos
+  do sistema descritos em [Outras configurações do sistema](#outras-configurações-do-sistema).
+- **`rde-greeter`** lê `~/.config/rocket/rde/greeter.ron` (ou
+  `/etc/rde/greeter.ron` no boot) porque essa configuração é compartilhada
+  entre o Settings e a tela de login; ele não grava estado próprio.
+- **`rde-polkit-agent`** e **`rde-wallpaper`** não mantêm configuração
+  persistente própria: usam o tema/config do shell e arquivos de runtime em
+  `$XDG_RUNTIME_DIR/` (como os PIDs de instância única `rde-polkit-agent.pid`
+  e `rde-wallpaper.pid`); o wallpaper também guarda originais em
+  `~/.local/share/rocket/rde/wallpapers/originals/` e versões derivadas em
+  `~/.cache/rocket/rde/wallpapers/`.
+- **Caches do shell** que não são sessão de app ficam em
+  `~/.cache/rocket/rde/` (catálogo de aplicativos, histórico da bateria,
+  ícones de AppImage e papéis de parede derivados).
+
 ## Outras configurações do sistema
 
 As páginas **Energia**, **Rede e Wi-Fi**, **Bluetooth**, **Aplicativos padrão**
@@ -149,6 +272,23 @@ comandam os serviços e arquivos do sistema diretamente.
 - **Rede e Wi-Fi**, **Bluetooth** e **Energia** não mantêm estado próprio:
   refletem o NetworkManager (`nmcli`), o BlueZ (`bluetoothctl`) e
   `powerprofilesctl`/`systemctl`/`loginctl`/backlight a cada carregamento.
+
+## Tecla Windows/Super e Launchpad no Pila
+
+O `install-rde` configura `~/.config/pila/config.toml` com:
+
+```toml
+launcher = "/caminho/instalado/rde toggle-launcher"
+```
+
+O `rde toggle-launcher` fala com o shell em execução pelo socket
+`$XDG_RUNTIME_DIR/rde/shell.sock` (fallback `/tmp/rde-<uid>/shell.sock`). No
+Pila, um toque limpo na tecla Windows/Super executa `launcher` e abre/fecha o
+Launchpad; dois toques rápidos (dentro de 260 ms) cancelam o launcher e
+alternam a visão geral de workspaces. O instalador preserva comentários e o
+restante do `config.toml`, sobrescrevendo apenas a chave `launcher` de nível
+raiz (e usando o lar do `SUDO_USER` quando roda via `sudo`). Com
+`--no-desktop`, o `config.toml` do Pila não é alterado.
 
 ## Animação de camadas no Pila (opcional)
 

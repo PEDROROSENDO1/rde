@@ -23,23 +23,27 @@
 | `smallvec` | shell | Listas curtas da dock sem alocação |
 | `shlex` | core/platform | Parse seguro de `Exec=` |
 | `unicode-segmentation` / `unicode-width` | core | Truncamento sem quebrar emoji/acento |
-| `chrono` | shell, rde-files | Relógio/data local e datas de arquivos |
+| `chrono` | shell, rde-platform, rde-files | Relógio/data local (horário da luz laranja) e datas de arquivos |
 | `clap` | install-rde | CLI do instalador |
-| `mimalloc` | shell, rde-settings, rde-files | Alocador global |
+| `mimalloc` | shell, rde-settings, rde-files, rde-tasks | Alocador global |
 | `zeroize` | shell, rde-files | Senhas de Wi-Fi e de elevação administrativa zerizadas em memória |
 | `tempfile` | dev/core | Testes de escrita atômica |
 | `dhat` | shell (opcional) | Profiling de heap via feature `profile-dhat` |
 | `futures` | `rde-platform` | Streams de relógio/watcher |
 | `zbus` | `rde-platform`, `rde-polkit-agent` | D-Bus: UDisks2 (montagem sem senha) e agente de autenticação Polkit do RDE |
-| `wayland-client` / `wayland-protocols-wlr` | `rde-platform`, `rde-wallpaper` | `wlr-output-management` (monitores) e `wlr-layer-shell` + `wl_shm` (papel de parede) |
-| `image` | `rde-platform` | Decodificação/geração de PNG, JPEG, WebP, BMP, TIFF e GIF dos papéis de parede (AVIF via `ffmpeg`) |
-| `fast_image_resize` | `rde-platform` | Redimensionamento de imagens estáticas para a resolução exata do monitor |
+| `wayland-client` / `wayland-protocols-wlr` | `rde-platform`, `rde-wallpaper` | `wlr-output-management` (monitores), `wlr-gamma-control` (luz laranja) e `wlr-layer-shell` + `wl_shm` (papel de parede) |
+| `image` | `rde-platform` | Decodificação/geração de PNG, JPEG, WebP, BMP, TIFF e GIF dos papéis de parede e miniaturas do `rde-files` (AVIF/HEIC/SVG via fallback `ffmpeg`) |
+| `fast_image_resize` | `rde-platform` | Redimensionamento de imagens estáticas para a resolução exata do monitor e miniaturas 256 px do `rde-files` |
 | `libc` | `rde-platform` | Sinalizar/verificar o PID do daemon `rde-wallpaper`, UID atual e checagem de root em `account`, runtime de gravação |
 | `ashpd` 0.14 | `rde-platform::recording` | Portal `org.freedesktop.portal.ScreenCast` (D-Bus/zbus): seleção de monitor e FD do PipeWire |
 | `lamco-pipewire` 0.13 | `rde-platform::recording` | Leitura dos quadros do stream PipeWire em thread dedicada (`PipeWireThreadManager`, conversão BGRA) |
 | `tokio` | `rde-platform::recording` | Runtime assíncrono do cliente D-Bus/portal durante a gravação |
+| `evdev` 0.13.2 | `rde-platform::autoclick` | Ponteiro virtual via `/dev/uinput` com eixos absolutos `ABS_X`/`ABS_Y` e botões (AutoClick contínuo e script funcionam em Wayland sem protocolo do compositor) |
 | `toml` | `rde-platform::hotkeys` | Leitura/validação e inserção preservando formato de `~/.config/pila/config.toml` (`[bindings]`) |
-| `ffmpeg` (externo) | `rde-platform::capture/recording` | Encoder WebP com perdas (`libwebp`) e gravador WebM (`libvpx`/`libvpx-vp9` + `libopus`/`libvorbis`) |
+| `ffmpeg` (externo) | `rde-platform::capture/recording/thumbnail` | Encoder WebP com perdas (`libwebp`), gravador WebM (`libvpx`/`libvpx-vp9` + `libopus`/`libvorbis`) e frame representativo de miniaturas de vídeo (1 thread, timeout 8 s) |
+| `pdftoppm` / `gs` (externos) | `rde-platform::thumbnail` | Primeira página de PDF em PNG para miniatura (poppler; fallback ghostscript), com timeout e limites de tamanho |
+| `pacman` (externo) | `install-rde` | Instala o catálogo `ARCH_PACKAGE_GROUPS` de dependências oficiais do Arch Linux com `pacman -S --needed --noconfirm` (via `sudo`/`pkexec` quando necessário); `--install-deps` executa só essa etapa e o fluxo normal detecta pacotes ausentes com `pacman -Qq` e pergunta/instala antes dos arquivos |
+| `sshfs` / `ssh` (externos) | `rde-platform::vdisk` | Discos virtuais SSH/SFTP: monta cada servidor em `$XDG_RUNTIME_DIR/rocket/rde-files/vdisks/<id>` para que todo o `rde-files` (`std::fs`, cópia, miniaturas, arrastar/soltar) funcione sem camada VFS própria. Autenticação tenta `ssh-agent`/chaves primeiro (`BatchMode=yes`) e usa `SSH_ASKPASS` com arquivo temporário `0600` só quando o servidor pede senha; `fusermount3` desmonta sem root |
 | `grim` (externo) | `rde-platform::capture` | Captura Wayland `wlr-screencopy` (`PILA_OUTPUT` para monitor sob o ponteiro, `-g` para região e `-T` para janela) |
 | `slurp` (externo) | `rde-platform::capture` | Seleção interativa de região (geometria para `grim -g`) |
 
@@ -60,15 +64,19 @@ remove um import não usado. Remova o patch quando upstream corrigir.
 | `clap_complete` / `clap_mangen` | Completions e man page para `install-rde`; baixo custo. |
 | `criterion` / `divan` | Benchmarks de catálogo, busca e reconciliação de janelas. |
 | `cargo-audit` / `cargo-deny` | Podem entrar no CI. |
-| `ignore` / `rayon` | `rde-files` usa `std::fs`, cacheia os índices filtrados/ordenados e lê diretórios fora da UI thread; reavaliar `rayon` se a leitura de pastas gigantes virar gargalo e `ignore` se a busca recursiva crescer. |
+| `ignore` / `rayon` | `rde-files` usa `std::fs`, cacheia os índices filtrados/ordenados e lê diretórios fora da UI thread. As miniaturas usam um pool próprio de 1–3 threads com fila cancelável por viewport/época (`apps/rde-files/src/thumbs.rs`); `rayon` não foi adotado porque um pool paralelo fixo não oferece priorização lazy nem descarte de tarefas obsoletas. `ignore` continua candidato só se a busca recursiva crescer. |
 | `toml_edit` | Não adotado: `rde` usa RON e, para o `config.toml` do Pila, insere linhas preservando o texto com `toml` sem reformatar o arquivo. |
 | `jwalk` | Não adicionar; a própria crate recomenda alternativas. |
 | `mpris`, `networkmanager`, `bluez-async` | Evitar a stack D-Bus antiga; usar `zbus`. |
 | `notify-rust` | Só faz sentido quando houver servidor de notificações. |
 | `sys-mount` | Evitar privilégio; `rde-platform::storage` usa UDisks2 via `zbus` para montar/desmontar (política Polkit do UDisks2 não pede senha para dispositivos removíveis no usuário ativo) e mantém `lsblk`/`mount`/`umount`/`wipefs`/`mkfs.*` com `pkexec`/`sudo` para formatação e fallback. |
+| `ssh2` / `russh` / `rclone` | Não adotados para discos virtuais: um cliente SFTP embutido exigiria um VFS próprio em `fs.rs`/`ops.rs`/miniaturas ou uma implementação FUSE, aumentando muito o binário e duplicando o comportamento de `std::fs`. `rde-platform::vdisk` reutiliza o `sshfs` (FUSE) já esperado em desktop Linux e o OpenSSH do sistema; `sshfs` continua opcional e o app degrada com mensagem clara se faltar. |
 | `zip`, `tar`, `sevenz-rust` | Não adotados: `rde-platform::archive` usa `bsdtar`/libarchive (com fallbacks `tar`/`unzip`/`zip`/`7z`), cobrindo tar/tar.*/zip/7z e níveis de compressão sem aumentar o binário. |
 | `ashpd` | Adotado em `rde-platform::recording` (ScreenCast); ainda candidato para notificações/UPower no futuro. |
-| `rfd`, `regex`, `sysinfo`, `kamadak-exif`, `blake3`, `wl-clipboard-rs`, `tokio-util`, `rkyv` | Thumbnails e integrações futuras; ainda não usados por Settings/Files. |
+| `rfd`, `regex`, `sysinfo`, `kamadak-exif`, `blake3`, `wl-clipboard-rs`, `tokio-util`, `rkyv` | Não adotados nas miniaturas: o pipeline usa `image`/`fast_image_resize` + `ffmpeg`/`pdftoppm` já disponíveis, chave FNV-128 estável derivada de caminho/tamanho/mtime (`blake3` seria overkill), cache LRU próprio (`rkyv` não é necessário para PNGs) e workers `std::thread` com `Condvar`. `kamadak-exif` fica como melhoria futura para orientação de fotos; `regex`/`sysinfo` seguem para integrações futuras. |
+| `enigo` 0.6.1 | Avaliado para o AutoClick e descartado: no Wayland exige `zwlr_virtual_pointer_manager_v1` (não exposto pelo Pila) ou `libei`; `location()` não é implementado no Wayland. |
+| `uinput` 0.1.3 | Descartado: wrapper antigo (licença WTFPL); `evdev` cobre `VirtualDevice`/`AttributeSet` com manutenção ativa. |
+| `clickr` 0.1.1 / `autoclicke-rs` 0.2.0 | Avaliados como referência de implementação (ambos usam `evdev` + uinput), mas são apps CLI/GUI e não bibliotecas reutilizáveis; o worker do AutoClick foi implementado diretamente em `rde-platform::autoclick`. |
 
 ## Estado do layer-shell
 

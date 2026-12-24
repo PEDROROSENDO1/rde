@@ -8,9 +8,10 @@ rust-version.workspace = true
 ashpd.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+evdev.workspace = true
 fast_image_resize = "6.2"
 futures.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 lamco-pipewire.workspace = true
 libc = "0.2"
 notify.workspace = true
@@ -19,11 +20,15 @@ ron.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
+sctk = { package = "smithay-client-toolkit", version = "0.20", default-features = false, features = ["calloop"] }
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
+wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 xdg.workspace = true
 zbus.workspace = true
+zeroize.workspace = true

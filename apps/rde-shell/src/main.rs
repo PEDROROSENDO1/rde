@@ -25,5 +25,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    if matches!(args.first().map(String::as_str), Some("toggle-launcher")) {
+        if let Err(err) = rde_platform::ipc::toggle_launcher() {
+            eprintln!("rde toggle-launcher: {err}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     shell::run()
 }

@@ -296,6 +296,14 @@ impl AppCatalog {
             .and_then(|index| self.apps.get(*index))
     }
 
+    /// Índice do aplicativo no catálogo (mesma posição de [`apps`]).
+    pub fn index_of(&self, id: &str) -> Option<usize> {
+        self.by_id
+            .get(id)
+            .or_else(|| self.by_id.get(&id.to_lowercase()))
+            .copied()
+    }
+
     /// Índices dos apps que casam com `query`, na mesma ordem de [`apps`].
     ///
     /// O shell usa isto para cachear o resultado da busca do launcher sem
