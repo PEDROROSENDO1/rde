@@ -28,6 +28,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Commit Git embutido na compilação (ou `unknown` quando indisponível).
 pub const CURRENT_COMMIT: &str = env!("RDE_BUILD_COMMIT");
+/// Marcador presente no binário para descobrir o commit de uma instalação
+/// existente em disco (ex.: `/usr/local/bin/rde-shell`) mesmo quando o app
+/// rodando é um build de desenvolvimento em `target/release`.
+const BUILD_MARKER_PREFIX: &str = "rde-build-commit:";
+const BUILD_COMMIT_MARKER: &str = concat!("rde-build-commit:", env!("RDE_BUILD_COMMIT"));
+
+fn build_marker() -> &'static str {
+    std::hint::black_box(BUILD_COMMIT_MARKER)
+}
 
 const DEFAULT_REPO: &str = "PEDROROSENDO1/rde";
 const DEFAULT_RPILA_REPO: &str = "PEDROROSENDO1/rpila";
@@ -312,11 +321,58 @@ fn now_unix() -> u64 {
 
 /// Rótulo curto da versão/commit atual, usado na aba Sobre.
 pub fn current_label() -> String {
-    if CURRENT_COMMIT.is_empty() || CURRENT_COMMIT == "unknown" {
+    let commit = build_marker()
+        .strip_prefix(BUILD_MARKER_PREFIX)
+        .unwrap_or(CURRENT_COMMIT);
+    if commit.is_empty() || commit == "unknown" {
         format!("v{CURRENT_VERSION}")
     } else {
-        format!("v{CURRENT_VERSION} ({})", short_commit(CURRENT_COMMIT))
+        format!("v{CURRENT_VERSION} ({})", short_commit(commit))
     }
+}
+
+/// Lê o commit embutido num binário já instalado procurando o marcador
+/// `rde-build-commit:<sha>`. Retorna `None` se o binário antigo não tiver o
+/// marcador.
+fn read_build_stamp(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let prefix = std::hint::black_box(BUILD_MARKER_PREFIX).as_bytes();
+    let mut cursor = 0;
+    while let Some(relative) = bytes[cursor..]
+        .windows(prefix.len())
+        .position(|window| window == prefix)
+    {
+        let start = cursor + relative + prefix.len();
+        let commit: String = bytes[start..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_hexdigit())
+            .take(64)
+            .map(|byte| *byte as char)
+            .collect();
+        if commit.len() >= 7 {
+            return Some(commit);
+        }
+        cursor = start.max(cursor + 1);
+    }
+    None
+}
+
+/// Commit da instalação de `rde` em disco no prefixo resolvido. Binário
+/// existente sem marcador é tratado como `unknown` para forçar atualização.
+fn installed_rde_commit() -> Option<String> {
+    let bin_dir = current_bin_dir();
+    let mut found_binary = false;
+    for name in ["rde-shell", "rde"] {
+        let path = bin_dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        found_binary = true;
+        if let Some(commit) = read_build_stamp(&path) {
+            return Some(commit);
+        }
+    }
+    found_binary.then(|| "unknown".to_string())
 }
 
 fn repo_slug() -> String {
@@ -453,7 +509,9 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
     let rde_api = std::env::var("RDE_UPDATE_API_URL").ok();
     let (latest_commit, summary, published_at) =
         fetch_latest_commit("RocketDesktop", &repo, rde_api)?;
-    let rde_changed = !is_same_commit(CURRENT_COMMIT, &latest_commit);
+    let current_rde_commit =
+        installed_rde_commit().unwrap_or_else(|| CURRENT_COMMIT.to_string());
+    let rde_changed = !is_same_commit(&current_rde_commit, &latest_commit);
     let download_url = format!("https://github.com/{repo}/archive/{latest_commit}.tar.gz");
 
     let rpila_repo = rpila_repo_slug();
@@ -476,7 +534,7 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
 
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_string(),
-        current_commit: CURRENT_COMMIT.to_string(),
+        current_commit: current_rde_commit,
         latest_commit,
         summary,
         published_at,
@@ -1347,7 +1405,30 @@ fn current_bin_dir() -> PathBuf {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"))
         })
         .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
-    bin_dir.canonicalize().unwrap_or(bin_dir)
+    let bin_dir = bin_dir.canonicalize().unwrap_or(bin_dir);
+    let dev_build = bin_dir.ends_with("target/release") || bin_dir.ends_with("target/debug");
+    if !dev_build {
+        return bin_dir;
+    }
+
+    // Rodando de `target/release` (build de desenvolvimento): o prefixo do
+    // binário não é o local de instalação real. Procura uma instalação já
+    // existente para não atualizar em `~/.local` por engano enquanto a sessão
+    // usa `/usr/local`.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    for candidate in [PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")] {
+        if candidate.join("rde").is_file() || candidate.join("rde-shell").is_file() {
+            return candidate;
+        }
+    }
+    if let Some(home) = &home {
+        let candidate = home.join(".local/bin");
+        if candidate.join("rde").is_file() || candidate.join("rde-shell").is_file() {
+            return candidate;
+        }
+    }
+    home.map(|home| home.join(".local/bin"))
+        .unwrap_or_else(|| PathBuf::from("/usr/local/bin"))
 }
 
 fn installer_command(
@@ -1357,11 +1438,9 @@ fn installer_command(
 ) -> Result<Command, String> {
     let bin_dir = current_bin_dir();
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let dev_build = bin_dir.ends_with("target/release") || bin_dir.ends_with("target/debug");
-    let user_mode = dev_build
-        || home
-            .as_ref()
-            .is_some_and(|home| bin_dir.starts_with(home.join(".local")));
+    let user_mode = home
+        .as_ref()
+        .is_some_and(|home| bin_dir.starts_with(home.join(".local")));
     let prefix = bin_dir
         .parent()
         .map(Path::to_path_buf)
@@ -1515,6 +1594,32 @@ mod tests {
         assert_eq!(summary, "Add updater");
         assert_eq!(date.as_deref(), Some("2026-12-25T12:00:00Z"));
         assert!(parse_latest_commit("[]").is_err());
+    }
+
+    #[test]
+    fn reads_build_stamp_from_binary_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rde-shell");
+        fs::write(
+            &path,
+            b"ELF...rde-build-commit:0123456789abcdef0123456789abcdef01234567...rest",
+        )
+        .unwrap();
+        assert_eq!(
+            read_build_stamp(&path).as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        fs::write(
+            &path,
+            b"ELF rde-build-commit:0.1.0 ... rde-build-commit:abcdef1234567890 rest",
+        )
+        .unwrap();
+        assert_eq!(
+            read_build_stamp(&path).as_deref(),
+            Some("abcdef1234567890")
+        );
+        fs::write(&path, b"ELF sem marcador").unwrap();
+        assert_eq!(read_build_stamp(&path), None);
     }
 
     #[test]

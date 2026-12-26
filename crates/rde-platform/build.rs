@@ -7,9 +7,23 @@ fn main() {
     println!("cargo:rerun-if-env-changed=RDE_UPDATE_REPO");
 
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let head = Path::new(&manifest).join("../../.git/HEAD");
+    let git_dir = Path::new(&manifest).join("../../.git");
+    let head = git_dir.join("HEAD");
     if head.exists() {
         println!("cargo:rerun-if-changed={}", head.display());
+        // Commits movem a branch referenciada em HEAD, não o arquivo HEAD.
+        if let Ok(head_text) = std::fs::read_to_string(&head)
+            && let Some(reference) = head_text.trim().strip_prefix("ref: ")
+        {
+            let reference_path = git_dir.join(reference);
+            if reference_path.exists() {
+                println!("cargo:rerun-if-changed={}", reference_path.display());
+            }
+        }
+    }
+    let index = git_dir.join("index");
+    if index.exists() {
+        println!("cargo:rerun-if-changed={}", index.display());
     }
 
     let commit = env::var("RDE_BUILD_COMMIT")
