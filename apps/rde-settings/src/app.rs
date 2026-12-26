@@ -2254,6 +2254,10 @@ pub fn run() -> iced::Result {
             // CSD: a barra de título é desenhada pelo app (header_bar.rs).
             // No Pila/Wayland isso faz o winit pedir decoração client-side.
             decorations: false,
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "rde-settings".to_string(),
+                ..Default::default()
+            },
             ..window::Settings::default()
         });
 

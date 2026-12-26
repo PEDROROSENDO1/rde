@@ -186,7 +186,7 @@ o fluxo do Settings e o checklist de testes.
 
 ## Instalador (`install-rde`)
 
-O `install-rde` é independente de `iced`/compositor e instala os binários presentes em `target/release` (`rde`, `rde-settings`, `rde-files`, `rde-tasks`, `rde-polkit-agent`, `rde-greeter`, `rde-wallpaper`), a sessão Wayland (`extra/rde-session`), o wrapper do greeter (`extra/greetd/rde-greeter-session`) e os arquivos `.desktop`.
+O `install-rde` é independente de `iced`/compositor e instala os binários presentes em `target/release` (`rde`, `rde-settings`, `rde-files`, `rde-tasks`, `rde-terminal`, `rde-editor`, `rde-polkit-agent`, `rde-greeter`, `rde-wallpaper`), a sessão Wayland (`extra/rde-session`), o wrapper do greeter (`extra/greetd/rde-greeter-session`) e os arquivos `.desktop` dos aplicativos.
 
 ### Como funciona
 

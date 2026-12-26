@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Editor
+Comment=Editor de texto com abas do RocketDesktop
+Exec=rde-editor
+Icon=accessories-text-editor
+StartupWMClass=rde-editor
+Terminal=false
+Type=Application
+Categories=Utility;TextEditor;Core;
+Keywords=editor;text;notepad;texto;rde;

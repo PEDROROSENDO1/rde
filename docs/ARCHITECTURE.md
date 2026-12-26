@@ -306,7 +306,7 @@ Características:
 - modos: usuário (`~/.local`, respeitando `XDG_DATA_HOME`), sistema
   (`/usr/local`, exige root) e `--prefix`;
 - instala binários presentes (`rde`, `rde-settings`, `rde-files`, `rde-tasks`,
-  `rde-polkit-agent`, ...) de forma atômica (temporário no mesmo diretório +
+  `rde-terminal`, `rde-editor`, `rde-polkit-agent`, ...) de forma atômica (temporário no mesmo diretório +
   permissões + rename), permitindo sobrescrever binários em execução sem
   `ETXTBSY`;
 - instala sessão Wayland (`extra/rde-session`, `extra/desktop/rde.desktop`) e

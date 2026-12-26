@@ -31,6 +31,8 @@ const OPTIONAL_BINS: &[&str] = &[
     "rde-settings",
     "rde-files",
     "rde-tasks",
+    "rde-terminal",
+    "rde-editor",
     "rde-polkit-agent",
     "rde-greeter",
     "rde-wallpaper",
@@ -58,6 +60,8 @@ const APP_DESKTOPS: &[(&str, &str)] = &[
     ("rde-settings", "rde-settings.desktop"),
     ("rde-files", "rde-files.desktop"),
     ("rde-tasks", "rde-tasks.desktop"),
+    ("rde-terminal", "rde-terminal.desktop"),
+    ("rde-editor", "rde-editor.desktop"),
 ];
 
 /// Grupo de pacotes oficiais do Arch Linux usado pelo desktop.
@@ -2143,8 +2147,25 @@ mod tests {
             "[Desktop Entry]\nExec=rde-files %U\nType=Application\n",
         )
         .unwrap();
+        fs::write(
+            extra_desktop.join("rde-terminal.desktop"),
+            "[Desktop Entry]\nExec=rde-terminal\nType=Application\n",
+        )
+        .unwrap();
+        fs::write(
+            extra_desktop.join("rde-editor.desktop"),
+            "[Desktop Entry]\nExec=rde-editor\nType=Application\n",
+        )
+        .unwrap();
         let bin_dir = tempfile::tempdir().unwrap();
-        for name in ["rde", "rde-settings", "rde-files", "rde-polkit-agent"] {
+        for name in [
+            "rde",
+            "rde-settings",
+            "rde-files",
+            "rde-terminal",
+            "rde-editor",
+            "rde-polkit-agent",
+        ] {
             fs::write(bin_dir.path().join(name), "bin").unwrap();
         }
         let paths = InstallPaths {
@@ -2161,6 +2182,8 @@ mod tests {
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-settings")));
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-files")));
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-polkit-agent")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-terminal")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-editor")));
         assert!(!dests.contains(&PathBuf::from("/opt/rde/bin/rde-greeter")));
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-session")));
         assert!(dests.contains(&PathBuf::from(
@@ -2171,6 +2194,12 @@ mod tests {
         )));
         assert!(dests.contains(&PathBuf::from(
             "/opt/rde/share/applications/rde-files.desktop"
+        )));
+        assert!(dests.contains(&PathBuf::from(
+            "/opt/rde/share/applications/rde-terminal.desktop"
+        )));
+        assert!(dests.contains(&PathBuf::from(
+            "/opt/rde/share/applications/rde-editor.desktop"
         )));
 
         let action_content = |dest: &str| {
@@ -2195,6 +2224,14 @@ mod tests {
         assert!(
             action_content("/opt/rde/share/applications/rde-settings.desktop")
                 .contains("Exec=\"/opt/rde/bin/rde-settings\"")
+        );
+        assert!(
+            action_content("/opt/rde/share/applications/rde-terminal.desktop")
+                .contains("Exec=\"/opt/rde/bin/rde-terminal\"")
+        );
+        assert!(
+            action_content("/opt/rde/share/applications/rde-editor.desktop")
+                .contains("Exec=\"/opt/rde/bin/rde-editor\"")
         );
 
         let no_desktop = build_plan(repo.path(), bin_dir.path(), &paths, true, false).unwrap();
@@ -2240,6 +2277,30 @@ mod tests {
             .unwrap();
         assert!(greetd_cfg.contains("/opt/rde/bin/rde-greeter-session"));
         assert!(greetd_cfg.contains("user = \"greeter\""));
+    }
+
+    #[test]
+    fn desktop_assets_exist_for_all_installed_apps() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (binary, desktop) in APP_DESKTOPS {
+            assert!(
+                OPTIONAL_BINS.contains(binary),
+                "{binary} tem .desktop mas não está em OPTIONAL_BINS"
+            );
+            let path = repo.join("extra/desktop").join(desktop);
+            assert!(path.is_file(), "faltou o arquivo {}", path.display());
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("Exec={binary}")),
+                "{} não aponta para {binary}",
+                path.display()
+            );
+            assert!(
+                text.contains("Type=Application"),
+                "{} não é Type=Application",
+                path.display()
+            );
+        }
     }
 
     #[test]

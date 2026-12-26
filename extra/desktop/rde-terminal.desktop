@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Terminal
+Comment=Terminal com abas do RocketDesktop
+Exec=rde-terminal
+Icon=utilities-terminal
+StartupWMClass=rde-terminal
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;Utility;Core;
+Keywords=terminal;console;shell;cmd;rde;

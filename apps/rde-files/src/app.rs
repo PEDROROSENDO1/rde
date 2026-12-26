@@ -4162,6 +4162,10 @@ pub fn run() -> iced::Result {
             position: window::Position::Centered,
             // CSD: barra de título desenhada pelo app (header_bar.rs).
             decorations: false,
+            platform_specific: window::settings::PlatformSpecific {
+                application_id: "rde-files".to_string(),
+                ..Default::default()
+            },
             ..window::Settings::default()
         });
 
