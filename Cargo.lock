@@ -4233,6 +4233,7 @@ dependencies = [
 name = "rde-core"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "dirs 7.0.0",
  "postcard",
  "ron",

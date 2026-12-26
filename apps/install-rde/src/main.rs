@@ -2066,6 +2066,7 @@ mod tests {
             check_deps: false,
             install_deps: false,
             reinstall: false,
+            skip_deps: false,
         }
     }
 

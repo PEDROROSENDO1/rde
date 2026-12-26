@@ -8,6 +8,9 @@ pub enum WindowKind {
     Dock,
     Launcher,
     Overlay,
+    /// Tela preta de atualização, numa camada abaixo do overlay do agente
+    /// Polkit para que o diálogo de senha do `pkexec` não fique escondido.
+    Update,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -33,6 +36,8 @@ pub(super) struct LayerSyncKey {
     overlay_present: bool,
     overlay_input: OverlayInput,
     overlay_keyboard: KeyboardInteractivity,
+    update_present: bool,
+    update_active: bool,
 }
 
 #[derive(Default)]
@@ -42,9 +47,11 @@ pub struct LayerState {
     pub top_bar_window: Option<window::Id>,
     pub overlay_window: Option<window::Id>,
     pub launcher_window: Option<window::Id>,
+    pub update_window: Option<window::Id>,
     pub launcher_input: bool,
     pub overlay_input: OverlayInput,
     pub overlay_keyboard: Option<KeyboardInteractivity>,
+    pub update_active: bool,
     /// Últimas dimensões aplicadas às superfícies, para não reenviar ações
     /// idênticas a cada recarga de configuração.
     pub(super) applied_top_height: Option<u32>,
@@ -98,6 +105,31 @@ pub(super) fn overlay_layer_settings(active: bool) -> NewLayerShellSettings {
         output_option: OutputOption::None,
         events_transparent: !active,
         namespace: Some("rde-overlay".to_string()),
+    }
+}
+
+/// Superfície da tela preta de atualização.
+///
+/// Fica na camada `Top` (com teclado exclusivo enquanto ativa), e não em
+/// `Overlay`: assim o overlay do `rde-polkit-agent` (que também usa `Overlay`)
+/// fica sempre acima dela e o diálogo de senha do `pkexec` continua visível e
+/// clicável durante a instalação. Uma superfície `Top` com teclado exclusivo
+/// também não é coberta por janelas em tela cheia.
+pub(super) fn update_layer_settings(active: bool) -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: None,
+        layer: Layer::Top,
+        anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+        exclusive_zone: Some(-1),
+        margin: Some((0, 0, 0, 0)),
+        keyboard_interactivity: if active {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        },
+        output_option: OutputOption::None,
+        events_transparent: !active,
+        namespace: Some("rde-update".to_string()),
     }
 }
 
@@ -191,7 +223,8 @@ impl Shell {
 
     /// Região de input e teclado desejados para a superfície de overlay.
     fn desired_overlay_state(&self) -> (OverlayInput, KeyboardInteractivity) {
-        let overlay_active = self.overlays.is_open();
+        let updating = matches!(self.overlays.surface, Overlay::Updating(_));
+        let overlay_active = self.overlays.is_open() && !updating;
         let desired = if self.autoclick.is_capturing() {
             OverlayInput::Full
         } else if let Some(menu) = self.overlays.menu_bar_open() {
@@ -273,6 +306,7 @@ impl Shell {
         let dock_full =
             self.dock.hovered || self.animations.dock_reveal.value() > 0.005 || !self.dock.autohide;
         let (overlay_input, overlay_keyboard) = self.desired_overlay_state();
+        let update_active = matches!(self.overlays.surface, Overlay::Updating(_));
         let key = LayerSyncKey {
             dock_present,
             dock_io_ready: self.dock.io_ready,
@@ -282,6 +316,8 @@ impl Shell {
             overlay_present: self.layer.overlay_window.is_some(),
             overlay_input,
             overlay_keyboard,
+            update_present: self.layer.update_window.is_some(),
+            update_active,
         };
         if self.layer.sync_key.as_ref() == Some(&key) {
             return Task::none();
@@ -373,7 +409,7 @@ impl Shell {
         // Overlay persistente (menus, Control Center, dock menu e diálogos).
         // Com um menu da barra aberto a região cobre só o retângulo do popup:
         // a barra continua recebendo hover para trocar de menu.
-        let overlay_active = self.overlays.is_open();
+        let overlay_active = self.overlays.is_open() && !update_active;
         if self.layer.overlay_window.is_none() {
             let id = window::Id::unique();
             self.layer.overlay_window = Some(id);
@@ -416,6 +452,40 @@ impl Shell {
             }
         }
 
+        // Tela de atualização persistente na camada Top: fica abaixo do
+        // overlay do Polkit, mas acima de janelas e da barra/dock.
+        if self.layer.update_window.is_none() {
+            let id = window::Id::unique();
+            self.layer.update_window = Some(id);
+            self.layer.update_active = update_active;
+            self.layer.windows.insert(id, WindowKind::Update);
+            tasks.push(Task::done(Message::NewLayerShell {
+                settings: update_layer_settings(update_active),
+                id,
+            }));
+        } else if let Some(id) = self.layer.update_window
+            && self.layer.update_active != update_active
+        {
+            self.layer.update_active = update_active;
+            tasks.push(Task::done(Message::SetInputRegion {
+                id,
+                callback: if update_active {
+                    full_input_region()
+                } else {
+                    empty_input_region()
+                },
+            }));
+            let keyboard_interactivity = if update_active {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::None
+            };
+            tasks.push(Task::done(Message::KeyboardInteractivityChange {
+                id,
+                keyboard_interactivity,
+            }));
+        }
+
         Task::batch(tasks)
     }
 
@@ -438,10 +508,26 @@ impl Shell {
                     Space::new().width(Length::Fill).height(Length::Fill).into()
                 }
             }
-            Some(WindowKind::Overlay) => match self.overlay_content() {
-                Some(overlay) => overlay,
-                None => Space::new().width(Length::Fill).height(Length::Fill).into(),
-            },
+            Some(WindowKind::Overlay) => {
+                if matches!(self.overlays.surface, Overlay::Updating(_)) {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                } else {
+                    match self.overlay_content() {
+                        Some(overlay) => overlay,
+                        None => Space::new().width(Length::Fill).height(Length::Fill).into(),
+                    }
+                }
+            }
+            Some(WindowKind::Update) => {
+                if matches!(self.overlays.surface, Overlay::Updating(_)) {
+                    match self.overlay_content() {
+                        Some(overlay) => overlay,
+                        None => Space::new().width(Length::Fill).height(Length::Fill).into(),
+                    }
+                } else {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                }
+            }
             // A superfície inicial do daemon é a barra superior.
             None => container(ui::top_bar::view(
                 &self.theme,

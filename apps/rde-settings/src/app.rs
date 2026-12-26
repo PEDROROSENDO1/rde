@@ -1947,6 +1947,7 @@ impl SettingsApp {
                     ));
                     return Task::none();
                 };
+                rde_core::append_log("settings", "usuário solicitou instalação da atualização");
                 match update_platform::start_update_install(info, false) {
                     Ok(()) => {
                         self.update_installing = true;
@@ -1956,6 +1957,10 @@ impl SettingsApp {
                             Some((true, "Iniciando atualização…".to_string()));
                     }
                     Err(err) => {
+                        rde_core::append_log(
+                            "settings",
+                            &format!("não foi possível iniciar a atualização: {err}"),
+                        );
                         self.update_status = Some((false, err));
                     }
                 }
@@ -1965,7 +1970,9 @@ impl SettingsApp {
                 self.update_status = Some((true, "Atualização adiada.".to_string()));
             }
             Message::UpdateProgressPolled => {
-                let Some(progress) = update_platform::read_progress() else {
+                let Some(progress) =
+                    update_platform::recover_stale_update().or_else(update_platform::read_progress)
+                else {
                     return Task::none();
                 };
                 self.update_progress = Some(progress.clone());

@@ -13,7 +13,7 @@
 
 use crate::archive;
 use crate::cmd;
-use rde_core::{cache_dir, write_atomic};
+use rde_core::{append_log, cache_dir, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -319,6 +319,13 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// Grava uma linha no log persistente (`~/.config/rocket/log.txt`) com o
+/// escopo `update`. Usado nas etapas críticas para diagnosticar falhas mesmo
+/// depois de reiniciar o computador.
+fn update_log(message: impl AsRef<str>) {
+    append_log("update", message.as_ref());
+}
+
 /// Rótulo curto da versão/commit atual, usado na aba Sobre.
 pub fn current_label() -> String {
     let commit = build_marker()
@@ -507,8 +514,11 @@ fn fetch_latest_commit(
 pub fn check_for_update() -> Result<UpdateInfo, String> {
     let repo = repo_slug();
     let rde_api = std::env::var("RDE_UPDATE_API_URL").ok();
-    let (latest_commit, summary, published_at) =
-        fetch_latest_commit("RocketDesktop", &repo, rde_api)?;
+    let (latest_commit, summary, published_at) = fetch_latest_commit("RocketDesktop", &repo, rde_api)
+        .map_err(|err| {
+            update_log(format!("falha ao verificar atualização do RocketDesktop ({repo}): {err}"));
+            err
+        })?;
     let current_rde_commit =
         installed_rde_commit().unwrap_or_else(|| CURRENT_COMMIT.to_string());
     let rde_changed = !is_same_commit(&current_rde_commit, &latest_commit);
@@ -517,7 +527,10 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
     let rpila_repo = rpila_repo_slug();
     let rpila_api = std::env::var("RDE_RPILA_API_URL").ok();
     let (rpila_latest, rpila_summary, _) =
-        fetch_latest_commit("rpila", &rpila_repo, rpila_api)?;
+        fetch_latest_commit("rpila", &rpila_repo, rpila_api).map_err(|err| {
+            update_log(format!("falha ao verificar atualização do rpila ({rpila_repo}): {err}"));
+            err
+        })?;
     let pila_path = installed_pila_path();
     let rpila_current = pila_path
         .as_deref()
@@ -531,6 +544,13 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
         "https://github.com/{rpila_repo}/archive/{rpila_latest}.tar.gz"
     );
     let available = rde_changed || rpila_available;
+    update_log(format!(
+        "verificação: rde {:.9} -> {:.9} (disponível={rde_changed}); rpila {:?} -> {:.9} (disponível={rpila_available})",
+        current_rde_commit,
+        latest_commit,
+        rpila_current.as_deref().unwrap_or("desconhecido"),
+        rpila_latest,
+    ));
 
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_string(),
@@ -592,6 +612,156 @@ struct UpdateLock {
     path: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LockOwner {
+    pid: u32,
+    start_time: Option<u64>,
+}
+
+/// Campo 22 de `/proc/<pid>/stat` (instante de início do processo em ticks).
+/// Juntamente com o PID evita confundir um processo novo que reutilizou o PID
+/// antigo com o worker de atualização que morreu.
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn parse_lock_owner(text: &str) -> Option<LockOwner> {
+    let mut lines = text.lines();
+    let pid = lines.next()?.trim().parse::<u32>().ok()?;
+    let start_time = lines
+        .next()
+        .and_then(|line| line.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0);
+    Some(LockOwner { pid, start_time })
+}
+
+fn lock_owner_contents() -> String {
+    let pid = std::process::id();
+    match proc_start_time(pid) {
+        Some(start) => format!("{pid}\n{start}\n"),
+        None => format!("{pid}\n"),
+    }
+}
+
+fn proc_start_unix(pid: u32) -> Option<f64> {
+    let start_ticks = proc_start_time(pid)?;
+    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let boot_time = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("btime "))?
+        .trim()
+        .parse::<u64>()
+        .ok()?;
+    // SAFETY: sysconf(_SC_CLK_TCK) não tem efeitos colaterais.
+    let ticks_per_sec = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    Some(boot_time as f64 + start_ticks as f64 / ticks_per_sec)
+}
+
+fn lock_owner_alive(owner: LockOwner, lock_modified: Option<SystemTime>) -> bool {
+    if !Path::new(&format!("/proc/{}", owner.pid)).exists() {
+        return false;
+    }
+    match owner.start_time {
+        Some(start) => proc_start_time(owner.pid) == Some(start),
+        None => {
+            // Bloqueios de versões antigas só têm o PID. Compara o início do
+            // processo com a data do arquivo para não confundir um PID
+            // reutilizado após o reboot com o worker antigo.
+            let Some(lock_time) = lock_modified
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs_f64())
+            else {
+                return true;
+            };
+            proc_start_unix(owner.pid)
+                .map(|started| started <= lock_time + 1.0)
+                .unwrap_or(true)
+        }
+    }
+}
+
+fn lock_file_alive(path: &Path) -> bool {
+    match fs::read_to_string(path) {
+        Ok(text) => {
+            let modified = fs::metadata(path)
+                .and_then(|meta| meta.modified())
+                .ok();
+            match parse_lock_owner(&text) {
+                Some(owner) => lock_owner_alive(owner, modified),
+                // Arquivo recém-criado e ainda sem conteúdo: não tratar como
+                // obsoleto para não roubar o bloqueio de outra instância.
+                None => modified
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age < Duration::from_secs(10)),
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        // Sem permissão para ler: assume que pode estar ativo.
+        Err(_) => true,
+    }
+}
+
+/// `true` enquanto o processo que iniciou a atualização ainda está vivo.
+///
+/// Usado para não exibir a tela preta de atualização para um progresso órfão
+/// deixado por um desligamento/crash anterior.
+pub fn update_is_running() -> bool {
+    cache_dir()
+        .map(|dir| lock_file_alive(&dir.join(LOCK_FILE)))
+        .unwrap_or(false)
+}
+
+fn cleanup_dead_lock() -> Option<LockOwner> {
+    let dir = cache_dir()?;
+    let path = dir.join(LOCK_FILE);
+    if !path.exists() || lock_file_alive(&path) {
+        return None;
+    }
+    let owner = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| parse_lock_owner(&text));
+    let _ = fs::remove_file(&path);
+    owner
+}
+
+/// Detecta e finaliza um progresso que ficou em `is_running()` sem worker
+/// ativo (ex.: o computador foi desligado no meio da atualização).
+///
+/// Retorna o progresso convertido em `Failed`, que também fica persistido para
+/// o Settings mostrar e para o log registrar o que estava acontecendo.
+pub fn recover_stale_update() -> Option<UpdateProgress> {
+    let progress = read_progress()?;
+    if !progress.stage.is_running() || update_is_running() {
+        return None;
+    }
+    let owner = cleanup_dead_lock();
+    let percent = progress.percent.unwrap_or(0);
+    let message = progress.message.trim();
+    let error = format!(
+        "A atualização anterior foi interrompida antes de terminar (etapa {:?}, {}%{}). Verifique ~/.config/rocket/log.txt.",
+        progress.stage,
+        percent,
+        if message.is_empty() {
+            String::new()
+        } else {
+            format!(", mensagem: {message}")
+        }
+    );
+    update_log(format!(
+        "progresso órfão detectado: etapa={:?} percent={} mensagem={:?} lock_pid={:?} atualizado_em={} motivo=sem worker ativo",
+        progress.stage,
+        percent,
+        message,
+        owner.map(|owner| owner.pid),
+        progress.updated_at,
+    ));
+    let failed = UpdateProgress::failed(error, progress.shutdown_after);
+    write_progress(&failed);
+    Some(failed)
+}
+
 impl UpdateLock {
     fn acquire() -> Result<Self, String> {
         let dir = cache_dir().ok_or_else(|| {
@@ -607,34 +777,31 @@ impl UpdateLock {
             .open(&path)
         {
             Ok(mut file) => {
-                let _ = write!(file, "{}", std::process::id());
+                let _ = write!(file, "{}", lock_owner_contents());
                 Ok(Self { path })
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let stale = fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok())
-                    .map(|pid| !Path::new(&format!("/proc/{pid}")).exists())
-                    .unwrap_or_else(|| {
-                        fs::metadata(&path)
-                            .and_then(|meta| meta.modified())
-                            .ok()
-                            .and_then(|modified| modified.elapsed().ok())
-                            .is_some_and(|age| age > Duration::from_secs(2 * 60 * 60))
-                    });
-                if stale {
-                    let _ = fs::remove_file(&path);
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .map_err(|err| {
-                            format!("não foi possível reservar o bloqueio de atualização: {err}")
-                        })?;
-                    let _ = write!(file, "{}", std::process::id());
-                    return Ok(Self { path });
+                if lock_file_alive(&path) {
+                    update_log(format!(
+                        "bloqueio de atualização já está ativo em {}",
+                        path.display()
+                    ));
+                    return Err("uma atualização já está em andamento.".to_string());
                 }
-                Err("uma atualização já está em andamento.".to_string())
+                update_log(format!(
+                    "removendo bloqueio obsoleto de atualização em {}",
+                    path.display()
+                ));
+                let _ = fs::remove_file(&path);
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|err| {
+                        format!("não foi possível reservar o bloqueio de atualização: {err}")
+                    })?;
+                let _ = write!(file, "{}", lock_owner_contents());
+                Ok(Self { path })
             }
             Err(err) => Err(format!(
                 "não foi possível reservar o bloqueio de atualização: {err}"
@@ -653,6 +820,7 @@ struct ProgressEmitter {
     last_emit: Instant,
     last_stage: Option<UpdateStage>,
     last_percent: Option<u8>,
+    last_logged_stage: Option<UpdateStage>,
 }
 
 impl ProgressEmitter {
@@ -661,6 +829,7 @@ impl ProgressEmitter {
             last_emit: Instant::now() - Duration::from_secs(10),
             last_stage: None,
             last_percent: None,
+            last_logged_stage: None,
         }
     }
 
@@ -677,6 +846,22 @@ impl ProgressEmitter {
         self.last_stage = Some(progress.stage);
         self.last_percent = progress.percent;
         write_progress(&progress);
+        if self.last_logged_stage != Some(progress.stage) || progress.stage.is_finished() {
+            self.last_logged_stage = Some(progress.stage);
+            update_log(format!(
+                "etapa {:?}: {} ({}%, shutdown_after={})",
+                progress.stage,
+                progress.message,
+                progress
+                    .percent
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "?".to_string()),
+                progress.shutdown_after,
+            ));
+            if let Some(error) = progress.error.as_deref() {
+                update_log(format!("erro da atualização: {error}"));
+            }
+        }
     }
 }
 
@@ -685,6 +870,17 @@ impl ProgressEmitter {
 /// Quando `shutdown_after` é `true`, o computador é desligado ao final da
 /// instalação (usado por “Atualizar e desligar”).
 pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<(), String> {
+    update_log(format!(
+        "iniciando atualização: pid={} shutdown_after={} rde={} ({:.9} -> {:.9}) rpila_available={} ({:?} -> {:?})",
+        std::process::id(),
+        shutdown_after,
+        info.rde_available(),
+        info.current_commit,
+        info.latest_commit,
+        info.rpila_available,
+        info.rpila_current_commit.as_deref().unwrap_or("desconhecido"),
+        info.rpila_latest_commit.as_deref().unwrap_or("desconhecido"),
+    ));
     let lock = UpdateLock::acquire()?;
     let message = if shutdown_after {
         "Preparando atualização antes de desligar…"
@@ -705,9 +901,11 @@ pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<()
         .spawn(move || {
             let _lock = lock;
             let mut emitter = ProgressEmitter::new();
+            update_log("worker de atualização iniciado");
             let result = run_install(&info, shutdown_after, &mut emitter);
             match result {
                 Ok(message) => {
+                    update_log(format!("atualização concluída: {message}"));
                     if shutdown_after {
                         emitter.emit(UpdateProgress::done(message, true));
                         if let Err(err) = trigger_poweroff() {
@@ -722,11 +920,17 @@ pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<()
                 }
                 Err(err) => {
                     tracing::warn!(%err, "falha ao atualizar o RocketDesktop");
+                    update_log(format!("atualização falhou: {err}"));
                     emitter.emit(UpdateProgress::failed(err, shutdown_after));
                 }
             }
+            update_log("worker de atualização encerrado");
         });
-    spawn.map_err(|err| format!("não foi possível iniciar a atualização: {err}"))?;
+    if let Err(err) = spawn {
+        let message = format!("não foi possível iniciar a atualização: {err}");
+        update_log(&message);
+        return Err(message);
+    }
     Ok(())
 }
 
@@ -744,6 +948,10 @@ fn run_install(
     let work_dir = work.path();
     let rde_needed = info.rde_available();
     let rpila_needed = info.rpila_available;
+    update_log(format!(
+        "run_install: work_dir={} rde_needed={rde_needed} rpila_needed={rpila_needed}",
+        work_dir.display()
+    ));
     let mut updated = Vec::new();
 
     if rpila_needed {
@@ -800,10 +1008,21 @@ fn install_rde_component(
         "Extraindo atualização do RocketDesktop…",
         shutdown_after,
     ));
-    archive::extract_archive(&archive_path, &extract_dir)?;
+    update_log(format!(
+        "extraindo pacote do RocketDesktop em {}",
+        extract_dir.display()
+    ));
+    archive::extract_archive(&archive_path, &extract_dir).map_err(|err| {
+        update_log(format!("falha ao extrair RocketDesktop: {err}"));
+        err
+    })?;
     let repo_dir = find_extracted_project(&extract_dir).ok_or_else(|| {
         "o pacote do RocketDesktop baixado não contém a raiz do projeto".to_string()
     })?;
+    update_log(format!(
+        "projeto RocketDesktop extraído em {}",
+        repo_dir.display()
+    ));
 
     // `target/` fica dentro da pasta temporária em `/tmp` e é removido ao
     // final da atualização, evitando encher o cache/`target` do usuário.
@@ -885,10 +1104,21 @@ fn install_rpila_component(
         "Extraindo atualização do rpila…",
         shutdown_after,
     ));
-    archive::extract_archive(&archive_path, &extract_dir)?;
+    update_log(format!(
+        "extraindo pacote do rpila em {}",
+        extract_dir.display()
+    ));
+    archive::extract_archive(&archive_path, &extract_dir).map_err(|err| {
+        update_log(format!("falha ao extrair rpila: {err}"));
+        err
+    })?;
     let repo_dir = find_extracted_project(&extract_dir).ok_or_else(|| {
         "o pacote do rpila baixado não contém a raiz do projeto".to_string()
     })?;
+    update_log(format!(
+        "projeto rpila extraído em {}",
+        repo_dir.display()
+    ));
 
     // Também compila em `/tmp`; o `target/` é descartado junto com o temporário.
     let target_dir = work_dir.join("target-rpila");
@@ -929,7 +1159,9 @@ fn download_update(
     eta_after_download: u64,
     emitter: &mut ProgressEmitter,
 ) -> Result<(), String> {
+    update_log(format!("download iniciado: {url} -> {}", dest.display()));
     let total = remote_content_length(url);
+    update_log(format!("tamanho remoto: {total:?}"));
     let started = Instant::now();
     emitter.emit(UpdateProgress::new(
         UpdateStage::Downloading,
@@ -1021,15 +1253,22 @@ fn download_update(
         .unwrap_or_default();
     if !status.success() {
         let detail = stderr.trim();
-        return Err(if detail.is_empty() {
+        let error = if detail.is_empty() {
             format!("curl terminou com {status}")
         } else {
             format!("falha no download: {detail}")
-        });
+        };
+        update_log(format!("download falhou após {downloaded} bytes: {error}"));
+        return Err(error);
     }
     if downloaded == 0 {
+        update_log("download vazio");
         return Err("o download da atualização retornou um arquivo vazio".to_string());
     }
+    update_log(format!(
+        "download concluído: {downloaded} bytes em {:.1}s",
+        started.elapsed().as_secs_f64()
+    ));
     emitter.emit(UpdateProgress::new(
         UpdateStage::Downloading,
         Some(scaled_percent(base, width, 30)),
@@ -1125,7 +1364,15 @@ fn build_project(
     ));
 
     let started = Instant::now();
-    let mut command = Command::new(find_cargo());
+    let cargo = find_cargo();
+    update_log(format!(
+        "compilando em {} com {} {:?} (target={}, {commit_env}={commit})",
+        repo_dir.display(),
+        cargo.to_string_lossy(),
+        args,
+        target_dir.display()
+    ));
+    let mut command = Command::new(cargo);
     command
         .args(args)
         .current_dir(repo_dir)
@@ -1167,12 +1414,20 @@ fn install_built(
     let release_dir = target_dir.join("release");
     let installer = release_dir.join("install-rde");
     if !installer.is_file() {
-        return Err(format!(
+        let message = format!(
             "o instalador não foi encontrado em {}",
             installer.display()
-        ));
+        );
+        update_log(&message);
+        return Err(message);
     }
 
+    update_log(format!(
+        "instalando RocketDesktop com {} (repo={}, bin_dir={})",
+        installer.display(),
+        repo_dir.display(),
+        release_dir.display()
+    ));
     let command = installer_command(&installer, repo_dir, &release_dir)?;
     let started = Instant::now();
     emitter.emit(UpdateProgress::new(
@@ -1238,6 +1493,13 @@ fn install_rpila_binary(
         shutdown_after,
     ));
 
+    update_log(format!(
+        "instalando rpila: script={} source={} destino={} prefixo={}",
+        script.display(),
+        source.display(),
+        dest.display(),
+        prefix.display()
+    ));
     if script.is_file() {
         // O `scripts/install --no-build` do rpila instala todos os arquivos
         // dele (binário pila, pila-session, pila-check, pila-report, sessão
@@ -1490,13 +1752,29 @@ fn run_streaming(
     mut on_line: impl FnMut(&str),
 ) -> Result<(), String> {
     let program = command.get_program().to_string_lossy().to_string();
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().to_string())
+        .collect();
+    update_log(format!(
+        "executando comando: {program} {}",
+        args.join(" ")
+    ));
+    if program == "pkexec" || program.ends_with("/pkexec") {
+        update_log("solicitando autenticação administrativa via Polkit (pkexec)");
+    }
+    let started = Instant::now();
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => format!("'{program}' não está instalado"),
-        _ => format!("falha ao executar {program}: {err}"),
+    let mut child = command.spawn().map_err(|err| {
+        let message = match err.kind() {
+            std::io::ErrorKind::NotFound => format!("'{program}' não está instalado"),
+            _ => format!("falha ao executar {program}: {err}"),
+        };
+        update_log(format!("falha ao iniciar comando {program}: {message}"));
+        message
     })?;
 
     let (sender, receiver) = mpsc::channel::<String>();
@@ -1543,15 +1821,23 @@ fn run_streaming(
     let status = child
         .wait()
         .map_err(|err| format!("falha ao aguardar {program}: {err}"))?;
+    let elapsed = started.elapsed().as_secs_f64();
     if status.success() {
+        update_log(format!(
+            "comando concluído: {program} em {elapsed:.1}s"
+        ));
         return Ok(());
     }
     let detail = tail.join("\n");
-    Err(if detail.trim().is_empty() {
+    let error = if detail.trim().is_empty() {
         format!("{program} terminou com {status}")
     } else {
         format!("{program} terminou com {status}:\n{detail}")
-    })
+    };
+    update_log(format!(
+        "comando falhou após {elapsed:.1}s: {error}"
+    ));
+    Err(error)
 }
 
 /// Desliga o computador após a atualização.
@@ -1672,5 +1958,24 @@ mod tests {
         assert_eq!(progress.stage, UpdateStage::Failed);
         assert!(progress.screen_text().contains("sem rede"));
         assert!(progress.screen_text().contains("Esc"));
+    }
+
+    #[test]
+    fn parses_lock_owner_formats() {
+        let owner = parse_lock_owner("1234\n56789\n").unwrap();
+        assert_eq!(owner.pid, 1234);
+        assert_eq!(owner.start_time, Some(56789));
+        let legacy = parse_lock_owner("1234").unwrap();
+        assert_eq!(legacy.pid, 1234);
+        assert_eq!(legacy.start_time, None);
+        assert!(parse_lock_owner("").is_none());
+    }
+
+    #[test]
+    fn dead_pid_lock_is_not_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.lock");
+        fs::write(&path, format!("{}\n1\n", u32::MAX)).unwrap();
+        assert!(!lock_file_alive(&path));
     }
 }

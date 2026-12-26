@@ -228,6 +228,7 @@ fn capture_event(
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::fmt::writer::MakeWriterExt as _;
     // `wgpu_hal` loga um aviso inofensivo quando o Vulkan não expõe
     // `VK_EXT_physical_device_drm`; `layershellev` loga "mouse hasn't entered."
     // em eventos de ponteiro fora da superfície (comportamento normal ao
@@ -235,9 +236,12 @@ fn init_tracing() {
     // preservamos os avisos do restante do sistema.
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("rde=info,warn,wgpu_hal=error,layershellev=error"));
+    let writer = std::io::stderr.and(rde_core::file_log_writer);
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_ansi(false)
+        .with_writer(writer)
         .try_init();
 }
 
@@ -651,13 +655,14 @@ impl Shell {
             _ => None,
         };
         let was_launcher = self.launcher.open;
-        let was_overlay = self.overlays.is_open();
+        let was_updating = matches!(self.overlays.surface, Overlay::Updating(_));
+        let was_overlay = self.overlays.is_open() && !was_updating;
         let task = self.update_inner(message);
         if self.layer_shell {
             if let Some(id) = redraw_window {
                 iced_layershell::damage::mark_dirty(id);
             }
-            self.mark_surfaces_dirty(mask, was_launcher, was_overlay);
+            self.mark_surfaces_dirty(mask, was_launcher, was_overlay, was_updating);
             Task::batch([task, self.sync_layer_windows()])
         } else {
             task
@@ -680,7 +685,13 @@ impl Shell {
         mask
     }
 
-    fn mark_surfaces_dirty(&self, mask: DirtyMask, was_launcher: bool, was_overlay: bool) {
+    fn mark_surfaces_dirty(
+        &self,
+        mask: DirtyMask,
+        was_launcher: bool,
+        was_overlay: bool,
+        was_updating: bool,
+    ) {
         if mask.all {
             iced_layershell::damage::mark_all();
             return;
@@ -707,9 +718,17 @@ impl Shell {
         {
             iced_layershell::damage::mark_dirty(id);
         }
+        let updating = matches!(self.overlays.surface, Overlay::Updating(_));
+        let overlay_open = self.overlays.is_open() && !updating;
         if mask.overlay
-            && (was_overlay || self.overlays.is_open())
+            && (was_overlay || overlay_open)
             && let Some(id) = self.layer.overlay_window
+        {
+            iced_layershell::damage::mark_dirty(id);
+        }
+        if mask.overlay
+            && (was_updating || updating)
+            && let Some(id) = self.layer.update_window
         {
             iced_layershell::damage::mark_dirty(id);
         }

@@ -73,8 +73,13 @@ impl AgentApp {
 
         let (tx, rx) = futures::channel::mpsc::unbounded::<UiEvent>();
         let _ = EVENT_RECEIVER.set(Mutex::new(Some(rx)));
+        rde_core::append_log("polkit", "agente Polkit iniciado");
         if let Err(err) = agent::spawn_service(tx) {
             tracing::warn!(%err, "não foi possível iniciar o agente Polkit");
+            rde_core::append_log(
+                "polkit",
+                &format!("não foi possível iniciar o agente Polkit: {err}"),
+            );
         }
 
         let layer_shell = use_layer_shell();
@@ -165,6 +170,12 @@ impl AgentApp {
                         .find(|identity| identity.kind == "unix-user")
                         .map(|identity| identity.username.clone())
                         .unwrap_or_else(|| "usuário".to_string());
+                    rde_core::append_log(
+                        "polkit",
+                        &format!(
+                            "autenticação solicitada: ação={action_id} usuário={username} mensagem={message:?}"
+                        ),
+                    );
                     let was_empty = self.sessions.is_empty();
                     self.sessions.push_back(AuthSession {
                         cookie,
@@ -217,6 +228,10 @@ impl AgentApp {
                 }
                 UiEvent::Finished { cookie, success } => {
                     tracing::debug!(%cookie, success, "sessão de autenticação encerrada");
+                    rde_core::append_log(
+                        "polkit",
+                        &format!("autenticação encerrada: cookie={cookie} sucesso={success}"),
+                    );
                     if let Some(index) = self
                         .sessions
                         .iter()
@@ -249,6 +264,10 @@ impl AgentApp {
                     if session.waiting {
                         return Task::none();
                     }
+                    rde_core::append_log(
+                        "polkit",
+                        &format!("senha enviada para autenticação: ação={}", session.action_id),
+                    );
                     let password = std::mem::take(&mut session.password);
                     session.waiting = true;
                     session.error = None;
@@ -260,6 +279,7 @@ impl AgentApp {
                 }
             }
             Message::Cancel => {
+                rde_core::append_log("polkit", "autenticação cancelada pelo usuário");
                 return self.cancel_active();
             }
             // Ações internas geradas por `#[to_layer_message]` são tratadas

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+chrono.workspace = true
 dirs.workspace = true
 postcard.workspace = true
 ron.workspace = true

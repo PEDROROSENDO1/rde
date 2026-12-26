@@ -10,6 +10,7 @@
 pub mod app;
 pub mod autoclick_script;
 pub mod config;
+pub mod logging;
 pub mod night_light;
 pub mod theme;
 
@@ -31,6 +32,7 @@ pub use config::{
     config_path, data_dir, greeter_config_path, launchpad_folder_token, theme_path,
     wallpaper_cache_dir, wallpapers_dir, write_atomic, write_atomic_bytes,
 };
+pub use logging::{FileLogWriter, append_log, file_log_writer, log_file_path};
 pub use night_light::{
     DEFAULT_END_TIME, DEFAULT_START_TIME, DEFAULT_TEMPERATURE_K, MAX_TEMPERATURE_K,
     MIN_TEMPERATURE_K, NightLightConfig, format_hhmm, intensity_from_temperature, parse_hhmm,

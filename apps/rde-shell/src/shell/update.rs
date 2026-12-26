@@ -36,13 +36,28 @@ impl Default for UpdateState {
 impl Shell {
     /// Adota uma atualização que já esteja rodando (ex.: iniciada pelo
     /// Settings antes de o shell abrir) para mostrar a tela preta.
+    ///
+    /// Um progresso que ficou "rodando" após um reboot/crash sem worker ativo
+    /// é marcado como falho em vez de prender o shell na tela preta.
     pub(super) fn adopt_running_update(&mut self) {
+        if let Some(failed) = update_platform::recover_stale_update() {
+            self.update.progress = Some(failed);
+            return;
+        }
         let Some(progress) = update_platform::read_progress() else {
             return;
         };
-        if !progress.stage.is_running() || !progress_is_recent(&progress) {
+        if !progress.stage.is_running() || !update_platform::update_is_running() {
             return;
         }
+        rde_core::append_log(
+            "shell",
+            &format!(
+                "adotando atualização em andamento no boot: {:?} ({}%)",
+                progress.stage,
+                progress.percent.unwrap_or(0)
+            ),
+        );
         self.update.installing = true;
         self.update.progress = Some(progress.clone());
         self.overlays.show(Overlay::Updating(progress));
@@ -97,6 +112,10 @@ impl Shell {
                 self.overlays.show(Overlay::Updating(progress));
             }
             Err(err) => {
+                rde_core::append_log(
+                    "shell",
+                    &format!("não foi possível iniciar a instalação: {err}"),
+                );
                 self.show_update_failed(err, shutdown_after);
             }
         }
@@ -158,6 +177,7 @@ impl Shell {
     pub(super) fn handle_update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::UpdateCheckNow => {
+                rde_core::append_log("shell", "verificação manual de atualização solicitada");
                 return self.start_update_check().unwrap_or_else(Task::none);
             }
             Message::UpdateCheckTick => {
@@ -179,6 +199,13 @@ impl Shell {
                 match result {
                     Ok(info) if info.available => {
                         let dismiss_key = info.dismiss_key();
+                        rde_core::append_log(
+                            "shell",
+                            &format!(
+                                "atualização disponível: {}",
+                                info.summary_lines().join(" | ")
+                            ),
+                        );
                         if self.update.installing
                             || self.update.dismissed.as_deref() == Some(dismiss_key.as_str())
                         {
@@ -195,6 +222,10 @@ impl Shell {
                     }
                     Err(err) => {
                         tracing::warn!(%err, "falha ao verificar atualizações");
+                        rde_core::append_log(
+                            "shell",
+                            &format!("falha ao verificar atualizações: {err}"),
+                        );
                     }
                 }
             }
@@ -207,6 +238,7 @@ impl Shell {
                     let Some(info) = info else {
                         return Task::none();
                     };
+                    rde_core::append_log("shell", "usuário aceitou a atualização");
                     return self.begin_install(info, false);
                 }
                 if let Some(info) = &info {
@@ -230,6 +262,10 @@ impl Shell {
                     if matches!(self.overlays.surface, Overlay::Updating(_)) {
                         self.overlays.close();
                     }
+                    return Task::none();
+                }
+                if let Some(failed) = update_platform::recover_stale_update() {
+                    self.apply_update_progress(failed);
                     return Task::none();
                 }
                 if let Some(progress) = update_platform::read_progress() {
@@ -263,6 +299,10 @@ impl Shell {
                         }
                     }
                     Err(err) => {
+                        rde_core::append_log(
+                            "shell",
+                            &format!("falha ao verificar atualização antes de desligar: {err}"),
+                        );
                         self.show_update_failed(
                             format!("não foi possível verificar atualizações: {err}"),
                             true,
@@ -274,12 +314,4 @@ impl Shell {
         }
         Task::none()
     }
-}
-
-fn progress_is_recent(progress: &UpdateProgress) -> bool {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    now.saturating_sub(progress.updated_at) <= 15 * 60
 }

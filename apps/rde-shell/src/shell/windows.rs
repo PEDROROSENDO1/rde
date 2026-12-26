@@ -276,6 +276,10 @@ impl Shell {
                     self.layer.launcher_window = None;
                     self.layer.launcher_input = false;
                 }
+                if self.layer.update_window == Some(id) {
+                    self.layer.update_window = None;
+                    self.layer.update_active = false;
+                }
             }
             Message::WindowsTick => {
                 if !self.apps.windows_reconciling {
