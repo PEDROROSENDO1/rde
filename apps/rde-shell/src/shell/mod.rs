@@ -10,6 +10,7 @@ mod layer;
 mod network;
 mod overlays;
 mod runtime;
+mod update;
 mod views;
 mod windows;
 
@@ -26,13 +27,14 @@ pub use launcher::LauncherState;
 pub use layer::{LayerState, OverlayInput, WindowKind};
 pub use network::NetworkUi;
 pub use overlays::{Overlay, OverlayState};
+pub use update::UpdateState;
 
 use crate::system;
 use crate::system::{BatteryHistory, HardwareStatus};
 use crate::ui;
 use crate::ui::{
     DOCK_SPRING_DAMPING, DOCK_SPRING_STIFFNESS, DockView, DragSource, LauncherDropTarget,
-    MenuAction, Message, SpringValue, Surface, TopBarView, UiAnimations,
+    MenuAction, Message, Surface, TopBarView, UiAnimations,
 };
 use chrono::Timelike;
 use iced::{Color, Element, Length, Subscription, Task, window};
@@ -172,7 +174,7 @@ fn run_layershell() -> iced_layershell::Result {
 fn shell_event(
     event: iced::Event,
     _status: iced::event::Status,
-    _window: iced::window::Id,
+    window: iced::window::Id,
 ) -> Option<Message> {
     match event {
         iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
@@ -190,9 +192,9 @@ fn shell_event(
         }
         // Popovers e tooltips internos da headerbar fecham sozinhos no
         // press sem publicar mensagem. Sem este no-op, o frame antigo
-        // ficaria na tela como um "fantasma" até o próximo tick;
-        // qualquer mensagem força o redraw de todas as janelas.
-        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::Redraw),
+        // ficaria na tela como um "fantasma" até o próximo tick; o dano
+        // marca apenas a superfície clicada.
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Message::Redraw(window)),
         _ => None,
     }
 }
@@ -263,10 +265,166 @@ pub struct Shell {
     autoclick: AutoClickState,
     /// Histórico de clipboard em memória e serviço do clipboard do sistema.
     clipboard: ClipboardState,
+    /// Verificação de atualizações e progresso da instalação.
+    update: UpdateState,
     /// Controle de gamma dos monitores para o modo luz laranja.
     night_light: NightLightHandle,
+    /// Intervalo entre frames do driver de animação, derivado da taxa do
+    /// monitor focado (fallback 60 Hz).
+    frame_interval: Duration,
     /// O shell está rodando como superfícies layer-shell.
     layer_shell: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct DirtyMask {
+    pub top_bar: bool,
+    pub dock: bool,
+    pub launcher: bool,
+    pub overlay: bool,
+    pub all: bool,
+}
+
+/// Mapeia cada mensagem às superfícies cujo conteúdo visual pode mudar.
+/// Superfícies persistentes fechadas (Launcher/Overlay) são filtradas depois
+/// em `mark_surfaces_dirty` — exceto no frame em que fecham.
+fn dirty_mask(message: &Message) -> DirtyMask {
+    use crate::ui::MessageGroup;
+    use Message::*;
+    let mut mask = DirtyMask::default();
+    match message {
+        ConfigChanged => mask.all = true,
+        // Relógio/bateria aparecem na barra; o overlay aberto pode mostrar
+        // horário/gravação/volume.
+        Tick | HardwareTick => {
+            mask.top_bar = true;
+            mask.overlay = true;
+        }
+        MainWindowResolved(_) | AppsChanged | Noop | Redraw(_) => {}
+        CatalogLoaded(_) | IconsLoaded { .. } => {
+            mask.dock = true;
+            mask.top_bar = true;
+            mask.launcher = true;
+            mask.overlay = true;
+        }
+        // Um único driver de frames: a dock anima sempre; Launcher/Overlay só
+        // se estiverem abertos (filtrados no chamador).
+        AnimTick => {
+            mask.dock = true;
+            mask.launcher = true;
+            mask.overlay = true;
+        }
+        LaunchNewWindow(_) | TogglePin(_) | LaunchSettings | CloseApp(_) => {
+            mask.dock = true;
+            mask.top_bar = true;
+            mask.launcher = true;
+            mask.overlay = true;
+        }
+        OpenLauncher | ToggleLauncher => {
+            mask.launcher = true;
+            mask.dock = true;
+            mask.top_bar = true;
+            mask.overlay = true;
+        }
+        LauncherQueryChanged(_)
+        | LauncherClearQuery
+        | LauncherPage(_)
+        | LauncherOpenFolder(_)
+        | LauncherCloseFolder
+        | LauncherStartRenameFolder(_)
+        | LauncherFolderNameChanged(_)
+        | LauncherFolderNameSubmit
+        | LauncherFolderNameCancel
+        | LauncherDropHover(_)
+        | LauncherDropLeave => {
+            mask.launcher = true;
+        }
+        LauncherSubmit => {
+            mask.launcher = true;
+            mask.dock = true;
+            mask.top_bar = true;
+            // `activate_app` pode fechar o menu da barra/dock.
+            mask.overlay = true;
+        }
+        LauncherDeleteFolder(_) => {
+            mask.launcher = true;
+            mask.dock = true;
+        }
+        ToggleControlCenter
+        | TogglePowerMenu
+        | ToggleCalendar
+        | ToggleBattery
+        | ToggleAutoClick
+        | ToggleClipboardHistory
+        | MenuBarOpen(_)
+        | MenuBarEnter(_)
+        | MenuBarHover
+        | MenuBarLeave
+        | MenuCloseTick
+        | MenuAction(_)
+        | DockMenuOpen { .. }
+        | CalendarPrev
+        | CalendarNext
+        | CalendarToday
+        | CloseOverlays
+        | OpenCaptureOptions
+        | ShowInfo(_)
+        | Power(_)
+        | ConfirmPower
+        | CancelPower => {
+            mask.overlay = true;
+            mask.top_bar = true;
+            // Alguns overlays fecham o Launchpad; o antes/depois garante o
+            // frame final de limpeza.
+            mask.launcher = true;
+        }
+        DockEnter
+        | DockLeave
+        | DockHideTick
+        | DockHover(_)
+        | DockDrop(_)
+        | DockDropEnd
+        | DragStart { .. }
+        | DragEnd => {
+            mask.dock = true;
+            mask.launcher = true;
+            // Ativar/focar um app ao soltar também pode mudar o app da barra
+            // e fechar o menu da barra/dock.
+            if matches!(message, DragEnd) {
+                mask.top_bar = true;
+                mask.overlay = true;
+            }
+        }
+        // O fantasma do arrasto vive só na superfície do Launchpad.
+        DragPointer(_) => {
+            mask.launcher = true;
+        }
+        WindowClosed(_) | WindowsTick | WindowsSnapshot(_) | WindowsReconciled(_)
+        | CompositorEvent(_) => {
+            mask.dock = true;
+            mask.top_bar = true;
+            mask.launcher = true;
+            mask.overlay = true;
+        }
+        _ => match message.group() {
+            MessageGroup::Hardware
+            | MessageGroup::Network
+            | MessageGroup::Capture
+            | MessageGroup::AutoClick
+            | MessageGroup::Clipboard
+            | MessageGroup::Update => {
+                mask.top_bar = true;
+                mask.overlay = true;
+                // Filtrado depois: só marca o Launchpad se ele estiver aberto
+                // ou tiver acabado de fechar (frame final de limpeza).
+                mask.launcher = true;
+            }
+            // Variante nova não mapeada: melhor redesenhar tudo do que deixar
+            // a tela obsoleta.
+            _ => mask.all = true,
+        },
+    }
+    mask
 }
 
 impl Shell {
@@ -289,6 +447,9 @@ impl Shell {
         }
         let catalog = Arc::new(AppCatalog::load_cached());
         let layer_shell = layer_shell_enabled();
+        if layer_shell {
+            iced_layershell::damage::enable();
+        }
 
         let dock = DockState::default();
         let launcher = LauncherState::default();
@@ -298,7 +459,7 @@ impl Shell {
         let apps = AppRuntime::new(Arc::clone(&catalog));
         let hardware = HardwareState::new(hardware, battery_history);
         let clipboard = ClipboardState::new(&config.clipboard);
-        let autoclick = AutoClickState::new(&config.autoclick.script);
+        let autoclick = AutoClickState::new(&config.autoclick);
         let mut night_light = NightLightHandle::spawn();
         night_light.set_temperature(
             config
@@ -322,7 +483,9 @@ impl Shell {
             capture: CaptureState::bootstrap(),
             clipboard,
             autoclick,
+            update: UpdateState::default(),
             night_light,
+            frame_interval: Duration::from_secs_f64(1.0 / 60.0),
             layer_shell,
         };
         shell.ensure_pinned_icons();
@@ -342,32 +505,30 @@ impl Shell {
             async { rde_platform::power::snapshot() },
             Message::PowerStateLoaded,
         );
+        shell.adopt_running_update();
+        let mut tasks = vec![
+            icons_task,
+            dock_task,
+            windows_task,
+            geometry_task,
+            power_task,
+        ];
+        if let Some(update_task) = shell.boot_update_check() {
+            tasks.push(update_task);
+        }
 
-        (
-            shell,
-            Task::batch([
-                icons_task,
-                dock_task,
-                windows_task,
-                geometry_task,
-                power_task,
-            ]),
-        )
+        (shell, Task::batch(tasks))
     }
 
     fn subscription(&self) -> Subscription<Message> {
         let seconds = self.config.top_bar.show_clock && self.config.top_bar.show_seconds;
 
-        let dock_animating = self.dock.hover_anims.iter().any(SpringValue::is_active)
-            || !self.apps.launching.is_empty();
-        let dock_animation = if dock_animating {
-            iced::time::every(Duration::from_millis(16)).map(|_| Message::DockTick)
-        } else {
-            Subscription::none()
-        };
-
-        let surface_animation = if self.animations.is_active(Instant::now()) {
-            iced::time::every(Duration::from_millis(16)).map(|_| Message::AnimTick)
+        // Um único driver de frames (molas da dock + transições de superfície),
+        // ativo apenas enquanto há animação e no ritmo do monitor focado.
+        let frame_active =
+            self.dock_animation_active() || self.animations.is_active(Instant::now());
+        let animation = if frame_active {
+            iced::time::every(self.frame_interval).map(|_| Message::AnimTick)
         } else {
             Subscription::none()
         };
@@ -387,10 +548,22 @@ impl Shell {
             Subscription::none()
         };
 
-        // Indicador de gravação em andamento (inclusive as iniciadas pelo
-        // atalho global do Pila em outro processo).
-        let capture_status =
-            iced::time::every(Duration::from_millis(500)).map(|_| Message::CaptureStatusTick);
+        // Indicador de gravação: o watcher de `recording.state` cobre o
+        // caminho normal. Enquanto há gravação/abertura em andamento, um tick
+        // lento limpa estado obsoleto (ex.: processo morto por kill -9).
+        let recording_tick = if self.capture.recording || self.capture.recording_starting {
+            iced::time::every(Duration::from_secs(2)).map(|_| Message::CaptureStatusTick)
+        } else {
+            Subscription::none()
+        };
+
+        // Sem o stream do compositor (pila ausente/antigo), reconcilia em
+        // ritmo lento para não apagar indicadores nem parar atualizações.
+        let windows_fallback = if !self.apps.compositor_live {
+            iced::time::every(Duration::from_secs(5)).map(|_| Message::WindowsTick)
+        } else {
+            Subscription::none()
+        };
 
         // Enquanto o AutoClick está ativo (contagem regressiva ou clicando),
         // atualiza contador/countdown/erro na UI.
@@ -410,6 +583,21 @@ impl Shell {
 
         let autoclick_capturing = self.autoclick.is_capturing();
 
+        let update_auto = if self.config.update.auto_check {
+            iced::time::every(Duration::from_secs(6 * 60 * 60)).map(|_| Message::UpdateCheckTick)
+        } else {
+            Subscription::none()
+        };
+        let update_tick = if self.update.installing
+            || self.update.shutdown_checking
+            || matches!(self.overlays.surface, Overlay::Updating(_))
+            || self.update.close_at.is_some()
+        {
+            iced::time::every(Duration::from_millis(350)).map(|_| Message::UpdateStateTick)
+        } else {
+            Subscription::none()
+        };
+
         // `listen_with` (em vez de `keyboard::listen`) recebe o evento mesmo
         // quando o `text_input` da busca o consome — necessário para o Esc
         // fechar o Launchpad com o campo focado. Durante a captura de
@@ -423,32 +611,107 @@ impl Shell {
 
         Subscription::batch([
             system::clock::clock_watch(seconds),
-            iced::time::every(Duration::from_secs(30)).map(|_| Message::HardwareTick),
-            // A dock precisa refletir o fechamento de janelas quase na hora:
-            // `pila msg windows` é barato e roda fora da thread da UI.
-            iced::time::every(Duration::from_secs(1)).map(|_| Message::WindowsTick),
+            iced::time::every(Duration::from_secs(60)).map(|_| Message::HardwareTick),
+            system::watch::compositor_watch(),
+            windows_fallback,
             iced::window::close_events().map(Message::WindowClosed),
             system::watch::config_watch(),
             system::watch::apps_watch(),
             system::watch::launcher_watch(),
+            system::watch::recording_watch(),
+            system::watch::update_watch(),
             clipboard::events_subscription(self.clipboard.events_key()),
-            dock_animation,
-            surface_animation,
+            animation,
             dock_hide,
             menu_close,
-            capture_status,
+            recording_tick,
             autoclick_tick,
             script_save,
+            update_auto,
+            update_tick,
             shell_events,
         ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // O iced_layershell só reconstrói/redesenha as superfícies marcadas
+        // como sujas; capturamos o antes/depois de Launcher/Overlay para que
+        // fechar uma superfície persistente ainda gere o frame final de
+        // limpeza (senão o último conteúdo ficaria "fantasma").
+        let mask = if matches!(message, Message::AnimTick) {
+            self.anim_dirty_mask()
+        } else if matches!(message, Message::DragEnd) && self.dock.drag.is_none() {
+            // Soltar sem arrasto em andamento não muda nenhuma superfície.
+            DirtyMask::default()
+        } else {
+            dirty_mask(&message)
+        };
+        let redraw_window = match &message {
+            Message::Redraw(id) => Some(*id),
+            _ => None,
+        };
+        let was_launcher = self.launcher.open;
+        let was_overlay = self.overlays.is_open();
         let task = self.update_inner(message);
         if self.layer_shell {
+            if let Some(id) = redraw_window {
+                iced_layershell::damage::mark_dirty(id);
+            }
+            self.mark_surfaces_dirty(mask, was_launcher, was_overlay);
             Task::batch([task, self.sync_layer_windows()])
         } else {
             task
+        }
+    }
+
+    /// Superfícies que realmente mudam neste frame de animação. Inclui o
+    /// frame em que o tween/mola assenta no alvo (`*_pending`).
+    fn anim_dirty_mask(&self) -> DirtyMask {
+        let dock_moving = self.dock_animation_active();
+        let mut mask = DirtyMask::default();
+        if self.launcher.open {
+            mask.launcher = dock_moving || self.animations.launcher_pending();
+        } else {
+            mask.dock = dock_moving || self.animations.dock_reveal_pending();
+        }
+        if self.overlays.is_open() {
+            mask.overlay = self.animations.overlay_pending();
+        }
+        mask
+    }
+
+    fn mark_surfaces_dirty(&self, mask: DirtyMask, was_launcher: bool, was_overlay: bool) {
+        if mask.all {
+            iced_layershell::damage::mark_all();
+            return;
+        }
+        if mask.top_bar {
+            match self.layer.top_bar_window {
+                Some(id) => iced_layershell::damage::mark_dirty(id),
+                None => iced_layershell::damage::mark_all(),
+            }
+        }
+        if mask.dock {
+            if let Some((id, _)) = self
+                .layer
+                .windows
+                .iter()
+                .find(|(_, kind)| **kind == WindowKind::Dock)
+            {
+                iced_layershell::damage::mark_dirty(*id);
+            }
+        }
+        if mask.launcher
+            && (was_launcher || self.launcher.open)
+            && let Some(id) = self.layer.launcher_window
+        {
+            iced_layershell::damage::mark_dirty(id);
+        }
+        if mask.overlay
+            && (was_overlay || self.overlays.is_open())
+            && let Some(id) = self.layer.overlay_window
+        {
+            iced_layershell::damage::mark_dirty(id);
         }
     }
 
@@ -467,6 +730,7 @@ impl Shell {
             MessageGroup::Capture => self.handle_capture(message),
             MessageGroup::AutoClick => self.handle_autoclick(message),
             MessageGroup::Clipboard => self.handle_clipboard(message),
+            MessageGroup::Update => self.handle_update(message),
         }
     }
 }

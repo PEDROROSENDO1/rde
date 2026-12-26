@@ -21,8 +21,8 @@ use evdev::{
     UinputAbsSetup,
 };
 use rde_core::{
-    AutoClickButton, AutoClickMode, AutoClickScript, ScriptStep, format_script_duration,
-    parse_script,
+    AutoClickButton, AutoClickKey, AutoClickMode, AutoClickScript, ScriptStep,
+    format_script_duration, parse_script,
 };
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -36,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// até o alvo (ou de conferir o script) antes que o primeiro clique virtual
 /// aconteça.
 pub const START_DELAY: Duration = Duration::from_millis(2_000);
+pub const MAX_START_DELAY_SECS: u32 = 86_400;
 
 /// Intervalo entre cliques de um mesmo ciclo (simples/duplo/triplo).
 const MULTI_CLICK_GAP: Duration = Duration::from_millis(35);
@@ -101,6 +102,7 @@ pub struct AutoClickSettings {
     pub jitter_ms: u32,
     pub button: AutoClickButton,
     pub clicks_per_cycle: u8,
+    pub start_delay_secs: u32,
     pub click_limit: u32,
     /// Texto do script (usado apenas no modo [`AutoClickMode::Script`]).
     pub script: String,
@@ -118,7 +120,8 @@ impl Default for AutoClickSettings {
             jitter_ms: 0,
             button: AutoClickButton::Left,
             clicks_per_cycle: 1,
-            click_limit: 0,
+            start_delay_secs: 2,
+            click_limit: 1,
             script: String::new(),
             screen_width: 1920,
             screen_height: 1080,
@@ -134,10 +137,15 @@ impl AutoClickSettings {
             .min(200)
             .min(self.interval_ms.saturating_sub(1));
         self.clicks_per_cycle = self.clicks_per_cycle.clamp(1, 3);
+        self.start_delay_secs = self.start_delay_secs.min(MAX_START_DELAY_SECS);
         self.click_limit = self.click_limit.min(1_000_000);
         self.screen_width = self.screen_width.clamp(1, 100_000);
         self.screen_height = self.screen_height.clamp(1, 100_000);
         self
+    }
+
+    pub fn start_delay(&self) -> Duration {
+        Duration::from_secs(u64::from(self.start_delay_secs))
     }
 
     /// Intervalo do próximo ciclo, com jitter opcional.
@@ -302,14 +310,19 @@ impl AutoClick {
             return;
         }
 
-        let until = Instant::now() + START_DELAY;
+        let delay = settings.start_delay();
+        let (phase, countdown_until) = if delay.is_zero() {
+            (AutoClickPhase::Running, None)
+        } else {
+            (AutoClickPhase::Countdown, Some(Instant::now() + delay))
+        };
         // Estado otimista: a UI já mostra a contagem regressiva e agenda os
         // ticks; se o worker falhar ao abrir `/dev/uinput`, ele publica o erro
         // e volta para `Stopped` no próximo comando.
         publish_to(&self.shared, |state| {
-            state.phase = AutoClickPhase::Countdown;
+            state.phase = phase;
             state.clicks = 0;
-            state.countdown_until = Some(until);
+            state.countdown_until = countdown_until;
             state.limit_reached = false;
             state.completed = false;
             state.step = None;
@@ -352,26 +365,53 @@ fn publish_to(shared: &Arc<Mutex<Shared>>, update: impl FnOnce(&mut Shared)) {
 }
 
 /// Instrução já expandida (blocos `repeat` resolvidos) para o worker.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum RuntimeOp {
-    Move { x: u32, y: u32 },
-    Click { button: AutoClickButton, count: u8 },
-    Wait { ms: u64 },
+    Move {
+        x: u32,
+        y: u32,
+    },
+    Click {
+        button: AutoClickButton,
+        count: u8,
+    },
+    Key {
+        modifiers: Vec<AutoClickKey>,
+        key: AutoClickKey,
+        count: u8,
+    },
+    Wait {
+        ms: u64,
+    },
 }
 
 impl RuntimeOp {
-    fn label(self) -> String {
+    fn label(&self) -> String {
         match self {
             Self::Move { x, y } => format!("Mover para ({x}, {y})"),
             Self::Click { button, count } => {
                 let button = button.label().to_lowercase();
-                if count > 1 {
+                if *count > 1 {
                     format!("Clicar {count}× ({button})")
                 } else {
                     format!("Clicar ({button})")
                 }
             }
-            Self::Wait { ms } => format!("Aguardar {}", format_script_duration(ms)),
+            Self::Key {
+                modifiers,
+                key,
+                count,
+            } => {
+                let mut parts: Vec<&str> = modifiers.iter().map(|m| m.label()).collect();
+                parts.push(key.label());
+                let combo = parts.join("+");
+                if *count > 1 {
+                    format!("Tecla {combo} ({count}×)")
+                } else {
+                    format!("Tecla {combo}")
+                }
+            }
+            Self::Wait { ms } => format!("Aguardar {}", format_script_duration(*ms)),
         }
     }
 }
@@ -379,6 +419,11 @@ impl RuntimeOp {
 enum PendingOp {
     Click {
         button: AutoClickButton,
+        remaining: u8,
+    },
+    Key {
+        modifiers: Vec<AutoClickKey>,
+        key: AutoClickKey,
         remaining: u8,
     },
     Wait,
@@ -391,6 +436,15 @@ fn flatten_script(script: &AutoClickScript, default_button: AutoClickButton) -> 
                 ScriptStep::Move { x, y } => out.push(RuntimeOp::Move { x: *x, y: *y }),
                 ScriptStep::Click { button, count } => out.push(RuntimeOp::Click {
                     button: button.unwrap_or(default_button),
+                    count: *count,
+                }),
+                ScriptStep::Key {
+                    modifiers,
+                    key,
+                    count,
+                } => out.push(RuntimeOp::Key {
+                    modifiers: modifiers.clone(),
+                    key: *key,
                     count: *count,
                 }),
                 ScriptStep::Wait { ms } => out.push(RuntimeOp::Wait { ms: *ms }),
@@ -411,6 +465,7 @@ fn flatten_script(script: &AutoClickScript, default_button: AutoClickButton) -> 
 struct Worker {
     shared: Arc<Mutex<Shared>>,
     device: Option<VirtualDevice>,
+    keyboard: Option<VirtualDevice>,
     settings: AutoClickSettings,
     clicks: u64,
     phase: AutoClickPhase,
@@ -429,6 +484,7 @@ impl Worker {
         Self {
             shared,
             device: None,
+            keyboard: None,
             settings: AutoClickSettings::default(),
             clicks: 0,
             phase: AutoClickPhase::Stopped,
@@ -614,17 +670,22 @@ impl Worker {
             return;
         }
 
-        self.phase = AutoClickPhase::Countdown;
-        self.countdown_until = Some(Instant::now() + START_DELAY);
-        self.next_at = None;
-        let until = self.countdown_until;
-        self.publish(|state| {
-            state.phase = AutoClickPhase::Countdown;
-            state.countdown_until = until;
-            state.limit_reached = false;
-            state.completed = false;
-            state.step = None;
-        });
+        let delay = self.settings.start_delay();
+        if delay.is_zero() {
+            self.enter_running();
+        } else {
+            self.phase = AutoClickPhase::Countdown;
+            self.countdown_until = Some(Instant::now() + delay);
+            self.next_at = None;
+            let until = self.countdown_until;
+            self.publish(|state| {
+                state.phase = AutoClickPhase::Countdown;
+                state.countdown_until = until;
+                state.limit_reached = false;
+                state.completed = false;
+                state.step = None;
+            });
+        }
     }
 
     fn enter_running(&mut self) {
@@ -705,23 +766,26 @@ impl Worker {
     }
 
     fn ensure_device(&mut self) -> Result<(), String> {
-        if self.device.is_some() {
-            return Ok(());
+        if self.device.is_none() {
+            let device = create_virtual_pointer().map_err(|err| device_error_message(&err))?;
+            self.device = Some(device);
         }
-        match create_virtual_pointer() {
-            Ok(device) => {
-                self.device = Some(device);
-                Ok(())
-            }
-            Err(err) => Err(device_error_message(&err)),
+        if self.settings.mode == AutoClickMode::Script && self.keyboard.is_none() {
+            let keyboard = create_virtual_keyboard().map_err(|err| device_error_message(&err))?;
+            self.keyboard = Some(keyboard);
         }
+        Ok(())
     }
 
     fn release_device(&mut self) {
         if let Some(device) = self.device.as_mut() {
             let _ = release_all(device);
         }
+        if let Some(keyboard) = self.keyboard.as_mut() {
+            let _ = release_all_keys(keyboard);
+        }
         self.device = None;
+        self.keyboard = None;
     }
 
     fn continuous_tick(&mut self) {
@@ -780,7 +844,7 @@ impl Worker {
                 self.finish_completed();
                 return;
             }
-            let op = self.program[self.pc];
+            let op = self.program[self.pc].clone();
             self.pc += 1;
             self.set_step(Some(op.label()));
             match op {
@@ -800,6 +864,17 @@ impl Worker {
                 RuntimeOp::Click { button, count } => {
                     self.pending = Some(PendingOp::Click {
                         button,
+                        remaining: count,
+                    });
+                }
+                RuntimeOp::Key {
+                    modifiers,
+                    key,
+                    count,
+                } => {
+                    self.pending = Some(PendingOp::Key {
+                        modifiers,
+                        key,
                         remaining: count,
                     });
                 }
@@ -827,6 +902,27 @@ impl Worker {
                 if left > 0 {
                     self.pending = Some(PendingOp::Click {
                         button,
+                        remaining: left,
+                    });
+                    self.next_at = Some(Instant::now() + MULTI_CLICK_GAP);
+                } else {
+                    self.next_at = Some(Instant::now());
+                }
+            }
+            PendingOp::Key {
+                modifiers,
+                key,
+                remaining,
+            } => {
+                if let Err(err) = self.perform_script_key(&modifiers, key) {
+                    self.stop_with_error(err);
+                    return;
+                }
+                let left = remaining.saturating_sub(1);
+                if left > 0 {
+                    self.pending = Some(PendingOp::Key {
+                        modifiers,
+                        key,
                         remaining: left,
                     });
                     self.next_at = Some(Instant::now() + MULTI_CLICK_GAP);
@@ -873,6 +969,118 @@ impl Worker {
         publish_to(&shared, |state| state.clicks = clicks);
         Ok(())
     }
+
+    fn perform_script_key(
+        &mut self,
+        modifiers: &[AutoClickKey],
+        key: AutoClickKey,
+    ) -> Result<(), String> {
+        let keyboard = self
+            .keyboard
+            .as_mut()
+            .ok_or_else(|| "Teclado virtual não inicializado.".to_string())?;
+        for &modifier in modifiers {
+            emit_button(keyboard, key_to_evdev(modifier), true)?;
+        }
+        let code = key_to_evdev(key);
+        emit_button(keyboard, code, true)?;
+        thread::sleep(SCRIPT_CLICK_HOLD);
+        emit_button(keyboard, code, false)?;
+        for &modifier in modifiers.iter().rev() {
+            emit_button(keyboard, key_to_evdev(modifier), false)?;
+        }
+        Ok(())
+    }
+}
+
+fn key_to_evdev(key: AutoClickKey) -> KeyCode {
+    match key {
+        AutoClickKey::A => KeyCode::KEY_A,
+        AutoClickKey::B => KeyCode::KEY_B,
+        AutoClickKey::C => KeyCode::KEY_C,
+        AutoClickKey::D => KeyCode::KEY_D,
+        AutoClickKey::E => KeyCode::KEY_E,
+        AutoClickKey::F => KeyCode::KEY_F,
+        AutoClickKey::G => KeyCode::KEY_G,
+        AutoClickKey::H => KeyCode::KEY_H,
+        AutoClickKey::I => KeyCode::KEY_I,
+        AutoClickKey::J => KeyCode::KEY_J,
+        AutoClickKey::K => KeyCode::KEY_K,
+        AutoClickKey::L => KeyCode::KEY_L,
+        AutoClickKey::M => KeyCode::KEY_M,
+        AutoClickKey::N => KeyCode::KEY_N,
+        AutoClickKey::O => KeyCode::KEY_O,
+        AutoClickKey::P => KeyCode::KEY_P,
+        AutoClickKey::Q => KeyCode::KEY_Q,
+        AutoClickKey::R => KeyCode::KEY_R,
+        AutoClickKey::S => KeyCode::KEY_S,
+        AutoClickKey::T => KeyCode::KEY_T,
+        AutoClickKey::U => KeyCode::KEY_U,
+        AutoClickKey::V => KeyCode::KEY_V,
+        AutoClickKey::W => KeyCode::KEY_W,
+        AutoClickKey::X => KeyCode::KEY_X,
+        AutoClickKey::Y => KeyCode::KEY_Y,
+        AutoClickKey::Z => KeyCode::KEY_Z,
+        AutoClickKey::Num0 => KeyCode::KEY_0,
+        AutoClickKey::Num1 => KeyCode::KEY_1,
+        AutoClickKey::Num2 => KeyCode::KEY_2,
+        AutoClickKey::Num3 => KeyCode::KEY_3,
+        AutoClickKey::Num4 => KeyCode::KEY_4,
+        AutoClickKey::Num5 => KeyCode::KEY_5,
+        AutoClickKey::Num6 => KeyCode::KEY_6,
+        AutoClickKey::Num7 => KeyCode::KEY_7,
+        AutoClickKey::Num8 => KeyCode::KEY_8,
+        AutoClickKey::Num9 => KeyCode::KEY_9,
+        AutoClickKey::F1 => KeyCode::KEY_F1,
+        AutoClickKey::F2 => KeyCode::KEY_F2,
+        AutoClickKey::F3 => KeyCode::KEY_F3,
+        AutoClickKey::F4 => KeyCode::KEY_F4,
+        AutoClickKey::F5 => KeyCode::KEY_F5,
+        AutoClickKey::F6 => KeyCode::KEY_F6,
+        AutoClickKey::F7 => KeyCode::KEY_F7,
+        AutoClickKey::F8 => KeyCode::KEY_F8,
+        AutoClickKey::F9 => KeyCode::KEY_F9,
+        AutoClickKey::F10 => KeyCode::KEY_F10,
+        AutoClickKey::F11 => KeyCode::KEY_F11,
+        AutoClickKey::F12 => KeyCode::KEY_F12,
+        AutoClickKey::Enter => KeyCode::KEY_ENTER,
+        AutoClickKey::Space => KeyCode::KEY_SPACE,
+        AutoClickKey::Tab => KeyCode::KEY_TAB,
+        AutoClickKey::Backspace => KeyCode::KEY_BACKSPACE,
+        AutoClickKey::Delete => KeyCode::KEY_DELETE,
+        AutoClickKey::Insert => KeyCode::KEY_INSERT,
+        AutoClickKey::Escape => KeyCode::KEY_ESC,
+        AutoClickKey::Home => KeyCode::KEY_HOME,
+        AutoClickKey::End => KeyCode::KEY_END,
+        AutoClickKey::PageUp => KeyCode::KEY_PAGEUP,
+        AutoClickKey::PageDown => KeyCode::KEY_PAGEDOWN,
+        AutoClickKey::Up => KeyCode::KEY_UP,
+        AutoClickKey::Down => KeyCode::KEY_DOWN,
+        AutoClickKey::Left => KeyCode::KEY_LEFT,
+        AutoClickKey::Right => KeyCode::KEY_RIGHT,
+        AutoClickKey::Ctrl => KeyCode::KEY_LEFTCTRL,
+        AutoClickKey::Shift => KeyCode::KEY_LEFTSHIFT,
+        AutoClickKey::Alt => KeyCode::KEY_LEFTALT,
+        AutoClickKey::Super => KeyCode::KEY_LEFTMETA,
+        AutoClickKey::Minus => KeyCode::KEY_MINUS,
+        AutoClickKey::Equal => KeyCode::KEY_EQUAL,
+        AutoClickKey::Comma => KeyCode::KEY_COMMA,
+        AutoClickKey::Dot => KeyCode::KEY_DOT,
+        AutoClickKey::Slash => KeyCode::KEY_SLASH,
+        AutoClickKey::Backslash => KeyCode::KEY_BACKSLASH,
+        AutoClickKey::Semicolon => KeyCode::KEY_SEMICOLON,
+    }
+}
+
+fn create_virtual_keyboard() -> io::Result<VirtualDevice> {
+    let mut keys = AttributeSet::<KeyCode>::new();
+    for key in AutoClickKey::ALL {
+        keys.insert(key_to_evdev(key));
+    }
+    VirtualDevice::builder()?
+        .name("RDE AutoClick virtual keyboard")
+        .with_keys(&keys)?
+        .build()
 }
 
 fn button_key_code(button: AutoClickButton) -> KeyCode {
@@ -959,6 +1167,13 @@ fn release_all(device: &mut VirtualDevice) -> io::Result<()> {
     Ok(())
 }
 
+fn release_all_keys(device: &mut VirtualDevice) -> io::Result<()> {
+    for key in AutoClickKey::ALL {
+        device.emit(&[InputEvent::new(EventType::KEY.0, key_to_evdev(key).0, 0)])?;
+    }
+    Ok(())
+}
+
 fn device_error_message(err: &io::Error) -> String {
     match err.kind() {
         io::ErrorKind::PermissionDenied => "Sem permissão em /dev/uinput. Entre no grupo input ou instale a regra udev do RDE e faça login novamente.".to_string(),
@@ -973,11 +1188,16 @@ mod tests {
 
     #[test]
     fn settings_are_sanitized() {
+        let defaults = AutoClickSettings::default();
+        assert_eq!(defaults.click_limit, 1);
+        assert_eq!(defaults.start_delay_secs, 2);
+
         let settings = AutoClickSettings {
             interval_ms: 1,
             jitter_ms: 500,
             button: AutoClickButton::Middle,
             clicks_per_cycle: 9,
+            start_delay_secs: 200_000,
             click_limit: 9_000_000,
             screen_width: 0,
             screen_height: 500_000,
@@ -987,6 +1207,8 @@ mod tests {
         assert_eq!(settings.interval_ms, 10);
         assert_eq!(settings.jitter_ms, 9);
         assert_eq!(settings.clicks_per_cycle, 3);
+        assert_eq!(settings.start_delay_secs, MAX_START_DELAY_SECS);
+        assert_eq!(settings.start_delay(), Duration::from_secs(u64::from(MAX_START_DELAY_SECS)));
         assert_eq!(settings.click_limit, 1_000_000);
         assert_eq!(settings.screen_width, 1);
         assert_eq!(settings.screen_height, 100_000);
@@ -1076,5 +1298,23 @@ mod tests {
             "Clicar 2× (esquerdo)"
         );
         assert_eq!(RuntimeOp::Wait { ms: 1_500 }.label(), "Aguardar 1,5 s");
+        assert_eq!(
+            RuntimeOp::Key {
+                modifiers: vec![AutoClickKey::Ctrl],
+                key: AutoClickKey::C,
+                count: 1,
+            }
+            .label(),
+            "Tecla Ctrl+C"
+        );
+        assert_eq!(
+            RuntimeOp::Key {
+                modifiers: vec![],
+                key: AutoClickKey::Enter,
+                count: 2,
+            }
+            .label(),
+            "Tecla Enter (2×)"
+        );
     }
 }

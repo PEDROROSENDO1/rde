@@ -23,6 +23,18 @@ pub enum OverlayInput {
     },
 }
 
+#[derive(Clone, PartialEq)]
+pub(super) struct LayerSyncKey {
+    dock_present: bool,
+    dock_io_ready: bool,
+    dock_full: bool,
+    launcher_present: bool,
+    launcher_open: bool,
+    overlay_present: bool,
+    overlay_input: OverlayInput,
+    overlay_keyboard: KeyboardInteractivity,
+}
+
 #[derive(Default)]
 pub struct LayerState {
     pub windows: HashMap<window::Id, WindowKind>,
@@ -38,6 +50,9 @@ pub struct LayerState {
     pub(super) applied_top_height: Option<u32>,
     pub(super) applied_dock_height: Option<u32>,
     pub(super) applied_launcher_top: Option<i32>,
+    /// Última combinação sincronizada; evita recalcular/aplicar ações de
+    /// superfície a cada mensagem quando nada que elas dependem mudou.
+    pub(super) sync_key: Option<LayerSyncKey>,
 }
 
 use super::*;
@@ -174,6 +189,67 @@ impl Shell {
         Task::batch(tasks)
     }
 
+    /// Região de input e teclado desejados para a superfície de overlay.
+    fn desired_overlay_state(&self) -> (OverlayInput, KeyboardInteractivity) {
+        let overlay_active = self.overlays.is_open();
+        let desired = if self.autoclick.is_capturing() {
+            OverlayInput::Full
+        } else if let Some(menu) = self.overlays.menu_bar_open() {
+            let (x, y, width, height) = ui::menu_bar::popup_rect(
+                &self.theme,
+                menu,
+                self.apps.focused_name.as_deref(),
+                self.config.top_bar.height,
+            );
+            OverlayInput::Popup {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                width: width.ceil() as i32,
+                height: height.ceil() as i32,
+            }
+        } else if self.overlays.autoclick_open() {
+            let output_width = self
+                .dock
+                .last_outputs
+                .iter()
+                .find(|output| output.focused)
+                .or_else(|| self.dock.last_outputs.first())
+                .map(|output| output.width as f32)
+                .unwrap_or(1920.0);
+            let (x, y, width, height) = ui::autoclick::popup_rect(
+                output_width,
+                self.config.top_bar.height,
+                self.config.autoclick.mode,
+            );
+            OverlayInput::Popup {
+                x: x.round() as i32,
+                y: y.round() as i32,
+                width: width.ceil() as i32,
+                height: height.ceil() as i32,
+            }
+        } else if overlay_active {
+            OverlayInput::Full
+        } else {
+            OverlayInput::None
+        };
+
+        // O AutoClick usa OnDemand para os campos de texto (espera, limite e
+        // editor de script) receberem teclado ao serem clicados sem roubar o
+        // foco dos outros aplicativos; durante a captura de coordenada o
+        // teclado fica exclusivo para o Esc cancelar.
+        let desired_keyboard = if self.autoclick.is_capturing() {
+            KeyboardInteractivity::Exclusive
+        } else if self.overlays.autoclick_open() {
+            KeyboardInteractivity::OnDemand
+        } else if overlay_active {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        };
+
+        (desired, desired_keyboard)
+    }
+
     /// Mantém as superfícies layer-shell e sincroniza input/teclado.
     ///
     /// A dock, o Launchpad e o overlay são **persistentes**: fechar um painel
@@ -183,6 +259,34 @@ impl Shell {
         if !self.layer_shell {
             return Task::none();
         }
+
+        // Mantém o alvo do auto-hide coerente com o estado atual.
+        self.sync_dock_reveal();
+
+        // A maioria das mensagens não muda nada nas superfícies; uma chave
+        // barata evita refazer cálculos e montar batches vazios a cada tick.
+        let dock_present = self
+            .layer
+            .windows
+            .values()
+            .any(|kind| *kind == WindowKind::Dock);
+        let dock_full =
+            self.dock.hovered || self.animations.dock_reveal.value() > 0.005 || !self.dock.autohide;
+        let (overlay_input, overlay_keyboard) = self.desired_overlay_state();
+        let key = LayerSyncKey {
+            dock_present,
+            dock_io_ready: self.dock.io_ready,
+            dock_full,
+            launcher_present: self.layer.launcher_window.is_some(),
+            launcher_open: self.launcher.open,
+            overlay_present: self.layer.overlay_window.is_some(),
+            overlay_input,
+            overlay_keyboard,
+        };
+        if self.layer.sync_key.as_ref() == Some(&key) {
+            return Task::none();
+        }
+        self.layer.sync_key = Some(key);
 
         let mut tasks = Vec::new();
 
@@ -214,20 +318,18 @@ impl Shell {
         // `wl_input_region` (evita a ação ser ignorada no primeiro frame).
         if let Some(id) = dock_id {
             if self.dock.io_ready {
-                let reveal = self.animations.dock_reveal.value();
                 // Com o ponteiro sobre a dock a região já é a superfície
                 // inteira: isso evita o ponteiro "sair" da faixa de 8 px
                 // enquanto a dock sobe (que causava subir/descer em loop).
-                let full = self.dock.hovered || reveal > 0.005 || !self.dock.autohide;
-                if full != self.dock.input_full {
+                if dock_full != self.dock.input_full {
                     let height = ui::dock::layer_height(&self.config.dock).ceil() as i32;
-                    let callback = if full {
+                    let callback = if dock_full {
                         full_input_region()
                     } else {
                         dock_reveal_region(height)
                     };
                     tasks.push(Task::done(Message::SetInputRegion { id, callback }));
-                    self.dock.input_full = full;
+                    self.dock.input_full = dock_full;
                 }
             } else {
                 self.dock.io_ready = true;
@@ -291,67 +393,8 @@ impl Shell {
                 id,
             }));
         } else if let Some(id) = self.layer.overlay_window {
-            let desired = if self.autoclick.is_capturing() {
-                OverlayInput::Full
-            } else if let Some(menu) = self.overlays.menu_bar_open() {
-                let (x, y, width, height) = ui::menu_bar::popup_rect(
-                    &self.theme,
-                    menu,
-                    self.apps.focused_name.as_deref(),
-                    self.config.top_bar.height,
-                );
-                OverlayInput::Popup {
-                    x: x.round() as i32,
-                    y: y.round() as i32,
-                    width: width.ceil() as i32,
-                    height: height.ceil() as i32,
-                }
-            } else if self.overlays.autoclick_open() {
-                let output_width = self
-                    .dock
-                    .last_outputs
-                    .iter()
-                    .find(|output| output.focused)
-                    .or_else(|| self.dock.last_outputs.first())
-                    .map(|output| output.width as f32)
-                    .unwrap_or(1920.0);
-                let (x, y, width, height) = ui::autoclick::popup_rect(
-                    output_width,
-                    self.config.top_bar.height,
-                    self.config.autoclick.mode,
-                );
-                OverlayInput::Popup {
-                    x: x.round() as i32,
-                    y: y.round() as i32,
-                    width: width.ceil() as i32,
-                    height: height.ceil() as i32,
-                }
-            } else if overlay_active {
-                OverlayInput::Full
-            } else {
-                OverlayInput::None
-            };
-            // O AutoClick contínuo deixa o teclado com o app de baixo (o painel
-            // só captura o ponteiro sobre o cartão). No modo script usamos
-            // OnDemand para o editor receber teclado ao ser clicado sem roubar
-            // o foco de outros apps; durante a captura de coordenada o teclado
-            // fica exclusivo para o Esc cancelar.
-            let desired_keyboard = if self.autoclick.is_capturing() {
-                KeyboardInteractivity::Exclusive
-            } else if self.overlays.autoclick_open() {
-                if self.config.autoclick.mode == rde_core::AutoClickMode::Script {
-                    KeyboardInteractivity::OnDemand
-                } else {
-                    KeyboardInteractivity::None
-                }
-            } else if overlay_active {
-                KeyboardInteractivity::Exclusive
-            } else {
-                KeyboardInteractivity::None
-            };
-
-            if self.layer.overlay_input != desired {
-                let callback = match desired {
+            if self.layer.overlay_input != overlay_input {
+                let callback = match overlay_input {
                     OverlayInput::None => empty_input_region(),
                     OverlayInput::Full => full_input_region(),
                     OverlayInput::Popup {
@@ -362,19 +405,16 @@ impl Shell {
                     } => popup_input_region(x, y, width, height),
                 };
                 tasks.push(Task::done(Message::SetInputRegion { id, callback }));
-                self.layer.overlay_input = desired;
+                self.layer.overlay_input = overlay_input;
             }
-            if self.layer.overlay_keyboard != Some(desired_keyboard) {
-                self.layer.overlay_keyboard = Some(desired_keyboard);
+            if self.layer.overlay_keyboard != Some(overlay_keyboard) {
+                self.layer.overlay_keyboard = Some(overlay_keyboard);
                 tasks.push(Task::done(Message::KeyboardInteractivityChange {
                     id,
-                    keyboard_interactivity: desired_keyboard,
+                    keyboard_interactivity: overlay_keyboard,
                 }));
             }
         }
-
-        // Mantém o alvo do auto-hide coerente com o estado atual.
-        self.sync_dock_reveal();
 
         Task::batch(tasks)
     }

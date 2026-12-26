@@ -99,6 +99,16 @@ impl Shell {
                     Message::PowerProfileApplied,
                 );
             }
+            Message::AudioLevelsSynced { output, source } => {
+                if let Some((volume, muted)) = output {
+                    self.hardware.status.volume = volume;
+                    self.hardware.status.muted = muted;
+                }
+                if let Some((volume, muted)) = source {
+                    self.hardware.status.mic_volume = volume;
+                    self.hardware.status.mic_muted = muted;
+                }
+            }
             Message::PowerProfileApplied(result) => {
                 self.hardware.power_busy = false;
                 match result {

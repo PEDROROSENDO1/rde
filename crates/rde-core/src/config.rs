@@ -64,6 +64,22 @@ pub struct RdeConfig {
     pub launchpad_order: Vec<String>,
     /// Modo luz laranja (filtro de luz azul) e programação horária.
     pub night_light: NightLightConfig,
+    /// Preferências do verificador de atualizações do sistema.
+    pub update: UpdateConfig,
+}
+
+/// Preferências de atualização do RocketDesktop.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// Verifica automaticamente se há uma atualização disponível.
+    pub auto_check: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        Self { auto_check: true }
+    }
 }
 
 /// Prefixo de tokens de pasta em [`RdeConfig::launchpad_order`].
@@ -247,6 +263,8 @@ pub struct AutoClickConfig {
     pub button: AutoClickButton,
     /// Quantidade de cliques por ciclo (1 = simples, 2 = duplo, 3 = triplo).
     pub clicks_per_cycle: u8,
+    /// Tempo de espera antes de iniciar os cliques, em segundos (`0` = imediato).
+    pub start_delay_secs: u32,
     /// Limite total de cliques; `0` significa sem limite.
     pub click_limit: u32,
     /// Texto do script no modo [`AutoClickMode::Script`].
@@ -262,7 +280,8 @@ impl Default for AutoClickConfig {
             jitter_ms: 0,
             button: AutoClickButton::Left,
             clicks_per_cycle: 1,
-            click_limit: 0,
+            start_delay_secs: 2,
+            click_limit: 1,
             script: String::new(),
         }
     }
@@ -277,6 +296,7 @@ impl AutoClickConfig {
             .min(200)
             .min(self.interval_ms.saturating_sub(1));
         self.clicks_per_cycle = self.clicks_per_cycle.clamp(1, 3);
+        self.start_delay_secs = self.start_delay_secs.min(86_400);
         self.click_limit = self.click_limit.min(1_000_000);
         if self.script.len() > SCRIPT_MAX_CHARS {
             let mut end = SCRIPT_MAX_CHARS;
@@ -310,6 +330,7 @@ impl Default for RdeConfig {
             launchpad_folders: Vec::new(),
             launchpad_order: Vec::new(),
             night_light: NightLightConfig::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -1133,6 +1154,7 @@ mod tests {
         config.autoclick.interval_ms = 1;
         config.autoclick.jitter_ms = 9_000;
         config.autoclick.clicks_per_cycle = 9;
+        config.autoclick.start_delay_secs = 500;
         config.autoclick.click_limit = 9_000_000;
         config.autoclick.script = "é".repeat(SCRIPT_MAX_CHARS);
         config.pinned_apps = vec![
@@ -1150,6 +1172,7 @@ mod tests {
         assert_eq!(config.autoclick.interval_ms, 10);
         assert_eq!(config.autoclick.jitter_ms, 9);
         assert_eq!(config.autoclick.clicks_per_cycle, 3);
+        assert_eq!(config.autoclick.start_delay_secs, 500);
         assert_eq!(config.autoclick.click_limit, 1_000_000);
         assert!(config.autoclick.script.len() <= SCRIPT_MAX_CHARS);
         assert!(config.autoclick.script.chars().all(|ch| ch == 'é'));

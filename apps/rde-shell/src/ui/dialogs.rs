@@ -5,7 +5,8 @@ use crate::system::HardwareStatus;
 use crate::ui::{InfoPage, Message, PowerAction};
 use iced::widget::svg;
 use iced::widget::{Space, column, container, mouse_area, row};
-use iced::{Alignment, Background, Border, Element, Length, Padding};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding};
+use rde_platform::update::{UpdateInfo, UpdateProgress};
 use rde_ui::icons;
 use rde_ui::prelude::*;
 
@@ -103,6 +104,11 @@ pub fn power_menu<'a>(
     if hardware.power.power_off {
         items = items.push(power_item(
             theme,
+            icons::download().clone(),
+            PowerAction::UpdateAndPowerOff,
+        ));
+        items = items.push(power_item(
+            theme,
             icons::power().clone(),
             PowerAction::PowerOff,
         ));
@@ -169,7 +175,7 @@ fn power_item<'a>(
     icon: svg::Handle,
     action: PowerAction,
 ) -> Element<'a, Message> {
-    let danger = matches!(action, PowerAction::PowerOff);
+    let danger = matches!(action, PowerAction::PowerOff | PowerAction::UpdateAndPowerOff);
     action_item(theme, icon, action.title(), danger, Message::Power(action))
 }
 
@@ -191,13 +197,156 @@ fn action_item<'a>(
     )
 }
 
+/// Notificação de atualização disponível com as opções Sim e Não.
+pub fn update_prompt<'a>(
+    theme: &'a RdeTheme,
+    info: &'a UpdateInfo,
+    appear: f32,
+) -> Element<'a, Message> {
+    let appear = appear.clamp(0.0, 1.0);
+    let icon = container(icons::icon(
+        icons::download().clone(),
+        24.0,
+        theme.accent(),
+    ))
+    .width(Length::Fixed(46.0))
+    .height(Length::Fixed(46.0))
+    .center_x(Length::Fixed(46.0))
+    .center_y(Length::Fixed(46.0))
+    .style(move |_| container::Style {
+        background: Some(Background::Color(alpha(theme.accent(), 0.12))),
+        border: Border {
+            color: alpha(theme.accent(), 0.28),
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        ..container::Style::default()
+    });
+
+    let summary = if info.summary.trim().is_empty() {
+        format!("Novo commit {} disponível.", info.latest_short())
+    } else {
+        format!(
+            "Novo commit {} disponível: {}",
+            info.latest_short(),
+            info.summary.trim()
+        )
+    };
+
+    let card = container(
+        column![
+            row![
+                icon,
+                Space::new().width(14),
+                column![
+                    strong(theme, "Atualização disponível", 16.0, theme.text_primary()),
+                    Space::new().height(3),
+                    text(
+                        theme,
+                        "Uma nova versão do RocketDesktop está disponível.",
+                        12.0,
+                        theme.text_secondary()
+                    ),
+                ]
+                .spacing(0)
+                .width(Length::Fill),
+            ]
+            .align_y(Alignment::Center),
+            Space::new().height(14),
+            text(theme, summary, 11.5, theme.text_secondary()),
+            Space::new().height(6),
+            text(
+                theme,
+                "Deseja baixar e instalar a atualização agora?",
+                12.0,
+                theme.text_primary()
+            ),
+            Space::new().height(18),
+            row![
+                Space::new().width(Length::Fill),
+                text_button(
+                    theme,
+                    "Não",
+                    ButtonTone::Ghost,
+                    Some(Message::UpdatePromptResponse(false)),
+                ),
+                Space::new().width(8),
+                text_button(
+                    theme,
+                    "Sim",
+                    ButtonTone::Primary,
+                    Some(Message::UpdatePromptResponse(true)),
+                ),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .width(Length::Fill),
+    )
+    .width(Length::Fixed(450.0))
+    .padding(Padding::from([20.0, 20.0]))
+    .style(move |_| style::popover(theme));
+
+    let card = mouse_area(card).on_press(Message::Noop);
+    let center = container(card)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(Padding {
+            top: (1.0 - appear) * 32.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+
+    mouse_area(scrim(center))
+        .on_press(Message::UpdatePromptResponse(false))
+        .into()
+}
+
+/// Tela preta exibida durante o download/instalação: apenas texto com o
+/// progresso/tempo estimado e, quando disponível, uma barra de progresso.
+pub fn updating_screen<'a>(
+    theme: &'a RdeTheme,
+    progress: &'a UpdateProgress,
+) -> Element<'a, Message> {
+    let text_block = text(theme, progress.screen_text(), 18.0, Color::WHITE);
+    let mut content = column![text_block]
+        .align_x(Alignment::Center)
+        .spacing(16)
+        .max_width(720.0);
+    if progress.stage.is_running()
+        && let Some(percent) = progress.percent
+    {
+        content = content.push(
+            container(progress_bar(theme, f32::from(percent) / 100.0, Color::WHITE, 6.0))
+                .width(Length::Fixed(360.0)),
+        );
+    }
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::BLACK)),
+            ..container::Style::default()
+        })
+        .into()
+}
+
 pub fn confirm_power<'a>(
     theme: &'a RdeTheme,
     action: PowerAction,
     appear: f32,
 ) -> Element<'a, Message> {
     let appear = appear.clamp(0.0, 1.0);
-    let icon = container(icons::icon(icons::power().clone(), 24.0, theme.danger()))
+    let icon_handle = if matches!(action, PowerAction::UpdateAndPowerOff) {
+        icons::download().clone()
+    } else {
+        icons::power().clone()
+    };
+    let icon = container(icons::icon(icon_handle, 24.0, theme.danger()))
         .width(Length::Fixed(46.0))
         .height(Length::Fixed(46.0))
         .center_x(Length::Fixed(46.0))

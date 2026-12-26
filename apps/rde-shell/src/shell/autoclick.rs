@@ -23,23 +23,27 @@ pub struct AutoClickState {
     pub script_editor: text_editor::Content,
     pub script_dirty: bool,
     pub script_save_at: Option<Instant>,
+    pub delay_input: String,
+    pub limit_input: String,
     pub capture: Option<CaptureKind>,
     pub capture_cursor: Option<Point>,
 }
 
 impl Default for AutoClickState {
     fn default() -> Self {
-        Self::new("")
+        Self::new(&AutoClickConfig::default())
     }
 }
 
 impl AutoClickState {
-    pub fn new(script: &str) -> Self {
+    pub fn new(config: &AutoClickConfig) -> Self {
         Self {
             engine: AutoClick::new(),
-            script_editor: text_editor::Content::with_text(script),
+            script_editor: text_editor::Content::with_text(&config.script),
             script_dirty: false,
             script_save_at: None,
+            delay_input: config.start_delay_secs.to_string(),
+            limit_input: format_limit_input(config.click_limit),
             capture: None,
             capture_cursor: None,
         }
@@ -56,6 +60,7 @@ impl AutoClickState {
             jitter_ms: config.jitter_ms,
             button: config.button,
             clicks_per_cycle: config.clicks_per_cycle,
+            start_delay_secs: config.start_delay_secs,
             click_limit: config.click_limit,
             script: config.script.clone(),
             screen_width,
@@ -85,6 +90,8 @@ impl AutoClickState {
             self.script_editor = text_editor::Content::with_text(&config.script);
             self.clear_script_dirty();
         }
+        self.delay_input = config.start_delay_secs.to_string();
+        self.limit_input = format_limit_input(config.click_limit);
     }
 
     pub fn mark_script_dirty(&mut self) {
@@ -272,10 +279,66 @@ impl Shell {
                 self.sync_autoclick_worker();
                 return self.save_config_async();
             }
-            Message::AutoClickSetLimit(limit) => {
-                self.config.autoclick.click_limit = limit.min(1_000_000);
+            Message::AutoClickSetStartDelay(secs) => {
+                let secs = u32::from(secs).min(86_400);
+                self.config.autoclick.start_delay_secs = secs;
+                self.autoclick.delay_input = secs.to_string();
+                self.sync_autoclick_worker();
+            }
+            Message::AutoClickSelectStartDelay(secs) => {
+                let clamped = secs.min(86_400);
+                self.config.autoclick.start_delay_secs = clamped;
+                self.autoclick.delay_input = clamped.to_string();
                 self.sync_autoclick_worker();
                 return self.save_config_async();
+            }
+            Message::AutoClickSetStartDelayInput(value) => {
+                let digits: String = value
+                    .chars()
+                    .filter(|ch| ch.is_ascii_digit())
+                    .take(6)
+                    .collect();
+                self.autoclick.delay_input = digits.clone();
+                let parsed = if digits.is_empty() {
+                    Some(0)
+                } else {
+                    digits.parse::<u32>().ok()
+                };
+                if let Some(secs) = parsed {
+                    let clamped = secs.min(86_400);
+                    self.config.autoclick.start_delay_secs = clamped;
+                    if clamped != secs {
+                        self.autoclick.delay_input = clamped.to_string();
+                    }
+                    self.sync_autoclick_worker();
+                    return self.save_config_async();
+                }
+            }
+            Message::AutoClickSetLimit(limit) => {
+                let clamped = limit.min(1_000_000);
+                self.config.autoclick.click_limit = clamped;
+                self.autoclick.limit_input = format_limit_input(clamped);
+                self.sync_autoclick_worker();
+                return self.save_config_async();
+            }
+            Message::AutoClickSetLimitInput(value) => {
+                let digits: String = value
+                    .chars()
+                    .filter(|ch| ch.is_ascii_digit())
+                    .take(7)
+                    .collect();
+                self.autoclick.limit_input = digits.clone();
+                if let Ok(parsed) = digits.parse::<u32>()
+                    && parsed >= 1
+                {
+                    let clamped = parsed.min(1_000_000);
+                    self.config.autoclick.click_limit = clamped;
+                    if clamped != parsed {
+                        self.autoclick.limit_input = clamped.to_string();
+                    }
+                    self.sync_autoclick_worker();
+                    return self.save_config_async();
+                }
             }
             Message::AutoClickCommit => {
                 return self.save_config_async();
@@ -283,6 +346,14 @@ impl Shell {
             _ => {}
         }
         Task::none()
+    }
+}
+
+fn format_limit_input(limit: u32) -> String {
+    if limit == 0 {
+        String::new()
+    } else {
+        limit.to_string()
     }
 }
 

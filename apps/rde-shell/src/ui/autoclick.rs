@@ -10,7 +10,7 @@ use crate::ui::{CaptureKind, Message};
 use iced::widget::slider::{self, Handle, HandleShape, Rail};
 use iced::widget::text::IntoFragment;
 use iced::widget::{
-    Space, column, container, mouse_area, row, stack, text as iced_text, text_editor,
+    Space, column, container, mouse_area, row, stack, text as iced_text, text_editor, text_input,
 };
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Point};
 use rde_core::{
@@ -22,9 +22,9 @@ use rde_ui::icons;
 use rde_ui::prelude::*;
 
 pub const PANEL_WIDTH: f32 = 368.0;
-pub const PANEL_HEIGHT: f32 = 536.0;
+pub const PANEL_HEIGHT: f32 = 598.0;
 pub const SCRIPT_PANEL_WIDTH: f32 = 440.0;
-pub const SCRIPT_PANEL_HEIGHT: f32 = 660.0;
+pub const SCRIPT_PANEL_HEIGHT: f32 = 696.0;
 pub const SCRIPT_EDITOR_ID: &str = "rde_autoclick_script";
 
 const POPUP_GAP: f32 = 6.0;
@@ -59,6 +59,8 @@ pub fn view<'a>(
     theme: &'a RdeTheme,
     config: &'a AutoClickConfig,
     script_editor: &'a text_editor::Content,
+    delay_input: &'a str,
+    limit_input: &'a str,
     status: &AutoClickStatus,
     top_bar_height: f32,
     appear: f32,
@@ -172,7 +174,7 @@ pub fn view<'a>(
 
     let content: Element<'a, Message> = match config.mode {
         AutoClickMode::Continuous => {
-            let controls = continuous_controls(theme, config);
+            let controls = continuous_controls(theme, config, delay_input, limit_input);
             column![
                 header,
                 Space::new().height(8),
@@ -198,18 +200,18 @@ pub fn view<'a>(
         }
         AutoClickMode::Script => {
             let editor_card = script_editor_card(theme, config, script_editor, active);
-            let options = script_options(theme, config);
+            let options = script_options(theme, config, delay_input, limit_input);
             let help = subtle_card(
                 theme,
                 column![
                     mono(
-                        "move X Y · click [left|right|middle] [vezes] · wait 500ms|1s · repeat N { ... }",
+                        "move X Y · click [left|right|middle] [N] · key [combo] [N] · wait 500ms|1s · repeat N { ... }",
                         10.0,
                         theme.text_primary(),
                     ),
                     text(
                         theme,
-                        "Use # para comentários. O ponteiro é posicionado antes de cada click.",
+                        "Use # para comentários. Ex.: key enter, key ctrl+c, key f5.",
                         10.0,
                         theme.text_muted(),
                     ),
@@ -439,6 +441,8 @@ fn mode_tab<'a>(
 fn continuous_controls<'a>(
     theme: &'a RdeTheme,
     config: &'a AutoClickConfig,
+    delay_input: &'a str,
+    limit_input: &'a str,
 ) -> Element<'a, Message> {
     let jitter_max = 200u16.min(config.interval_ms.saturating_sub(1).min(200) as u16);
 
@@ -462,16 +466,23 @@ fn continuous_controls<'a>(
         ));
     }
 
-    let limit_chips = limit_chips(theme, config.click_limit);
-    let limit_text = if config.click_limit == 0 {
-        "Ilimitado".to_string()
+    let delay_label = if config.start_delay_secs == 0 {
+        "Imediato".to_string()
     } else {
-        format!("{} cliques", config.click_limit)
+        format!("{} s", config.start_delay_secs)
+    };
+
+    let limit_controls = limit_controls(theme, config.click_limit, limit_input);
+    let limit_text = match config.click_limit {
+        0 => "Ilimitado".to_string(),
+        1 => "1 clique".to_string(),
+        n => format!("{n} cliques"),
     };
 
     subtle_card(
         theme,
         column![
+            delay_slider_row(theme, config.start_delay_secs, delay_label, delay_input),
             range_slider(
                 theme,
                 "Intervalo",
@@ -515,7 +526,7 @@ fn continuous_controls<'a>(
                 ]
                 .align_y(Alignment::Center)
                 .width(Length::Fill),
-                limit_chips,
+                limit_controls,
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -615,7 +626,7 @@ fn script_editor_card<'a>(
                     if active {
                         "Alterações valem para a próxima execução"
                     } else {
-                        "move, click, wait, repeat"
+                        "move, click, key, wait, repeat"
                     },
                     10.0,
                     theme.text_muted(),
@@ -633,20 +644,27 @@ fn script_editor_card<'a>(
 }
 
 fn validation_summary(theme: &RdeTheme, summary: ScriptSummary) -> (String, Color) {
-    if summary.clicks == 0 {
+    if summary.clicks == 0 && summary.keys == 0 {
         (
             format!(
-                "Nenhum clique no script · {} comando(s) · ~{}",
+                "Nenhum clique ou tecla no script · {} comando(s) · ~{}",
                 summary.commands,
                 format_script_duration(summary.estimated_duration_ms())
             ),
             theme.text_secondary(),
         )
     } else {
+        let mut actions = Vec::new();
+        if summary.clicks > 0 {
+            actions.push(format!("{} clique(s)", summary.clicks));
+        }
+        if summary.keys > 0 {
+            actions.push(format!("{} tecla(s)", summary.keys));
+        }
         (
             format!(
-                "{} clique(s) · {} comando(s) · ~{}",
-                summary.clicks,
+                "{} · {} comando(s) · ~{}",
+                actions.join(" · "),
                 summary.commands,
                 format_script_duration(summary.estimated_duration_ms())
             ),
@@ -655,7 +673,12 @@ fn validation_summary(theme: &RdeTheme, summary: ScriptSummary) -> (String, Colo
     }
 }
 
-fn script_options<'a>(theme: &'a RdeTheme, config: &'a AutoClickConfig) -> Element<'a, Message> {
+fn script_options<'a>(
+    theme: &'a RdeTheme,
+    config: &'a AutoClickConfig,
+    delay_input: &'a str,
+    limit_input: &'a str,
+) -> Element<'a, Message> {
     let mut button_chips = row![].spacing(5).align_y(Alignment::Center);
     for button in AutoClickButton::ALL {
         button_chips = button_chips.push(choice_chip(
@@ -677,9 +700,16 @@ fn script_options<'a>(theme: &'a RdeTheme, config: &'a AutoClickConfig) -> Eleme
             .align_y(Alignment::Center)
             .width(Length::Fill),
             row![
+                text(theme, "Espera", 10.5, theme.text_secondary()),
+                Space::new().width(Length::Fill),
+                delay_controls(theme, config.start_delay_secs, delay_input),
+            ]
+            .align_y(Alignment::Center)
+            .width(Length::Fill),
+            row![
                 text(theme, "Limite", 10.5, theme.text_secondary()),
                 Space::new().width(Length::Fill),
-                limit_chips(theme, config.click_limit),
+                limit_controls(theme, config.click_limit, limit_input),
             ]
             .align_y(Alignment::Center)
             .width(Length::Fill),
@@ -689,22 +719,98 @@ fn script_options<'a>(theme: &'a RdeTheme, config: &'a AutoClickConfig) -> Eleme
     )
 }
 
-fn limit_chips<'a>(theme: &'a RdeTheme, current: u32) -> Element<'a, Message> {
-    let mut chips = row![].spacing(5).align_y(Alignment::Center);
-    for limit in [0u32, 10, 50, 100, 500, 1_000] {
-        let label = if limit == 0 {
-            "∞".to_string()
-        } else {
-            limit.to_string()
+fn delay_slider_row<'a>(
+    theme: &'a RdeTheme,
+    current_secs: u32,
+    delay_label: String,
+    delay_input: &'a str,
+) -> Element<'a, Message> {
+    column![
+        row![
+            text(theme, "Espera inicial", 11.5, theme.text_secondary()),
+            Space::new().width(Length::Fill),
+            mono(delay_label, 11.0, theme.text_muted()),
+            Space::new().width(8),
+            text_input("Seg.", delay_input)
+                .on_input(Message::AutoClickSetStartDelayInput)
+                .on_submit(Message::AutoClickCommit)
+                .width(Length::Fixed(64.0))
+                .size(11.5)
+                .padding([3, 8])
+                .style(rde_ui::style::text_input_status(theme, 8.0)),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+        styled_slider(
+            theme,
+            0,
+            60,
+            current_secs.min(60) as u16,
+            1,
+            Message::AutoClickSetStartDelay,
+            Message::AutoClickCommit,
+        ),
+    ]
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
+fn delay_controls<'a>(
+    theme: &'a RdeTheme,
+    current: u32,
+    delay_input: &'a str,
+) -> Element<'a, Message> {
+    let mut controls = row![].spacing(5).align_y(Alignment::Center);
+    for secs in [0u32, 2, 5, 10] {
+        controls = controls.push(choice_chip(
+            theme,
+            format!("{secs}s"),
+            current == secs,
+            Message::AutoClickSelectStartDelay(secs),
+        ));
+    }
+    controls = controls.push(
+        text_input("Seg.", delay_input)
+            .on_input(Message::AutoClickSetStartDelayInput)
+            .on_submit(Message::AutoClickCommit)
+            .width(Length::Fixed(64.0))
+            .size(11.5)
+            .padding([4, 8])
+            .style(rde_ui::style::text_input_status(theme, 8.0)),
+    );
+    controls.into()
+}
+
+fn limit_controls<'a>(
+    theme: &'a RdeTheme,
+    current: u32,
+    limit_input: &'a str,
+) -> Element<'a, Message> {
+    let mut controls = row![].spacing(5).align_y(Alignment::Center);
+    for limit in [1u32, 10, 50, 100, 0] {
+        let label = match limit {
+            0 => "∞".to_string(),
+            1 => "1×".to_string(),
+            n => n.to_string(),
         };
-        chips = chips.push(choice_chip(
+        controls = controls.push(choice_chip(
             theme,
             label,
             current == limit,
             Message::AutoClickSetLimit(limit),
         ));
     }
-    chips.into()
+    controls = controls.push(
+        text_input("Qtd.", limit_input)
+            .on_input(Message::AutoClickSetLimitInput)
+            .on_submit(Message::AutoClickCommit)
+            .width(Length::Fixed(60.0))
+            .size(11.5)
+            .padding([4, 8])
+            .style(rde_ui::style::text_input_status(theme, 8.0)),
+    );
+    controls.into()
 }
 
 fn mono<'a>(value: impl IntoFragment<'a>, size: f32, color: Color) -> Element<'a, Message> {
@@ -751,7 +857,7 @@ fn status_summary(status: &AutoClickStatus, mode: AutoClickMode) -> (String, Str
             },
         ),
         AutoClickPhase::Countdown => (
-            "Preparando…".to_string(),
+            format!("Contagem regressiva ({:.1} s)", status.countdown_ms as f32 / 1000.0),
             match mode {
                 AutoClickMode::Continuous => format!(
                     "O primeiro clique acontece em {:.1} s. Mova o ponteiro até o alvo.",
@@ -830,10 +936,8 @@ fn choice_chip<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn range_slider<'a>(
+fn styled_slider<'a>(
     theme: &'a RdeTheme,
-    label: &'a str,
-    value_text: String,
     min: u16,
     max: u16,
     value: u16,
@@ -846,7 +950,7 @@ fn range_slider<'a>(
     let accent = theme.accent();
     let track = alpha(theme.text_primary(), 0.14);
 
-    let slider = iced::widget::slider(min..=max, value, on_change)
+    iced::widget::slider(min..=max, value, on_change)
         .width(Length::Fill)
         .step(step)
         .on_release(on_release)
@@ -873,8 +977,22 @@ fn range_slider<'a>(
                     border_color: accent,
                 },
             }
-        });
+        })
+        .into()
+}
 
+#[allow(clippy::too_many_arguments)]
+fn range_slider<'a>(
+    theme: &'a RdeTheme,
+    label: &'a str,
+    value_text: String,
+    min: u16,
+    max: u16,
+    value: u16,
+    step: u16,
+    on_change: impl Fn(u16) -> Message + 'a,
+    on_release: Message,
+) -> Element<'a, Message> {
     column![
         row![
             text(theme, label, 11.5, theme.text_secondary()),
@@ -883,7 +1001,7 @@ fn range_slider<'a>(
         ]
         .align_y(Alignment::Center)
         .width(Length::Fill),
-        slider,
+        styled_slider(theme, min, max, value, step, on_change, on_release),
     ]
     .spacing(3)
     .width(Length::Fill)

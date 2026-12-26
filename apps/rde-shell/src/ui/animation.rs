@@ -83,6 +83,12 @@ impl Tween {
             && (self.value - self.target).abs() > 0.001
     }
 
+    /// Ainda há diferença entre o valor atual e o alvo (mesmo depois do
+    /// prazo, antes do último `step` assentar o valor final).
+    pub fn is_settling(&self) -> bool {
+        (self.value - self.target).abs() > 0.001
+    }
+
     /// Avança a transição; devolve `true` enquanto ainda houver frames.
     pub fn step(&mut self, now: Instant) -> bool {
         if (self.value - self.target).abs() <= 0.001 {
@@ -123,17 +129,17 @@ pub struct UiAnimations {
 impl Default for UiAnimations {
     fn default() -> Self {
         Self {
-            launcher: Tween::new(Duration::from_millis(260), Curve::Quint),
-            control_center: Tween::new(Duration::from_millis(230), Curve::Back),
-            power_menu: Tween::new(Duration::from_millis(190), Curve::Back),
-            menu_bar: Tween::new(Duration::from_millis(180), Curve::Back),
-            dock_menu: Tween::new(Duration::from_millis(170), Curve::Back),
-            dock_reveal: Tween::new(Duration::from_millis(220), Curve::Quint),
-            calendar: Tween::new(Duration::from_millis(210), Curve::Cubic),
-            dialog: Tween::new(Duration::from_millis(240), Curve::Cubic),
-            autoclick: Tween::new(Duration::from_millis(210), Curve::Cubic),
-            battery: Tween::new(Duration::from_millis(210), Curve::Cubic),
-            clipboard_history: Tween::new(Duration::from_millis(210), Curve::Cubic),
+            launcher: Tween::new(Duration::from_millis(210), Curve::Quint),
+            control_center: Tween::new(Duration::from_millis(200), Curve::Back),
+            power_menu: Tween::new(Duration::from_millis(180), Curve::Back),
+            menu_bar: Tween::new(Duration::from_millis(165), Curve::Back),
+            dock_menu: Tween::new(Duration::from_millis(155), Curve::Back),
+            dock_reveal: Tween::new(Duration::from_millis(175), Curve::Quint),
+            calendar: Tween::new(Duration::from_millis(185), Curve::Cubic),
+            dialog: Tween::new(Duration::from_millis(195), Curve::Cubic),
+            autoclick: Tween::new(Duration::from_millis(185), Curve::Cubic),
+            battery: Tween::new(Duration::from_millis(185), Curve::Cubic),
+            clipboard_history: Tween::new(Duration::from_millis(185), Curve::Cubic),
         }
     }
 }
@@ -200,6 +206,29 @@ impl UiAnimations {
             || self.autoclick.is_active(now)
             || self.battery.is_active(now)
             || self.clipboard_history.is_active(now)
+    }
+
+    /// Transição do Launchpad ainda não assentou (inclui o frame final).
+    pub fn launcher_pending(&self) -> bool {
+        self.launcher.is_settling()
+    }
+
+    /// Transição de revelação da dock ainda não assentou.
+    pub fn dock_reveal_pending(&self) -> bool {
+        self.dock_reveal.is_settling()
+    }
+
+    /// Alguma transição de superfície de overlay ainda não assentou.
+    pub fn overlay_pending(&self) -> bool {
+        self.control_center.is_settling()
+            || self.power_menu.is_settling()
+            || self.menu_bar.is_settling()
+            || self.dock_menu.is_settling()
+            || self.calendar.is_settling()
+            || self.dialog.is_settling()
+            || self.autoclick.is_settling()
+            || self.battery.is_settling()
+            || self.clipboard_history.is_settling()
     }
 }
 

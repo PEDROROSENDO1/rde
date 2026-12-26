@@ -14,6 +14,7 @@ use rde_core::{AppCatalog, AutoClickButton, AutoClickMode};
 use rde_platform::capture_config::RecordingSource;
 use rde_platform::clipboard::ClipboardEvent;
 use rde_platform::power::{PowerProfile, PowerState};
+use rde_platform::update::UpdateInfo;
 use rde_ui::icons::AppIcon;
 use std::collections::HashMap;
 
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 pub enum Message {
     /// Relógio (1 s ou 1 min, alinhado ao limite).
     Tick,
-    /// Bateria/rede (30 s).
+    /// Bateria/rede/áudio (60 s).
     HardwareTick,
     /// `config.ron`/`theme.ron` mudou no disco.
     ConfigChanged,
@@ -76,7 +77,11 @@ pub enum Message {
     AutoClickSetJitter(u16),
     AutoClickSetButton(AutoClickButton),
     AutoClickSetClicksPerCycle(u8),
+    AutoClickSetStartDelay(u16),
+    AutoClickSelectStartDelay(u32),
+    AutoClickSetStartDelayInput(String),
     AutoClickSetLimit(u32),
+    AutoClickSetLimitInput(String),
     /// Alterna entre cliques contínuos e script.
     AutoClickSetMode(AutoClickMode),
     /// Ação do editor de script (digitação, cursor, seleção).
@@ -121,8 +126,9 @@ pub enum Message {
     /// Volta o calendário para o mês atual.
     CalendarToday,
     CloseOverlays,
-    /// No-op usado para forçar um redraw (fechamento de popovers internos).
-    Redraw,
+    /// No-op usado para forçar um redraw de uma superfície específica
+    /// (fechamento de popovers/tooltips internos no press).
+    Redraw(window::Id),
 
     LauncherQueryChanged(String),
     LauncherClearQuery,
@@ -168,19 +174,26 @@ pub enum Message {
     },
     /// Solta o item arrastado (a posição vem do último `DockHover`/`DockDrop`).
     DragEnd,
-    /// Passo de animação da dock (hover + bounce de lançamento).
-    DockTick,
-    /// Passo das transições de abertura das superfícies.
+    /// Passo único de animação: molas da dock + transições das superfícies.
     AnimTick,
     /// Snapshot das janelas do compositor, consultado fora da thread da UI.
     WindowsSnapshot(Option<Vec<WindowInfo>>),
-    /// Consulta periódica (a cada 1 s) para reconciliar apps em execução/foco.
+    /// Consulta de fallback (5 s, só sem stream do compositor) para reconciliar
+    /// apps em execução/foco.
     WindowsTick,
-    /// Snapshot periódico para reconciliar apps em execução/foco.
+    /// Snapshot pontual de fallback para reconciliar apps em execução/foco.
     WindowsReconciled(Option<CompositorState>),
+    /// Mudança de estado vinda do `pila msg --json subscribe`; `None` indica
+    /// que o stream terminou e o fallback lento deve assumir.
+    CompositorEvent(Option<CompositorState>),
     /// Uma janela layer-shell foi fechada.
     WindowClosed(window::Id),
 
+    /// Níveis reais de saída/microfone lidos fora da thread da UI.
+    AudioLevelsSynced {
+        output: Option<(u8, bool)>,
+        source: Option<(u8, bool)>,
+    },
     ToggleMute,
     /// Atualiza o valor mostrado (slider arrastando); não chama o sistema.
     VolumeSet(u8),
@@ -220,6 +233,21 @@ pub enum Message {
     ConfirmPower,
     CancelPower,
 
+    /// Verifica atualizações agora (manual ou disparado ao habilitar o check).
+    UpdateCheckNow,
+    /// Tick periódico da verificação automática de atualizações.
+    UpdateCheckTick,
+    /// Resultado assíncrono da verificação de atualização.
+    UpdateChecked(Result<UpdateInfo, String>),
+    /// Resposta Sim (`true`) / Não (`false`) à notificação de atualização.
+    UpdatePromptResponse(bool),
+    /// O arquivo de progresso da atualização foi criado/alterado.
+    UpdateStateFileChanged,
+    /// Tick enquanto uma atualização está em andamento.
+    UpdateStateTick,
+    /// Resultado da verificação feita por “Atualizar e desligar”.
+    UpdateShutdownChecked(Result<UpdateInfo, String>),
+
     /// Abre o diálogo de opções de captura/gravação (tela, região ou janela).
     OpenCaptureOptions,
     /// Alterna a aba do diálogo entre captura de tela e gravação.
@@ -242,7 +270,8 @@ pub enum Message {
     StartRecordingSource(RecordingSource),
     /// Resultado assíncrono do toggle de gravação.
     RecordingToggled(Result<String, String>),
-    /// Atualiza o indicador visual com o estado lido do processo de gravação.
+    /// Atualiza o indicador visual com o estado lido do processo de gravação
+    /// (watcher de `recording.state` ou tick lento enquanto grava).
     CaptureStatusTick,
 }
 
@@ -261,6 +290,7 @@ pub enum MessageGroup {
     Capture,
     AutoClick,
     Clipboard,
+    Update,
 }
 
 impl Message {
@@ -275,7 +305,7 @@ impl Message {
             | CatalogLoaded(_)
             | IconsLoaded { .. }
             | Noop
-            | Redraw
+            | Redraw(_)
             | AnimTick => MessageGroup::Runtime,
 
             LaunchNewWindow(_) | TogglePin(_) | LaunchSettings | CloseApp(_) => MessageGroup::Apps,
@@ -325,14 +355,13 @@ impl Message {
             | DockDropEnd
             | DragPointer(_)
             | DragStart { .. }
-            | DragEnd
-            | DockTick => MessageGroup::Dock,
+            | DragEnd => MessageGroup::Dock,
 
-            WindowClosed(_) | WindowsTick | WindowsSnapshot(_) | WindowsReconciled(_) => {
-                MessageGroup::Windows
-            }
+            WindowClosed(_) | WindowsTick | WindowsSnapshot(_) | WindowsReconciled(_)
+            | CompositorEvent(_) => MessageGroup::Windows,
 
-            ToggleMute
+            AudioLevelsSynced { .. }
+            | ToggleMute
             | VolumeSet(_)
             | VolumeApply
             | VolumeQuick(_)
@@ -394,6 +423,14 @@ impl Message {
             | ClipboardTogglePin(_)
             | ClipboardDelete(_)
             | ClipboardClear => MessageGroup::Clipboard,
+
+            UpdateCheckNow
+            | UpdateCheckTick
+            | UpdateChecked(_)
+            | UpdatePromptResponse(_)
+            | UpdateStateFileChanged
+            | UpdateStateTick
+            | UpdateShutdownChecked(_) => MessageGroup::Update,
 
             // Mensagens internas geradas pelo `#[to_layer_message]` do
             // iced-layershell (região de input, âncoras etc.).

@@ -25,8 +25,13 @@ impl Shell {
             }
             Message::HardwareTick => {
                 self.hardware.status.refresh();
-                self.hardware.status.sync_audio_levels();
                 let mut tasks = Vec::new();
+                // `pactl`/`wpctl` podem bloquear: ler os níveis reais fora da
+                // thread da UI e devolver por mensagem.
+                tasks.push(Task::perform(
+                    async { rde_platform::status::read_audio_levels() },
+                    |(output, source)| Message::AudioLevelsSynced { output, source },
+                ));
 
                 if self.hardware.battery_history.record(
                     self.hardware.status.battery.as_ref(),
@@ -61,6 +66,8 @@ impl Shell {
                 let next = RdeConfig::load();
                 let pinned_changed = next.pinned_apps != self.config.pinned_apps;
                 let clipboard_changed = next.clipboard != self.config.clipboard;
+                let update_auto_was = self.config.update.auto_check;
+                let update_auto_now = next.update.auto_check;
                 let local_autoclick = self.config.autoclick.clone();
                 let autoclick_changed = next.autoclick != local_autoclick;
                 let script_dirty = self.autoclick.script_dirty;
@@ -108,7 +115,19 @@ impl Shell {
                 self.rebuild_dock();
                 self.rebuild_launcher_results();
                 tracing::info!("configuração recarregada");
-                return self.apply_layer_geometry();
+                let mut task = self.apply_layer_geometry();
+                if update_auto_was != update_auto_now {
+                    if update_auto_now {
+                        self.update.last_check = None;
+                        task = Task::batch([task, Task::done(Message::UpdateCheckNow)]);
+                    } else {
+                        self.update.available = None;
+                        if matches!(self.overlays.surface, Overlay::UpdatePrompt(_)) {
+                            self.overlays.close();
+                        }
+                    }
+                }
+                return task;
             }
             Message::MainWindowResolved(Some(id)) => {
                 self.layer.top_bar_window = Some(id);
@@ -123,6 +142,7 @@ impl Shell {
             Message::CatalogLoaded(catalog) => {
                 self.apps.catalog = Arc::new(catalog);
                 self.apps.catalog_revision = self.apps.catalog_revision.wrapping_add(1);
+                self.apps.refresh_catalog_identities();
                 let revision = self.apps.catalog_revision;
                 let catalog = Arc::clone(&self.apps.catalog);
                 self.rebuild_dock();
@@ -150,15 +170,18 @@ impl Shell {
                     );
                 }
             }
-            Message::Noop | Message::Redraw => {}
+            Message::Noop | Message::Redraw(_) => {}
             Message::AnimTick => {
-                self.animations.step(Instant::now());
+                let now = Instant::now();
+                self.animations.step(now);
+                let tick = self.tick_dock_animation(now);
                 if self.launcher.focus_pending {
                     self.launcher.focus_pending = false;
                     if self.launcher.open {
-                        return focus_search();
+                        return Task::batch([tick, focus_search()]);
                     }
                 }
+                return tick;
             }
             _ => {}
         }

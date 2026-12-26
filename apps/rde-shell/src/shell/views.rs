@@ -118,6 +118,14 @@ impl Shell {
                 self.config.top_bar.height,
                 self.animations.clipboard_history.value(),
             )),
+            Overlay::UpdatePrompt(info) => Some(ui::dialogs::update_prompt(
+                &self.theme,
+                info,
+                self.animations.dialog.value(),
+            )),
+            Overlay::Updating(progress) => {
+                Some(ui::dialogs::updating_screen(&self.theme, progress))
+            }
             Overlay::AutoClick => Some(if let Some(kind) = self.autoclick.capture {
                 ui::autoclick::capture_view(
                     &self.theme,
@@ -130,6 +138,8 @@ impl Shell {
                     &self.theme,
                     &self.config.autoclick,
                     &self.autoclick.script_editor,
+                    &self.autoclick.delay_input,
+                    &self.autoclick.limit_input,
                     &self.autoclick.status(),
                     self.config.top_bar.height,
                     self.animations.autoclick.value(),

@@ -17,12 +17,20 @@ struct Payload {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawWorkspace {
+pub(crate) struct RawWorkspace {
     index: u32,
     #[serde(default)]
     active: bool,
     #[serde(default)]
     windows: u32,
+}
+
+pub(crate) fn from_raw(workspace: RawWorkspace) -> Workspace {
+    Workspace {
+        index: workspace.index,
+        active: workspace.active,
+        windows: workspace.windows,
+    }
 }
 
 /// Lista os workspaces conhecidos pelo compositor.
@@ -38,17 +46,7 @@ pub fn list() -> Option<Vec<Workspace>> {
     }
 
     let payload: Payload = serde_json::from_slice(&output.stdout).ok()?;
-    Some(
-        payload
-            .workspaces
-            .into_iter()
-            .map(|workspace| Workspace {
-                index: workspace.index,
-                active: workspace.active,
-                windows: workspace.windows,
-            })
-            .collect(),
-    )
+    Some(payload.workspaces.into_iter().map(from_raw).collect())
 }
 
 /// Troca para o workspace com o índice informado e devolve o estado novo.

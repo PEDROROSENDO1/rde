@@ -186,7 +186,7 @@ fn content<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message
         Section::Clipboard => clipboard(theme, app),
         Section::Account => account(theme, app),
         Section::Greeter => greeter(theme, app),
-        Section::About => about(theme),
+        Section::About => about(theme, app),
     };
 
     container(
@@ -3554,7 +3554,7 @@ fn schedule_time_input<'a>(
         .into()
 }
 
-fn about<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
+fn about<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
     let greeter_file = greeter_config_path()
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "indisponível".to_string());
@@ -3565,7 +3565,7 @@ fn about<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "indisponível".to_string());
 
-    column![
+    let mut body = column![
         subtle_card(
             theme,
             row![
@@ -3593,9 +3593,135 @@ fn about<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
             .width(Length::Fill),
         ),
         Space::new().height(16),
-        section_label(theme, "ARQUIVOS DE CONFIGURAÇÃO"),
+        section_label(theme, "ATUALIZAÇÕES"),
         Space::new().height(6),
-        subtle_card(
+    ];
+
+    let mut update_card = column![
+        row![
+            icon_badge(
+                theme,
+                icons::download().clone(),
+                app.update_checking || app.update_installing,
+                34.0
+            ),
+            Space::new().width(10),
+            column![
+                strong(
+                    theme,
+                    "Atualizações do RocketDesktop",
+                    12.5,
+                    theme.text_primary()
+                ),
+                text(
+                    theme,
+                    format!(
+                        "Versão atual: {}",
+                        rde_platform::update::current_label()
+                    ),
+                    11.0,
+                    theme.text_muted()
+                ),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            text_button(
+                theme,
+                if app.update_checking {
+                    "Verificando…"
+                } else {
+                    "Verificar atualizações"
+                },
+                ButtonTone::Ghost,
+                (!app.update_checking && !app.update_installing)
+                    .then_some(Message::CheckForUpdates),
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill),
+    ]
+    .width(Length::Fill);
+
+    if let Some(status) = status_text(theme, app.update_status.as_ref()) {
+        update_card = update_card.push(Space::new().height(8)).push(status);
+    }
+    if app.update_installing {
+        let detail = app
+            .update_progress
+            .as_ref()
+            .map(|progress| progress.screen_text().replace('\n', " · "))
+            .unwrap_or_else(|| "Preparando atualização…".to_string());
+        update_card = update_card
+            .push(Space::new().height(8))
+            .push(text(theme, detail, 11.0, theme.text_secondary()));
+    }
+
+    body = body.push(subtle_card(theme, update_card));
+    body = body.push(Space::new().height(8));
+    body = body.push(subtle_card(
+        theme,
+        toggle_setting(
+            theme,
+            icons::refresh().clone(),
+            "Verificar automaticamente",
+            "Procura atualizações ao iniciar o shell e periodicamente em segundo plano.",
+            app.config.update.auto_check,
+            Message::ToggleAutoUpdateCheck,
+        ),
+    ));
+
+    if let Some(info) = &app.update_available
+        && !app.update_installing
+    {
+        let summary = if info.summary.trim().is_empty() {
+            format!("Novo commit {} disponível.", info.latest_short())
+        } else {
+            format!(
+                "Novo commit {} disponível: {}",
+                info.latest_short(),
+                info.summary.trim()
+            )
+        };
+        body = body.push(Space::new().height(8));
+        body = body.push(subtle_card(
+            theme,
+            column![
+                strong(theme, "Atualização disponível", 12.5, theme.text_primary()),
+                Space::new().height(4),
+                text(theme, summary, 11.5, theme.text_secondary()),
+                Space::new().height(4),
+                text(
+                    theme,
+                    "Deseja baixar e instalar a atualização agora? O processo pode levar alguns minutos e mostra o progresso em tela cheia.",
+                    11.0,
+                    theme.text_muted(),
+                ),
+                Space::new().height(10),
+                row![
+                    text_button(
+                        theme,
+                        "Sim",
+                        ButtonTone::Primary,
+                        Some(Message::InstallUpdate),
+                    ),
+                    text_button(
+                        theme,
+                        "Não",
+                        ButtonTone::Ghost,
+                        Some(Message::DismissUpdate),
+                    ),
+                ]
+                .spacing(8),
+            ]
+            .width(Length::Fill),
+        ));
+    }
+
+    body = body
+        .push(Space::new().height(16))
+        .push(section_label(theme, "ARQUIVOS DE CONFIGURAÇÃO"))
+        .push(Space::new().height(6))
+        .push(subtle_card(
             theme,
             column![
                 info_line(theme, "Shell e apps", config_file),
@@ -3609,9 +3735,9 @@ fn about<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
                 info_line(theme, "Tela de login", greeter_file),
             ]
             .width(Length::Fill),
-        ),
-        Space::new().height(16),
-        subtle_card(
+        ))
+        .push(Space::new().height(16))
+        .push(subtle_card(
             theme,
             column![
                 strong(theme, "Edição manual", 12.5, theme.text_primary()),
@@ -3624,10 +3750,9 @@ fn about<'a>(theme: &'a RdeTheme) -> Element<'a, Message> {
                 ),
             ]
             .width(Length::Fill),
-        ),
-    ]
-    .width(Length::Fill)
-    .into()
+        ));
+
+    body.width(Length::Fill).into()
 }
 
 fn slider_setting<'a>(

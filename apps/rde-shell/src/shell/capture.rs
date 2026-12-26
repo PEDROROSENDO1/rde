@@ -4,9 +4,10 @@
 //! assíncronos (`Task::perform`) que executam `grim`/`slurp`/`ffmpeg`/portal
 //! fora da thread de renderização e devolvem `ScreenshotFinished`/
 //! `RecordingToggled`. O estado de gravação é relido do arquivo em
-//! `$XDG_RUNTIME_DIR/rde` a cada `CaptureStatusTick`, então gravações iniciadas
-//! pelo atalho global do Pila também aparecem no indicador da barra/Control
-//! Center.
+//! `$XDG_RUNTIME_DIR/rde` quando o watcher (`recording_watch`) detecta mudança,
+//! então gravações iniciadas pelo atalho global do Pila também aparecem na
+//! hora no indicador; enquanto há gravação ativa, um tick lento cobre
+//! processos encerrados sem evento.
 
 use super::*;
 use crate::system::windows::WindowInfo;

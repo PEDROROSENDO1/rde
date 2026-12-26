@@ -19,10 +19,12 @@ use rde_platform::{
     AccountState, AudioState, BluetoothState, DefaultRole, DefaultsState, MediaInfo, Monitor,
     MonitorSetting, NetworkOverview, PowerAction, PowerProfile, PowerState, SystemUser,
     account as account_platform, audio, avatar, bluetooth, defaults, monitors,
-    network as network_platform, power, wallpaper,
+    network as network_platform, power, update as update_platform, wallpaper,
 };
+use rde_platform::update::{UpdateInfo, UpdateProgress, UpdateStage};
 use rde_ui::RdeTheme;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const SEARCH_INPUT_ID: &str = "rde_settings_search";
 
@@ -421,6 +423,13 @@ pub(crate) enum Message {
     ApplyNightLightSchedule,
     NightLightTick,
 
+    CheckForUpdates,
+    UpdateChecked(Result<UpdateInfo, String>),
+    ToggleAutoUpdateCheck,
+    InstallUpdate,
+    DismissUpdate,
+    UpdateProgressPolled,
+
     /// Soltou um slider: persiste o valor que vinha sendo ajustado.
     Commit,
     Saved(Result<(), String>),
@@ -506,6 +515,13 @@ pub(crate) struct SettingsApp {
     pub(crate) avatar_input: String,
     pub(crate) avatar_busy: bool,
     pub(crate) avatar_status: Option<(bool, String)>,
+
+    pub(crate) update_checking: bool,
+    pub(crate) update_checked: bool,
+    pub(crate) update_available: Option<UpdateInfo>,
+    pub(crate) update_installing: bool,
+    pub(crate) update_progress: Option<UpdateProgress>,
+    pub(crate) update_status: Option<(bool, String)>,
 }
 
 impl SettingsApp {
@@ -599,6 +615,12 @@ impl SettingsApp {
                 avatar_input: String::new(),
                 avatar_busy: false,
                 avatar_status: None,
+                update_checking: false,
+                update_checked: false,
+                update_available: None,
+                update_installing: false,
+                update_progress: None,
+                update_status: None,
             },
             tasks,
         )
@@ -741,6 +763,20 @@ impl SettingsApp {
                         if !tasks.is_empty() {
                             return Task::batch(tasks);
                         }
+                    }
+                    Section::About
+                        if self.config.update.auto_check
+                            && !self.update_checked
+                            && !self.update_checking
+                            && !self.update_installing =>
+                    {
+                        self.update_checking = true;
+                        self.update_status =
+                            Some((true, "Verificando atualizações…".to_string()));
+                        return Task::perform(
+                            async { update_platform::check_for_update() },
+                            Message::UpdateChecked,
+                        );
                     }
                     _ => {}
                 }
@@ -1852,6 +1888,105 @@ impl SettingsApp {
             }
             Message::NightLightTick => {}
 
+            // -- Atualizações do sistema -----------------------------------
+            Message::CheckForUpdates => {
+                if self.update_checking || self.update_installing {
+                    return Task::none();
+                }
+                self.update_checking = true;
+                self.update_status = Some((true, "Verificando atualizações…".to_string()));
+                return Task::perform(
+                    async { update_platform::check_for_update() },
+                    Message::UpdateChecked,
+                );
+            }
+            Message::UpdateChecked(result) => {
+                self.update_checking = false;
+                self.update_checked = true;
+                match result {
+                    Ok(info) if info.available => {
+                        self.update_available = Some(info);
+                        self.update_status = None;
+                    }
+                    Ok(info) => {
+                        self.update_available = None;
+                        self.update_status = Some((
+                            true,
+                            format!(
+                                "Você está usando a versão mais recente ({}).",
+                                info.current_short()
+                            ),
+                        ));
+                    }
+                    Err(err) => {
+                        self.update_available = None;
+                        self.update_status = Some((
+                            false,
+                            format!("Não foi possível verificar atualizações: {err}"),
+                        ));
+                    }
+                }
+            }
+            Message::ToggleAutoUpdateCheck => {
+                self.config.update.auto_check = !self.config.update.auto_check;
+                self.update_status = None;
+                return self.persist();
+            }
+            Message::InstallUpdate => {
+                if self.update_installing {
+                    return Task::none();
+                }
+                let Some(info) = self.update_available.clone() else {
+                    self.update_status = Some((
+                        false,
+                        "Nenhuma atualização disponível para instalar.".to_string(),
+                    ));
+                    return Task::none();
+                };
+                match update_platform::start_update_install(info, false) {
+                    Ok(()) => {
+                        self.update_installing = true;
+                        self.update_available = None;
+                        self.update_progress = update_platform::read_progress();
+                        self.update_status =
+                            Some((true, "Iniciando atualização…".to_string()));
+                    }
+                    Err(err) => {
+                        self.update_status = Some((false, err));
+                    }
+                }
+            }
+            Message::DismissUpdate => {
+                self.update_available = None;
+                self.update_status = Some((true, "Atualização adiada.".to_string()));
+            }
+            Message::UpdateProgressPolled => {
+                let Some(progress) = update_platform::read_progress() else {
+                    return Task::none();
+                };
+                self.update_progress = Some(progress.clone());
+                if progress.stage.is_finished() {
+                    self.update_installing = false;
+                    self.update_checked = true;
+                    match progress.stage {
+                        UpdateStage::Done => {
+                            self.update_status = Some((true, progress.message.clone()));
+                        }
+                        UpdateStage::Failed => {
+                            let message = progress
+                                .error
+                                .clone()
+                                .filter(|value| !value.trim().is_empty())
+                                .unwrap_or_else(|| progress.message.clone());
+                            self.update_status = Some((false, message));
+                        }
+                        _ => {}
+                    }
+                } else {
+                    self.update_status = Some((true, progress.message.clone()));
+                }
+            }
+
             Message::Commit => {
                 if self.draft {
                     self.draft = false;
@@ -1891,15 +2026,17 @@ impl SettingsApp {
             }
             _ => None,
         });
+        let mut subscriptions = vec![resize, focus];
         if matches!(self.section, Section::Accessibility) {
-            iced::Subscription::batch([
-                resize,
-                focus,
-                iced::Subscription::run(watch_night_light_clock),
-            ])
-        } else {
-            iced::Subscription::batch([resize, focus])
+            subscriptions.push(iced::Subscription::run(watch_night_light_clock));
         }
+        if self.update_installing {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(400))
+                    .map(|_| Message::UpdateProgressPolled),
+            );
+        }
+        iced::Subscription::batch(subscriptions)
     }
 }
 
@@ -2087,6 +2224,7 @@ async fn save_config(config: RdeConfig, revision: u64) -> Result<(), String> {
     // `pinned_apps` continuam vindo do disco (o shell pode tê-los alterado).
     merged.hidden_apps = config.hidden_apps;
     merged.night_light = config.night_light;
+    merged.update = config.update;
 
     merged
         .save_to_revision(&path, revision)

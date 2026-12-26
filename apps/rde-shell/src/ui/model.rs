@@ -233,6 +233,7 @@ pub enum PowerAction {
     Suspend,
     Hibernate,
     Reboot,
+    UpdateAndPowerOff,
     PowerOff,
 }
 
@@ -242,6 +243,7 @@ impl PowerAction {
             Self::Suspend => "suspend",
             Self::Hibernate => "hibernate",
             Self::Reboot => "reboot",
+            Self::UpdateAndPowerOff => "poweroff",
             Self::PowerOff => "poweroff",
         }
     }
@@ -251,6 +253,7 @@ impl PowerAction {
             Self::Suspend => "Suspender",
             Self::Hibernate => "Hibernar",
             Self::Reboot => "Reiniciar",
+            Self::UpdateAndPowerOff => "Atualizar e desligar",
             Self::PowerOff => "Desligar",
         }
     }
@@ -260,6 +263,9 @@ impl PowerAction {
             Self::Suspend => "Suspender o computador agora?",
             Self::Hibernate => "Hibernar o computador agora?",
             Self::Reboot => "Reiniciar o computador agora?",
+            Self::UpdateAndPowerOff => {
+                "Baixar e instalar atualizações antes de desligar o computador?"
+            }
             Self::PowerOff => "Desligar o computador agora?",
         }
     }
@@ -269,6 +275,7 @@ impl PowerAction {
             Self::Suspend => "Suspender",
             Self::Hibernate => "Hibernar",
             Self::Reboot => "Reiniciar",
+            Self::UpdateAndPowerOff => "Atualizar e desligar",
             Self::PowerOff => "Desligar",
         }
     }

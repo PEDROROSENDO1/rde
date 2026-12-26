@@ -97,18 +97,25 @@ impl HardwareStatus {
         self.power = read_power_capabilities();
     }
 
-    /// Reespelha os níveis reais do sink e do microfone padrão (chamado no
-    /// boot e no tick lento para mudanças feitas por outros apps/settings).
+    /// Reespelha os níveis reais do sink e do microfone padrão (usado no
+    /// boot; durante a execução o shell lê isso fora da thread da UI).
     pub fn sync_audio_levels(&mut self) {
-        if let Some((volume, muted)) = audio_state() {
+        let (output, source) = read_audio_levels();
+        if let Some((volume, muted)) = output {
             self.volume = volume;
             self.muted = muted;
         }
-        if let Some((volume, muted)) = source_state() {
+        if let Some((volume, muted)) = source {
             self.mic_volume = volume;
             self.mic_muted = muted;
         }
     }
+}
+
+/// Lê os níveis externos de saída e microfone padrão. Pode bloquear em
+/// `pactl`/`wpctl`; o shell chama a partir de uma task fora da UI.
+pub fn read_audio_levels() -> (Option<(u8, bool)>, Option<(u8, bool)>) {
+    (audio_state(), source_state())
 }
 
 /// Lê as capacidades reais de energia do host.
@@ -125,15 +132,18 @@ pub fn power_capabilities() -> PowerCapabilities {
 }
 
 fn read_power_capabilities() -> PowerCapabilities {
-    let logind = logind_power_capabilities();
-    let fallback = sysfs_power_capabilities();
+    static CAPABILITIES: OnceLock<PowerCapabilities> = OnceLock::new();
+    *CAPABILITIES.get_or_init(|| {
+        let logind = logind_power_capabilities();
+        let fallback = sysfs_power_capabilities();
 
-    PowerCapabilities {
-        suspend: logind.suspend.unwrap_or(fallback.suspend),
-        hibernate: logind.hibernate.unwrap_or(fallback.hibernate),
-        reboot: logind.reboot.unwrap_or(fallback.reboot),
-        power_off: logind.power_off.unwrap_or(fallback.power_off),
-    }
+        PowerCapabilities {
+            suspend: logind.suspend.unwrap_or(fallback.suspend),
+            hibernate: logind.hibernate.unwrap_or(fallback.hibernate),
+            reboot: logind.reboot.unwrap_or(fallback.reboot),
+            power_off: logind.power_off.unwrap_or(fallback.power_off),
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -207,19 +217,22 @@ fn sysfs_power_capabilities() -> PowerCapabilities {
 
 /// Existe um dispositivo de backlight controlável em `/sys/class/backlight`.
 fn has_backlight() -> bool {
-    let Ok(entries) = fs::read_dir("/sys/class/backlight") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if read_trim(&path.join("max_brightness"))
-            .and_then(|value| value.parse::<u32>().ok())
-            .is_some_and(|max| max > 0)
-        {
-            return true;
+    static BACKLIGHT: OnceLock<bool> = OnceLock::new();
+    *BACKLIGHT.get_or_init(|| {
+        let Ok(entries) = fs::read_dir("/sys/class/backlight") else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if read_trim(&path.join("max_brightness"))
+                .and_then(|value| value.parse::<u32>().ok())
+                .is_some_and(|max| max > 0)
+            {
+                return true;
+            }
         }
-    }
-    false
+        false
+    })
 }
 
 fn read_network() -> NetworkStatus {

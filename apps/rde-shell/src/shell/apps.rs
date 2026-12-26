@@ -20,14 +20,18 @@ pub struct AppRuntime {
     pub focused_name: Option<String>,
     pub launching: HashMap<String, LaunchedApp>,
     pub last_windows: Vec<system::windows::WindowInfo>,
+    /// Identidades dos apps do catálogo, recalculadas só quando o catálogo
+    /// muda (evita alocar em cada snapshot do compositor).
+    pub catalog_identities: Vec<AppIdentity>,
     pub windows_polling: bool,
     pub windows_reconciling: bool,
+    pub compositor_live: bool,
     pub last_launch_poll: Instant,
 }
 
 impl AppRuntime {
     pub fn new(catalog: Arc<AppCatalog>) -> Self {
-        Self {
+        let mut runtime = Self {
             catalog,
             catalog_revision: 0,
             icons: HashMap::new(),
@@ -37,10 +41,23 @@ impl AppRuntime {
             focused_name: None,
             launching: HashMap::new(),
             last_windows: Vec::new(),
+            catalog_identities: Vec::new(),
             windows_polling: false,
             windows_reconciling: false,
+            compositor_live: false,
             last_launch_poll: Instant::now(),
-        }
+        };
+        runtime.refresh_catalog_identities();
+        runtime
+    }
+
+    pub fn refresh_catalog_identities(&mut self) {
+        self.catalog_identities = self
+            .catalog
+            .apps()
+            .iter()
+            .map(AppIdentity::from_app)
+            .collect();
     }
 
     pub fn identity(&self, id: &str) -> AppIdentity {
@@ -322,6 +339,8 @@ impl Shell {
                     // `show_button` é controlado pelo Settings; o restante do
                     // AutoClick (script/preferências) é deste painel.
                     config.autoclick.show_button = disk.autoclick.show_button;
+                    // A opção de verificação automática também pertence ao Settings.
+                    config.update = disk.update;
                 }
                 if let Err(err) = config.save_revision(revision) {
                     tracing::warn!(%err, "não foi possível salvar a configuração do shell");

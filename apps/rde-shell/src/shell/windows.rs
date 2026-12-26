@@ -23,9 +23,17 @@ impl Shell {
         windows: Option<Vec<system::windows::WindowInfo>>,
     ) {
         self.apps.windows_polling = false;
-        if let Some(windows) = &windows {
-            self.apps.last_windows = windows.clone();
+        let has_windows = windows.is_some();
+        if let Some(windows) = windows {
+            self.apps.last_windows = windows;
         }
+        self.reconcile_launches(has_windows);
+    }
+
+    /// Resolve apps em lançamento cuja janela apareceu, cujo processo morreu
+    /// ou cujo tempo limite expirou. `has_windows` distingue um snapshot real
+    /// de uma simples varredura de timeout.
+    pub(super) fn reconcile_launches(&mut self, has_windows: bool) {
         if self.apps.launching.is_empty() {
             return;
         }
@@ -33,16 +41,18 @@ impl Shell {
         let now = Instant::now();
         // Com IPC do compositor usamos o limite do PenguinDE (6 s); sem ela,
         // um timeout curto evita um pulo eterno.
-        let timeout = if windows.is_some() { 6.0 } else { 3.0 };
+        let timeout = if has_windows { 6.0 } else { 3.0 };
         let mut finished = Vec::new();
+        let mut launching = std::mem::take(&mut self.apps.launching);
+        let windows = &self.apps.last_windows;
 
-        self.apps.launching.retain(|id, launch| {
+        launching.retain(|id, launch| {
             if now.duration_since(launch.started).as_secs_f32() >= timeout {
                 finished.push(id.clone());
                 return false;
             }
-            match &windows {
-                Some(windows) => {
+            match has_windows {
+                true => {
                     let appeared = windows.iter().any(|window| {
                         !launch.known_ids.contains(&window.id)
                             && system::windows::match_score(
@@ -72,7 +82,7 @@ impl Shell {
                 }
                 // Sem compositor: sem janela para comparar, o PID é o único
                 // sinal de que o app ainda está vivo.
-                None => {
+                false => {
                     if launch
                         .pid
                         .is_some_and(|pid| !system::process::is_alive(pid))
@@ -86,6 +96,7 @@ impl Shell {
             }
         });
 
+        self.apps.launching = launching;
         if finished.is_empty() {
             return;
         }
@@ -105,33 +116,54 @@ impl Shell {
         self.rebuild_dock();
     }
 
+    /// Ajusta o intervalo do driver de animação à taxa do monitor focado
+    /// (`output.refresh` em mHz), com fallback para 60 Hz e limites seguros.
+    pub(super) fn update_frame_interval(&mut self) {
+        let refresh = self
+            .dock
+            .last_outputs
+            .iter()
+            .find(|output| output.focused)
+            .or_else(|| self.dock.last_outputs.first())
+            .and_then(|output| output.refresh);
+        let interval = refresh
+            .filter(|mhz| *mhz >= 1000)
+            .map(|mhz| Duration::from_secs_f64(1000.0 / f64::from(mhz)))
+            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 60.0))
+            .clamp(Duration::from_millis(6), Duration::from_millis(20));
+        self.frame_interval = interval;
+    }
+
+    /// Aplica um estado completo do compositor vindo do stream de eventos (ou
+    /// do snapshot de fallback).
+    pub(super) fn apply_compositor_state(&mut self, state: system::session::CompositorState) {
+        self.dock.last_outputs = state.outputs;
+        self.dock.active_workspace = state.active_workspace;
+        self.update_frame_interval();
+        self.apply_windows_snapshot(Some(state.windows));
+        let windows = std::mem::take(&mut self.apps.last_windows);
+        self.reconcile_running(&windows);
+        self.apps.last_windows = windows;
+        // A geometria das janelas pode mudar sem trocar o foco.
+        self.update_dock_autohide();
+        self.sync_dock_reveal();
+    }
+
     /// Sincroniza `running`/`focused_app` com as janelas reais do compositor.
     ///
     /// Só roda quando o `pila` respondeu (`Some`); se ele não existe ou falhou,
     /// mantemos o estado atual para não apagar indicadores indevidamente.
     pub(super) fn reconcile_running(&mut self, windows: &[system::windows::WindowInfo]) {
-        // Programa/nome em minúsculas e `StartupWMClass`, calculados uma vez
-        // por app; o laço abaixo é janelas × apps e não pode alocar.
-        let mut identities: Vec<(String, identity::AppIdentity)> = self
-            .apps
-            .catalog
-            .apps()
-            .iter()
-            .map(|app| (app.id.clone(), identity::AppIdentity::from_app(app)))
-            .collect();
-
-        // Apps fora do catálogo (fallbacks como rde-files) também precisam de
-        // identidade para o foco da HeaderBar acompanhar a janela certa.
-        let fallback_ids: Vec<String> = self
+        // Identidades do catálogo já normalizadas em `catalog_identities`;
+        // apps fora do catálogo (fallbacks como rde-files) ganham uma
+        // identidade própria para a HeaderBar acompanhar a janela certa.
+        let fallback: Vec<identity::AppIdentity> = self
             .apps
             .running
             .iter()
             .filter(|id| self.apps.catalog.find(id).is_none())
-            .cloned()
+            .map(|id| identity::AppIdentity::from_id(id))
             .collect();
-        for id in fallback_ids {
-            identities.push((id.clone(), identity::AppIdentity::from_id(&id)));
-        }
 
         let mut running = HashSet::new();
         let mut focused_window = None;
@@ -141,19 +173,19 @@ impl Shell {
         // pontuação. Antes, foot e foot-server (mesmo executável) apareciam
         // como dois terminais abertos para uma única janela.
         for window in windows {
-            let mut best: Option<(u16, usize)> = None;
-            for (index, (_, identity)) in identities.iter().enumerate() {
+            let mut best: Option<(u16, &identity::AppIdentity)> = None;
+            for identity in self.apps.catalog_identities.iter().chain(fallback.iter()) {
                 let score = identity.score(window);
                 if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
-                    best = Some((score, index));
+                    best = Some((score, identity));
                 }
             }
-            if let Some((_, index)) = best {
-                let id = identities[index].0.clone();
-                running.insert(id.clone());
+            if let Some((_, identity)) = best {
+                let id = identity.id.clone();
                 if window.focused {
-                    observed_focus = Some(id);
+                    observed_focus = Some(id.clone());
                 }
+                running.insert(id);
             }
             if window.focused {
                 focused_window = Some(window.id.clone());
@@ -255,16 +287,19 @@ impl Shell {
                 }
             }
             Message::WindowsSnapshot(windows) => self.apply_windows_snapshot(windows),
+            Message::CompositorEvent(Some(state)) => {
+                self.apps.compositor_live = true;
+                self.apply_compositor_state(state);
+            }
+            Message::CompositorEvent(None) => {
+                // O stream terminou (pila ausente/antigo): o tick de fallback
+                // volta a reconciliar a cada 5 s.
+                self.apps.compositor_live = false;
+            }
             Message::WindowsReconciled(state) => {
                 self.apps.windows_reconciling = false;
                 if let Some(state) = state {
-                    self.apps.last_windows = state.windows.clone();
-                    self.dock.last_outputs = state.outputs;
-                    self.dock.active_workspace = state.active_workspace;
-                    self.reconcile_running(&state.windows);
-                    // A geometria das janelas pode mudar sem trocar o foco.
-                    self.update_dock_autohide();
-                    self.sync_dock_reveal();
+                    self.apply_compositor_state(state);
                 }
             }
             _ => {}

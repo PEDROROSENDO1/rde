@@ -13,7 +13,7 @@
 use futures::Stream;
 use futures::channel::mpsc;
 use notify::{EventKind, RecursiveMode, Watcher};
-use rde_core::config_dir;
+use rde_core::{cache_dir, config_dir};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -46,6 +46,42 @@ pub fn config_watch() -> impl Stream<Item = ()> {
 /// Stream que emite quando o conjunto de aplicativos instalados muda.
 pub fn apps_watch() -> impl Stream<Item = ()> {
     watch_paths(application_dirs(), is_desktop_file, APP_DEBOUNCE)
+}
+
+/// Stream que emite quando o estado da gravação muda em
+/// `$XDG_RUNTIME_DIR/rde` (`recording.state`/`recording.stop`).
+pub fn recording_watch() -> impl Stream<Item = ()> + use<> {
+    let dir = crate::recording::runtime_state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    watch_paths(
+        vec![(dir, RecursiveMode::NonRecursive)],
+        is_recording_state_file,
+        Duration::from_millis(40),
+    )
+}
+
+fn is_recording_state_file(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("recording.state" | "recording.stop")
+    )
+}
+
+/// Stream que emite quando `~/.cache/rocket/rde/update-progress.json` é
+/// criado ou atualizado pelo worker de atualização (shell ou Settings).
+pub fn update_watch() -> impl Stream<Item = ()> + use<> {
+    let targets = match cache_dir() {
+        Some(dir) => {
+            let _ = std::fs::create_dir_all(&dir);
+            vec![(dir, RecursiveMode::NonRecursive)]
+        }
+        None => Vec::new(),
+    };
+    watch_paths(targets, is_update_state_file, Duration::from_millis(50))
+}
+
+fn is_update_state_file(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()) == Some("update-progress.json")
 }
 
 /// Stream que emite quando o conteúdo de `dir` muda (criação, remoção,

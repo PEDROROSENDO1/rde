@@ -113,6 +113,11 @@ impl WifiState {
 /// O sistema possui hardware Wi-Fi? (interfaces com `wireless`/`phy80211` ou
 /// o subsistema `ieee80211`). Evita mostrar Wi-Fi em PCs só com cabo.
 pub fn wifi_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(probe_wifi_supported)
+}
+
+fn probe_wifi_supported() -> bool {
     use std::path::Path;
 
     if Path::new("/sys/class/ieee80211")
@@ -133,7 +138,7 @@ pub fn wifi_supported() -> bool {
     }
 
     // Fallback para drivers que não expõem os links acima. Consulta o nmcli
-    // uma única vez: a presença do hardware não muda a cada 30 s.
+    // uma única vez: a presença do hardware não muda a cada 60 s.
     use std::sync::OnceLock;
     static NMCLI_WIFI: OnceLock<bool> = OnceLock::new();
     *NMCLI_WIFI.get_or_init(|| {

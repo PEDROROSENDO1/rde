@@ -6,6 +6,7 @@
 use super::*;
 use crate::ui::PowerAction;
 use crate::ui::{CaptureDialogMode, DockMenuState, InfoPage, MenuBar};
+use rde_platform::update::{UpdateInfo, UpdateProgress};
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,8 @@ pub enum Overlay {
     AutoClick,
     Battery,
     ClipboardHistory,
+    UpdatePrompt(UpdateInfo),
+    Updating(UpdateProgress),
 }
 
 pub struct OverlayState {
@@ -250,6 +253,21 @@ impl Shell {
                 }
             }
             Message::CloseOverlays => {
+                if let Overlay::Updating(progress) = &self.overlays.surface
+                    && progress.stage.is_running()
+                {
+                    return Task::none();
+                }
+                if let Overlay::UpdatePrompt(info) = &self.overlays.surface {
+                    self.update.dismissed = Some(info.latest_commit.clone());
+                    self.update.available = None;
+                }
+                if matches!(self.overlays.surface, Overlay::Updating(_)) {
+                    self.update.progress = None;
+                    self.update.close_at = None;
+                    self.update.installing = false;
+                    self.update.shutdown_checking = false;
+                }
                 self.autoclick.cancel_capture();
                 self.launcher.close();
                 self.overlays.close();
@@ -284,6 +302,22 @@ impl Shell {
                     return Task::none();
                 };
                 self.overlays.close();
+                if action == PowerAction::UpdateAndPowerOff {
+                    let progress = UpdateProgress::preparing(
+                        "Verificando atualizações antes de desligar…",
+                        true,
+                    );
+                    self.update.installing = true;
+                    self.update.shutdown_checking = true;
+                    self.update.progress = Some(progress.clone());
+                    self.overlays.show(Overlay::Updating(progress));
+                    self.launcher.open = false;
+                    tracing::info!("atualizar e desligar confirmado");
+                    return Task::perform(
+                        async { rde_platform::update::check_for_update() },
+                        Message::UpdateShutdownChecked,
+                    );
+                }
                 tracing::info!(?action, "ação de energia confirmada");
                 let mut command = Command::new("systemctl");
                 command

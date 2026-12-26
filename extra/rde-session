@@ -61,4 +61,14 @@ else
     exit 1
 fi
 
-exec "$COMPOSITOR_BIN" -c rde
+RDE_BIN=""
+if [ -x /usr/local/bin/rde ]; then
+    RDE_BIN=/usr/local/bin/rde
+elif command -v rde >/dev/null 2>&1; then
+    RDE_BIN=$(command -v rde)
+else
+    echo "[ERRO] Shell 'rde' não encontrado." >&2
+    exit 1
+fi
+
+exec "$COMPOSITOR_BIN" -c "$RDE_BIN --layershell"

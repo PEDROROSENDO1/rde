@@ -21,6 +21,9 @@ pub struct DockState {
     pub active_workspace: Option<u32>,
     pub autohide: bool,
     pub hovered: bool,
+    /// Último slot de dock sinalizado pelo ponteiro; evita reiniciar molas
+    /// quando `DockHover` repete o mesmo índice.
+    pub hover_slot: Option<usize>,
     pub hide_pending: bool,
     pub hide_at: Instant,
     pub input_full: bool,
@@ -40,6 +43,7 @@ impl Default for DockState {
             active_workspace: None,
             autohide: false,
             hovered: false,
+            hover_slot: None,
             hide_pending: false,
             hide_at: Instant::now(),
             input_full: true,
@@ -150,11 +154,15 @@ impl Shell {
         tracing::info!(app = %id, index, "app fixado/reordenado na dock");
     }
 
-    /// Passo da animação da dock: avança as molas de hover e, a cada 250 ms,
-    /// dispara em segundo plano a consulta ao compositor para saber se o app
-    /// lançado já abriu uma janela.
-    pub(super) fn tick_dock_animation(&mut self) -> Task<Message> {
-        let now = Instant::now();
+    /// A dock (molas ou pulo de lançamento) precisa de frames contínuos.
+    pub(super) fn dock_animation_active(&self) -> bool {
+        !self.apps.launching.is_empty() || self.dock.hover_anims.iter().any(SpringValue::is_active)
+    }
+
+    /// Passo único de animação da dock: avança as molas de hover e, se o
+    /// compositor não estiver transmitindo eventos ao vivo, consulta as
+    /// janelas em segundo plano para saber se o app lançado já abriu.
+    pub(super) fn tick_dock_animation(&mut self, now: Instant) -> Task<Message> {
         let dt = now
             .duration_since(self.dock.last_anim_tick)
             .as_secs_f32()
@@ -165,9 +173,18 @@ impl Shell {
             spring.step(dt, DOCK_SPRING_STIFFNESS, DOCK_SPRING_DAMPING);
         }
 
-        if self.apps.launching.is_empty()
-            || self.apps.windows_polling
-            || now.duration_since(self.apps.last_launch_poll).as_millis() < 100
+        if self.apps.launching.is_empty() {
+            return Task::none();
+        }
+        if self.apps.compositor_live {
+            // O stream de eventos cobre a abertura/fechamento; aqui só
+            // expiramos lançamentos que nunca criaram janela (o pulo não pode
+            // prender o driver de frames para sempre).
+            self.reconcile_launches(true);
+            return Task::none();
+        }
+        if self.apps.windows_polling
+            || now.duration_since(self.apps.last_launch_poll).as_millis() < 250
         {
             return Task::none();
         }
@@ -246,12 +263,47 @@ impl Shell {
             .as_deref()
             .map(|id| self.apps.name_for(id));
 
+        let old_items = std::mem::take(&mut self.dock.items);
+        let old_anims = std::mem::take(&mut self.dock.hover_anims);
         self.dock.items = self.apps.dock_items(&self.config);
 
-        // Uma mola por item + o launcher no fim.
-        self.dock
-            .hover_anims
-            .resize_with(self.dock.items.len() + 1, || SpringValue::new(0.0));
+        // Uma mola por item + o launcher no fim. Preserva a mola de cada app
+        // pelo id: um app abrindo/fechando não reinicia o hover dos demais.
+        let launcher_spring = old_anims
+            .get(old_items.len())
+            .copied()
+            .unwrap_or_else(|| SpringValue::new(0.0));
+        let mut hover_anims: SmallVec<[SpringValue; 16]> =
+            SmallVec::with_capacity(self.dock.items.len() + 1);
+        for item in &self.dock.items {
+            let spring = old_items
+                .iter()
+                .position(|old| old.id == item.id)
+                .and_then(|index| old_anims.get(index).copied())
+                .unwrap_or_else(|| SpringValue::new(0.0));
+            hover_anims.push(spring);
+        }
+        hover_anims.push(launcher_spring);
+        self.dock.hover_anims = hover_anims;
+
+        // Reaplica os alvos de hover nos índices atuais (a lista pode ter
+        // mudado); se o slot antigo não existe mais, limpa o hover.
+        match self.dock.hover_slot {
+            Some(hovered) if hovered < self.dock.hover_anims.len() => {
+                for (slot, spring) in self.dock.hover_anims.iter_mut().enumerate() {
+                    let target = if slot == hovered {
+                        1.0
+                    } else if slot.abs_diff(hovered) == 1 {
+                        0.32
+                    } else {
+                        0.0
+                    };
+                    spring.set_target(target);
+                }
+            }
+            Some(_) => self.dock.hover_slot = None,
+            None => {}
+        }
 
         self.rebuild_launcher_results();
 
@@ -330,13 +382,17 @@ impl Shell {
                 }
             }
             Message::DockHover(index) => {
-                for (slot, spring) in self.dock.hover_anims.iter_mut().enumerate() {
-                    let target = match index {
-                        Some(hovered) if slot == hovered => 1.0,
-                        Some(hovered) if slot.abs_diff(hovered) == 1 => 0.32,
-                        _ => 0.0,
-                    };
-                    spring.set_target(target);
+                if self.dock.hover_slot != index {
+                    self.dock.hover_slot = index;
+                    for (slot, spring) in self.dock.hover_anims.iter_mut().enumerate() {
+                        let target = match index {
+                            Some(hovered) if slot == hovered => 1.0,
+                            Some(hovered) if slot.abs_diff(hovered) == 1 => 0.32,
+                            _ => 0.0,
+                        };
+                        spring.set_target(target);
+                    }
+                    self.dock.last_anim_tick = Instant::now();
                 }
 
                 // Ao entrar num slot, usa o índice dele como alvo provisório
@@ -360,7 +416,6 @@ impl Shell {
                         drag.moved = true;
                     }
                 }
-                self.dock.last_anim_tick = Instant::now();
             }
             Message::DockDrop(index) => {
                 let count = self.dock.items.len();
@@ -420,7 +475,6 @@ impl Shell {
             Message::DragEnd => {
                 return self.finish_drag();
             }
-            Message::DockTick => return self.tick_dock_animation(),
             _ => {}
         }
         Task::none()

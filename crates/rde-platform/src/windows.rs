@@ -76,7 +76,7 @@ struct Payload {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawWindow {
+pub(crate) struct RawWindow {
     #[serde(default)]
     id: String,
     #[serde(default)]
@@ -160,30 +160,28 @@ pub fn list() -> Option<Vec<WindowInfo>> {
     }
 }
 
+pub(crate) fn from_raw(window: RawWindow) -> Option<WindowInfo> {
+    if window.id.is_empty() {
+        return None;
+    }
+    let mut info =
+        WindowInfo::new(window.id, window.app_id, window.title).with_focus(window.focused);
+    info.x = window.x;
+    info.y = window.y;
+    info.width = window.width;
+    info.height = window.height;
+    info.minimized = window.minimized;
+    info.maximized = window.maximized;
+    info.fullscreen = window.fullscreen;
+    info.workspace = window.workspace;
+    info.all_workspaces = window.all_workspaces;
+    info.output = window.output;
+    Some(info)
+}
+
 fn parse(bytes: &[u8]) -> Option<Vec<WindowInfo>> {
     let payload: Payload = serde_json::from_slice(bytes).ok()?;
-    Some(
-        payload
-            .windows
-            .into_iter()
-            .filter(|window| !window.id.is_empty())
-            .map(|window| {
-                let mut info = WindowInfo::new(window.id, window.app_id, window.title)
-                    .with_focus(window.focused);
-                info.x = window.x;
-                info.y = window.y;
-                info.width = window.width;
-                info.height = window.height;
-                info.minimized = window.minimized;
-                info.maximized = window.maximized;
-                info.fullscreen = window.fullscreen;
-                info.workspace = window.workspace;
-                info.all_workspaces = window.all_workspaces;
-                info.output = window.output;
-                info
-            })
-            .collect(),
-    )
+    Some(payload.windows.into_iter().filter_map(from_raw).collect())
 }
 
 /// Executa um request do `pila` com um argumento (id/ação), sem bloquear a UI

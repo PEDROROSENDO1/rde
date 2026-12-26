@@ -179,7 +179,7 @@ pub fn view<'a>(
             .width(Length::Fill)
             .height(Length::Fill)
             .padding(Padding {
-                top: metrics.top_pad + (1.0 - appear) * 18.0,
+                top: metrics.top_pad + (1.0 - appear) * 12.0,
                 right: 32.0,
                 bottom: metrics.bottom_pad,
                 left: 32.0,

@@ -51,6 +51,35 @@ pub fn apps_watch() -> iced::Subscription<Message> {
     iced::Subscription::run(watch_apps)
 }
 
+/// Estado do compositor via `pila msg --json subscribe`. Emite
+/// `CompositorEvent(Some(estado))` nas mudanças e `CompositorEvent(None)` se o
+/// stream terminar/sumir (o shell volta ao fallback lento).
+pub fn compositor_watch() -> iced::Subscription<Message> {
+    iced::Subscription::run(watch_compositor)
+}
+
+/// Mudanças de `recording.state`/`recording.stop` para o indicador de gravação.
+pub fn recording_watch() -> iced::Subscription<Message> {
+    iced::Subscription::run(watch_recording)
+}
+
+/// Mudanças no arquivo de progresso da atualização do sistema.
+pub fn update_watch() -> iced::Subscription<Message> {
+    iced::Subscription::run(watch_update)
+}
+
+fn watch_compositor() -> impl Stream<Item = Message> {
+    rde_platform::session::subscribe().map(Message::CompositorEvent)
+}
+
+fn watch_recording() -> impl Stream<Item = Message> {
+    rde_platform::watch::recording_watch().map(|()| Message::CaptureStatusTick)
+}
+
+fn watch_update() -> impl Stream<Item = Message> {
+    rde_platform::watch::update_watch().map(|()| Message::UpdateStateFileChanged)
+}
+
 fn watch_config() -> impl Stream<Item = Message> {
     rde_platform::watch::config_watch().map(|()| Message::ConfigChanged)
 }

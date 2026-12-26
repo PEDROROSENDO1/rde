@@ -47,7 +47,7 @@ struct Payload {
 }
 
 #[derive(Debug, Deserialize)]
-struct RawOutput {
+pub(crate) struct RawOutput {
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -72,6 +72,25 @@ struct RawOutput {
     focused: bool,
 }
 
+pub(crate) fn from_raw(output: RawOutput) -> Option<Output> {
+    if output.width <= 0 || output.height <= 0 {
+        return None;
+    }
+    Some(Output {
+        name: output.name,
+        make: output.make,
+        model: output.model,
+        x: output.x,
+        y: output.y,
+        width: output.width,
+        height: output.height,
+        refresh: output.refresh,
+        scale: output.scale.unwrap_or(1.0),
+        transform: output.transform.unwrap_or_else(|| "normal".to_string()),
+        focused: output.focused,
+    })
+}
+
 /// Lista os monitores conhecidos pelo compositor.
 pub fn list() -> Option<Vec<Output>> {
     let output = Command::new("pila")
@@ -85,26 +104,7 @@ pub fn list() -> Option<Vec<Output>> {
     }
 
     let payload: Payload = serde_json::from_slice(&output.stdout).ok()?;
-    Some(
-        payload
-            .outputs
-            .into_iter()
-            .filter(|output| output.width > 0 && output.height > 0)
-            .map(|output| Output {
-                name: output.name,
-                make: output.make,
-                model: output.model,
-                x: output.x,
-                y: output.y,
-                width: output.width,
-                height: output.height,
-                refresh: output.refresh,
-                scale: output.scale.unwrap_or(1.0),
-                transform: output.transform.unwrap_or_else(|| "normal".to_string()),
-                focused: output.focused,
-            })
-            .collect(),
-    )
+    Some(payload.outputs.into_iter().filter_map(from_raw).collect())
 }
 
 #[cfg(test)]

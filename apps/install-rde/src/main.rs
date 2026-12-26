@@ -25,6 +25,7 @@ use std::process::Command;
 
 /// Binário obrigatório do shell.
 const SHELL_BIN: &str = "rde";
+const SHELL_IMPL_BIN: &str = "rde-shell";
 /// Aplicativos opcionais. O instalador instala apenas os que existirem.
 const OPTIONAL_BINS: &[&str] = &[
     "rde-settings",
@@ -197,6 +198,10 @@ struct Cli {
     #[arg(long)]
     check_deps: bool,
 
+    /// Não tenta instalar dependências ausentes do Arch Linux.
+    #[arg(long)]
+    skip_deps: bool,
+
     /// Instala as dependências oficiais do Arch Linux via pacman (`--needed`) e sai.
     #[arg(long, visible_alias = "install-packages", conflicts_with_all = ["check_deps", "uninstall", "reinstall"])]
     install_deps: bool,
@@ -342,7 +347,9 @@ fn run() -> Result<()> {
 
     let repo = resolve_repo(cli.source.as_deref())?;
     ensure_system_permission(&paths, cli.dry_run)?;
-    maybe_install_missing_dependencies(&cli)?;
+    if !cli.skip_deps {
+        maybe_install_missing_dependencies(&cli)?;
+    }
 
     if cli.reinstall {
         rebuild_workspace(&repo, cli.dry_run)?;
@@ -594,7 +601,15 @@ fn build_plan(
             shell.display()
         );
     }
-    add_binary(&mut actions, &shell, &paths.bin, SHELL_BIN);
+    add_binary(&mut actions, &shell, &paths.bin, SHELL_IMPL_BIN);
+    actions.push(Action {
+        src: shell,
+        dest: paths.bin.join(SHELL_BIN),
+        mode: 0o755,
+        kind: "launcher do shell",
+        contents: Some(shell_wrapper_script(&paths.bin.join(SHELL_IMPL_BIN))),
+        owner: None,
+    });
 
     for name in OPTIONAL_BINS {
         let src = bin_dir.join(name);
@@ -817,6 +832,13 @@ fn pila_launcher_command(rde_bin: &Path) -> String {
     format!(
         "{} toggle-launcher",
         posix_quote(&rde_bin.to_string_lossy())
+    )
+}
+
+fn shell_wrapper_script(impl_bin: &Path) -> String {
+    let quoted = posix_quote(&impl_bin.to_string_lossy());
+    format!(
+        "#!/bin/sh\nif [ \"$#\" -eq 0 ]; then\n    exec {quoted} --layershell\nfi\nexec {quoted} \"$@\"\n"
     )
 }
 
@@ -1338,6 +1360,7 @@ fn uninstall(cli: &Cli, paths: &InstallPaths) -> Result<()> {
 
     let mut files = Vec::new();
     files.push(paths.bin.join(SHELL_BIN));
+    files.push(paths.bin.join(SHELL_IMPL_BIN));
     for name in OPTIONAL_BINS {
         files.push(paths.bin.join(name));
     }
@@ -2133,6 +2156,7 @@ mod tests {
         let actions = build_plan(repo.path(), bin_dir.path(), &paths, false, false).unwrap();
         let dests: Vec<PathBuf> = actions.iter().map(|action| action.dest.clone()).collect();
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde")));
+        assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-shell")));
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-settings")));
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-files")));
         assert!(dests.contains(&PathBuf::from("/opt/rde/bin/rde-polkit-agent")));
@@ -2155,6 +2179,10 @@ mod tests {
                 .and_then(|action| action.contents.as_deref())
                 .unwrap()
         };
+        assert!(
+            action_content("/opt/rde/bin/rde")
+                .contains("exec /opt/rde/bin/rde-shell --layershell")
+        );
         assert!(
             action_content("/opt/rde/share/wayland-sessions/rde.desktop")
                 .contains("Exec=\"/opt/rde/bin/rde-session\"")

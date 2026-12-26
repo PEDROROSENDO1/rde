@@ -32,6 +32,7 @@ pub mod session;
 pub mod status;
 pub mod storage;
 pub mod thumbnail;
+pub mod update;
 pub mod users;
 pub mod vdisk;
 pub mod wallpaper;

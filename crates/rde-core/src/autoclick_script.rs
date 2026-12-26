@@ -46,6 +46,156 @@ repeat 3 {
 }
 ";
 
+/// Tecla suportada pelo comando `key` nos scripts do AutoClick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoClickKey {
+    A, B, C, D, E, F, G, H, I, J, K, L, M,
+    N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Num0, Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Enter,
+    Space,
+    Tab,
+    Backspace,
+    Delete,
+    Insert,
+    Escape,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    Ctrl,
+    Shift,
+    Alt,
+    Super,
+    Minus,
+    Equal,
+    Comma,
+    Dot,
+    Slash,
+    Backslash,
+    Semicolon,
+}
+
+impl AutoClickKey {
+    pub const ALL: [Self; 74] = [
+        Self::A, Self::B, Self::C, Self::D, Self::E, Self::F, Self::G, Self::H, Self::I,
+        Self::J, Self::K, Self::L, Self::M, Self::N, Self::O, Self::P, Self::Q, Self::R,
+        Self::S, Self::T, Self::U, Self::V, Self::W, Self::X, Self::Y, Self::Z,
+        Self::Num0, Self::Num1, Self::Num2, Self::Num3, Self::Num4,
+        Self::Num5, Self::Num6, Self::Num7, Self::Num8, Self::Num9,
+        Self::F1, Self::F2, Self::F3, Self::F4, Self::F5, Self::F6,
+        Self::F7, Self::F8, Self::F9, Self::F10, Self::F11, Self::F12,
+        Self::Enter, Self::Space, Self::Tab, Self::Backspace, Self::Delete, Self::Insert,
+        Self::Escape, Self::Home, Self::End, Self::PageUp, Self::PageDown,
+        Self::Up, Self::Down, Self::Left, Self::Right,
+        Self::Ctrl, Self::Shift, Self::Alt, Self::Super,
+        Self::Minus, Self::Equal, Self::Comma, Self::Dot, Self::Slash, Self::Backslash,
+        Self::Semicolon,
+    ];
+
+    pub fn is_modifier(self) -> bool {
+        matches!(self, Self::Ctrl | Self::Shift | Self::Alt | Self::Super)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::A => "A", Self::B => "B", Self::C => "C", Self::D => "D",
+            Self::E => "E", Self::F => "F", Self::G => "G", Self::H => "H",
+            Self::I => "I", Self::J => "J", Self::K => "K", Self::L => "L",
+            Self::M => "M", Self::N => "N", Self::O => "O", Self::P => "P",
+            Self::Q => "Q", Self::R => "R", Self::S => "S", Self::T => "T",
+            Self::U => "U", Self::V => "V", Self::W => "W", Self::X => "X",
+            Self::Y => "Y", Self::Z => "Z",
+            Self::Num0 => "0", Self::Num1 => "1", Self::Num2 => "2", Self::Num3 => "3",
+            Self::Num4 => "4", Self::Num5 => "5", Self::Num6 => "6", Self::Num7 => "7",
+            Self::Num8 => "8", Self::Num9 => "9",
+            Self::F1 => "F1", Self::F2 => "F2", Self::F3 => "F3", Self::F4 => "F4",
+            Self::F5 => "F5", Self::F6 => "F6", Self::F7 => "F7", Self::F8 => "F8",
+            Self::F9 => "F9", Self::F10 => "F10", Self::F11 => "F11", Self::F12 => "F12",
+            Self::Enter => "Enter",
+            Self::Space => "Espaço",
+            Self::Tab => "Tab",
+            Self::Backspace => "Backspace",
+            Self::Delete => "Delete",
+            Self::Insert => "Insert",
+            Self::Escape => "Esc",
+            Self::Home => "Home",
+            Self::End => "End",
+            Self::PageUp => "PageUp",
+            Self::PageDown => "PageDown",
+            Self::Up => "Cima",
+            Self::Down => "Baixo",
+            Self::Left => "Esquerda",
+            Self::Right => "Direita",
+            Self::Ctrl => "Ctrl",
+            Self::Shift => "Shift",
+            Self::Alt => "Alt",
+            Self::Super => "Super",
+            Self::Minus => "-",
+            Self::Equal => "=",
+            Self::Comma => ",",
+            Self::Dot => ".",
+            Self::Slash => "/",
+            Self::Backslash => "\\",
+            Self::Semicolon => ";",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        match token.to_ascii_lowercase().as_str() {
+            "a" => Some(Self::A), "b" => Some(Self::B), "c" => Some(Self::C),
+            "d" => Some(Self::D), "e" => Some(Self::E), "f" => Some(Self::F),
+            "g" => Some(Self::G), "h" => Some(Self::H), "i" => Some(Self::I),
+            "j" => Some(Self::J), "k" => Some(Self::K), "l" => Some(Self::L),
+            "m" => Some(Self::M), "n" => Some(Self::N), "o" => Some(Self::O),
+            "p" => Some(Self::P), "q" => Some(Self::Q), "r" => Some(Self::R),
+            "s" => Some(Self::S), "t" => Some(Self::T), "u" => Some(Self::U),
+            "v" => Some(Self::V), "w" => Some(Self::W), "x" => Some(Self::X),
+            "y" => Some(Self::Y), "z" => Some(Self::Z),
+            "0" => Some(Self::Num0), "1" => Some(Self::Num1), "2" => Some(Self::Num2),
+            "3" => Some(Self::Num3), "4" => Some(Self::Num4), "5" => Some(Self::Num5),
+            "6" => Some(Self::Num6), "7" => Some(Self::Num7), "8" => Some(Self::Num8),
+            "9" => Some(Self::Num9),
+            "f1" => Some(Self::F1), "f2" => Some(Self::F2), "f3" => Some(Self::F3),
+            "f4" => Some(Self::F4), "f5" => Some(Self::F5), "f6" => Some(Self::F6),
+            "f7" => Some(Self::F7), "f8" => Some(Self::F8), "f9" => Some(Self::F9),
+            "f10" => Some(Self::F10), "f11" => Some(Self::F11), "f12" => Some(Self::F12),
+            "enter" | "return" | "ret" => Some(Self::Enter),
+            "space" | "espaco" | "espaço" => Some(Self::Space),
+            "tab" => Some(Self::Tab),
+            "backspace" | "bs" => Some(Self::Backspace),
+            "delete" | "del" => Some(Self::Delete),
+            "insert" | "ins" => Some(Self::Insert),
+            "esc" | "escape" => Some(Self::Escape),
+            "home" => Some(Self::Home),
+            "end" | "fim" => Some(Self::End),
+            "pageup" | "page_up" | "pgup" => Some(Self::PageUp),
+            "pagedown" | "page_down" | "pgdn" => Some(Self::PageDown),
+            "up" | "cima" => Some(Self::Up),
+            "down" | "baixo" => Some(Self::Down),
+            "left" | "esquerda" => Some(Self::Left),
+            "right" | "direita" => Some(Self::Right),
+            "ctrl" | "control" | "lctrl" => Some(Self::Ctrl),
+            "shift" | "lshift" => Some(Self::Shift),
+            "alt" | "lalt" => Some(Self::Alt),
+            "super" | "meta" | "win" => Some(Self::Super),
+            "-" | "minus" => Some(Self::Minus),
+            "=" | "equal" => Some(Self::Equal),
+            "," | "comma" => Some(Self::Comma),
+            "." | "dot" | "period" => Some(Self::Dot),
+            "/" | "slash" => Some(Self::Slash),
+            "\\" | "backslash" => Some(Self::Backslash),
+            ";" | "semicolon" => Some(Self::Semicolon),
+            _ => None,
+        }
+    }
+}
+
 /// Uma instrução do script.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptStep {
@@ -54,6 +204,12 @@ pub enum ScriptStep {
     /// Clica com o botão informado (ou o botão padrão do painel) `count` vezes.
     Click {
         button: Option<AutoClickButton>,
+        count: u8,
+    },
+    /// Pressiona uma tecla (ou combinação como `ctrl+c`) `count` vezes.
+    Key {
+        modifiers: Vec<AutoClickKey>,
+        key: AutoClickKey,
         count: u8,
     },
     /// Aguarda a quantidade de milissegundos indicada.
@@ -74,6 +230,7 @@ pub struct ScriptSummary {
     /// Comandos folha depois de expandir os blocos `repeat`.
     pub commands: u64,
     pub clicks: u64,
+    pub keys: u64,
     pub moves: u64,
     pub wait_ms: u64,
 }
@@ -83,6 +240,7 @@ impl ScriptSummary {
     pub fn estimated_duration_ms(&self) -> u64 {
         self.wait_ms
             .saturating_add(self.clicks.saturating_mul(35))
+            .saturating_add(self.keys.saturating_mul(35))
             .saturating_add(self.moves.saturating_mul(20))
     }
 }
@@ -106,6 +264,12 @@ fn summarize_steps(steps: &[ScriptStep], multiplier: u64, summary: &mut ScriptSu
                 summary.commands = summary.commands.saturating_add(multiplier);
                 summary.clicks = summary
                     .clicks
+                    .saturating_add(multiplier.saturating_mul(u64::from(*count)));
+            }
+            ScriptStep::Key { count, .. } => {
+                summary.commands = summary.commands.saturating_add(multiplier);
+                summary.keys = summary
+                    .keys
                     .saturating_add(multiplier.saturating_mul(u64::from(*count)));
             }
             ScriptStep::Wait { ms } => {
@@ -352,7 +516,10 @@ fn expanded_commands(steps: &[ScriptStep]) -> u64 {
 
 fn step_commands(step: &ScriptStep) -> u64 {
     match step {
-        ScriptStep::Move { .. } | ScriptStep::Click { .. } | ScriptStep::Wait { .. } => 1,
+        ScriptStep::Move { .. }
+        | ScriptStep::Click { .. }
+        | ScriptStep::Key { .. }
+        | ScriptStep::Wait { .. } => 1,
         ScriptStep::Repeat { count, body } => {
             expanded_commands(body).saturating_mul(u64::from(*count))
         }
@@ -397,6 +564,7 @@ fn parse_step(line: &SourceLine) -> Result<ScriptStep, ScriptError> {
     match command.as_str() {
         "move" | "mover" | "mova" => parse_move(line, args),
         "click" | "clicar" | "clique" => parse_click(line, args),
+        "key" | "tecla" | "press" | "pressionar" => parse_key(line, args),
         "wait" | "esperar" | "espere" | "sleep" | "aguardar" => parse_wait(line, args),
         "repeat" | "repetir" | "repita" => Err(ScriptError::new(
             line.number,
@@ -404,7 +572,7 @@ fn parse_step(line: &SourceLine) -> Result<ScriptStep, ScriptError> {
         )),
         _ => Err(ScriptError::new(
             line.number,
-            format!("Comando desconhecido '{command}'. Use move, click, wait ou repeat."),
+            format!("Comando desconhecido '{command}'. Use move, click, key, wait ou repeat."),
         )),
     }
 }
@@ -488,6 +656,76 @@ fn parse_click(line: &SourceLine, args: &[&str]) -> Result<ScriptStep, ScriptErr
     Ok(ScriptStep::Click {
         button,
         count: count.unwrap_or(1),
+    })
+}
+
+fn parse_key(line: &SourceLine, args: &[&str]) -> Result<ScriptStep, ScriptError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(ScriptError::new(
+            line.number,
+            "Use 'key <tecla>' ou 'key ctrl+c [vezes]', por exemplo: key enter.",
+        ));
+    }
+    let combo_parts: Vec<&str> = args[0].split('+').collect();
+    if combo_parts.iter().any(|part| part.is_empty()) {
+        return Err(ScriptError::new(
+            line.number,
+            format!("Combinação de tecla inválida: '{}'.", args[0]),
+        ));
+    }
+
+    let mut modifiers = Vec::new();
+    for part in &combo_parts[..combo_parts.len() - 1] {
+        let Some(key) = AutoClickKey::parse(part) else {
+            return Err(ScriptError::new(
+                line.number,
+                format!("Tecla desconhecida: '{part}'."),
+            ));
+        };
+        if !key.is_modifier() {
+            return Err(ScriptError::new(
+                line.number,
+                format!("'{part}' não é um modificador válido (use ctrl, shift, alt ou super)."),
+            ));
+        }
+        if !modifiers.contains(&key) {
+            modifiers.push(key);
+        }
+    }
+
+    let last = combo_parts[combo_parts.len() - 1];
+    let Some(key) = AutoClickKey::parse(last) else {
+        return Err(ScriptError::new(
+            line.number,
+            format!("Tecla desconhecida: '{last}'."),
+        ));
+    };
+
+    let count = if let Some(count_tok) = args.get(1) {
+        let value = count_tok.parse::<u32>().map_err(|_| {
+            ScriptError::new(
+                line.number,
+                format!("Quantidade inválida em key: '{count_tok}'. Use um inteiro entre 1 e {SCRIPT_MAX_CLICKS_PER_COMMAND}."),
+            )
+        })?;
+        if !(1..=u32::from(SCRIPT_MAX_CLICKS_PER_COMMAND)).contains(&value) {
+            return Err(ScriptError::new(
+                line.number,
+                format!(
+                    "A quantidade de pressionamentos deve ficar entre 1 e {}.",
+                    SCRIPT_MAX_CLICKS_PER_COMMAND
+                ),
+            ));
+        }
+        value as u8
+    } else {
+        1
+    };
+
+    Ok(ScriptStep::Key {
+        modifiers,
+        key,
+        count,
     })
 }
 
@@ -745,5 +983,53 @@ mod tests {
         let source = "click left\n".repeat(SCRIPT_MAX_CHARS / 10);
         let err = parse_script(&source).unwrap_err();
         assert!(err.message.contains("muito longo"));
+    }
+
+    #[test]
+    fn parses_key_commands_combos_and_aliases() {
+        let script = parse_script(
+            "wait 7200s\nkey enter\ntecla espaco 2\nkey ctrl+shift+s\nkey f5\n",
+        )
+        .unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                ScriptStep::Wait { ms: 7_200_000 },
+                ScriptStep::Key {
+                    modifiers: vec![],
+                    key: AutoClickKey::Enter,
+                    count: 1,
+                },
+                ScriptStep::Key {
+                    modifiers: vec![],
+                    key: AutoClickKey::Space,
+                    count: 2,
+                },
+                ScriptStep::Key {
+                    modifiers: vec![AutoClickKey::Ctrl, AutoClickKey::Shift],
+                    key: AutoClickKey::S,
+                    count: 1,
+                },
+                ScriptStep::Key {
+                    modifiers: vec![],
+                    key: AutoClickKey::F5,
+                    count: 1,
+                },
+            ]
+        );
+        let summary = script.summary();
+        assert_eq!(summary.commands, 5);
+        assert_eq!(summary.keys, 5);
+        assert_eq!(summary.clicks, 0);
+        assert_eq!(summary.wait_ms, 7_200_000);
+    }
+
+    #[test]
+    fn rejects_invalid_key_commands() {
+        assert!(parse_script("key").is_err());
+        assert!(parse_script("key nonexistent").is_err());
+        assert!(parse_script("key enter+a").is_err());
+        assert!(parse_script("key ctrl+").is_err());
+        assert!(parse_script("key enter 99").is_err());
     }
 }
