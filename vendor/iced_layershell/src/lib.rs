@@ -3,6 +3,7 @@ pub mod actions;
 pub mod build_pattern;
 mod clipboard;
 mod conversion;
+pub mod damage;
 mod error;
 mod event;
 mod multi_window;

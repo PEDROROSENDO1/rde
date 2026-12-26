@@ -717,22 +717,27 @@ where
             LayerShellCustomAction::AnchorChange(anchor) => {
                 ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
                 layer_shell_window.set_anchor(anchor);
+                ev.request_refresh(layer_shell_window.id(), RefreshRequest::NextFrame);
             }
             LayerShellCustomAction::AnchorSizeChange(anchor, size) => {
                 ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
                 layer_shell_window.set_anchor_with_size(anchor, size);
+                ev.request_refresh(layer_shell_window.id(), RefreshRequest::NextFrame);
             }
             LayerShellCustomAction::LayerChange(layer) => {
                 ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
                 layer_shell_window.set_layer(layer);
+                ev.request_refresh(layer_shell_window.id(), RefreshRequest::NextFrame);
             }
             LayerShellCustomAction::MarginChange(margin) => {
                 ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
                 layer_shell_window.set_margin(margin);
+                ev.request_refresh(layer_shell_window.id(), RefreshRequest::NextFrame);
             }
             LayerShellCustomAction::SizeChange((width, height)) => {
                 ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
                 layer_shell_window.set_size((width, height));
+                ev.request_refresh(layer_shell_window.id(), RefreshRequest::NextFrame);
             }
             LayerShellCustomAction::ExclusiveZoneChange(zone_size) => {
                 ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
@@ -883,8 +888,8 @@ where
         }
 
         let mut rebuilds = Vec::new();
+        let mut rebuild_ids = Vec::new();
         for (iced_id, window) in self.window_manager.iter_mut() {
-            let interact_span = iced_debug::interact(iced_id);
             let mut window_events = vec![];
 
             self.iced_events.retain(|(window_id, event)| {
@@ -896,10 +901,13 @@ where
                 }
             });
 
-            if window_events.is_empty() && self.messages.is_empty() {
+            // Sem eventos para esta janela não há interação a processar; as
+            // mensagens da aplicação são tratadas uma vez abaixo.
+            if window_events.is_empty() {
                 continue;
             }
 
+            let interact_span = iced_debug::interact(iced_id);
             let (ui_state, statuses) = self
                 .user_interfaces
                 .ui_mut(&iced_id)
@@ -917,6 +925,7 @@ where
             #[cfg(not(feature = "unconditional-rendering"))]
             let unconditional_rendering = false;
             if Self::handle_ui_state(ev, window, ui_state, unconditional_rendering, false) {
+                rebuild_ids.push(iced_id);
                 rebuilds.push((iced_id, window));
             }
 
@@ -932,36 +941,94 @@ where
         }
 
         if !self.messages.is_empty() {
-            ev.request_refresh_all(RefreshRequest::NextFrame);
+            // Separa ações do layer-shell (input region, teclado, geometria)
+            // das mensagens da aplicação. Se só havia ações, nada do estado da
+            // aplicação mudou: não reconstrói nem redesenha nenhuma view.
+            let pending = std::mem::take(&mut self.messages);
+            let mut app_messages = Vec::new();
+            for message in pending {
+                match message.try_into() {
+                    Ok(action) => {
+                        let LayerShellCustomActionWithId(id, action) = action;
+                        self.waiting_layer_shell_actions.push((id, action));
+                    }
+                    Err(message) => app_messages.push(message),
+                }
+            }
+            if app_messages.is_empty() {
+                // Sem mensagens da aplicação: só ações do layer-shell. Nada
+                // do estado da aplicação mudou; reconstrói apenas as UIs que
+                // ficaram outdated por interação direta.
+                for (iced_id, window) in rebuilds {
+                    if let Some(cache) = self.user_interfaces.remove(&iced_id) {
+                        self.user_interfaces.build(
+                            iced_id,
+                            cache,
+                            &mut window.renderer,
+                            window.state.viewport().logical_size(),
+                        );
+                        ev.request_refresh(window.id, RefreshRequest::NextFrame);
+                    }
+                }
+                return;
+            }
+            self.messages = app_messages;
+
             let (caches, application) = self.user_interfaces.extract_all();
 
             // Update application
-            update(
+            let applied = update(
                 application,
                 &mut self.runtime,
                 &mut self.messages,
                 &mut self.waiting_layer_shell_actions,
             );
 
-            for (_, window) in self.window_manager.iter_mut() {
-                window.state.synchronize(application);
-            }
-            iced_debug::theme_changed(|| {
-                self.window_manager
-                    .first()
-                    .and_then(|window| theme::Base::palette(window.state.theme()))
-            });
+            if !applied {
+                // Só havia ações do layer-shell: nenhuma view mudou, então
+                // restaura as UIs sem reconstruir nem redesenhar.
+                for (iced_id, cache) in caches {
+                    let Some(window) = self.window_manager.get_mut(iced_id) else {
+                        continue;
+                    };
+                    self.user_interfaces.build(
+                        iced_id,
+                        cache,
+                        &mut window.renderer,
+                        window.state.viewport().logical_size(),
+                    );
+                }
+            } else {
+                for (_, window) in self.window_manager.iter_mut() {
+                    window.state.synchronize(application);
+                }
+                iced_debug::theme_changed(|| {
+                    self.window_manager
+                        .first()
+                        .and_then(|window| theme::Base::palette(window.state.theme()))
+                });
 
-            for (iced_id, cache) in caches {
-                let Some(window) = self.window_manager.get_mut(iced_id) else {
-                    continue;
-                };
-                self.user_interfaces.build(
-                    iced_id,
-                    cache,
-                    &mut window.renderer,
-                    window.state.viewport().logical_size(),
-                );
+                let damage = crate::damage::take();
+                for (iced_id, cache) in caches {
+                    let Some(window) = self.window_manager.get_mut(iced_id) else {
+                        continue;
+                    };
+                    let needs_refresh = match &damage {
+                        crate::damage::Damage::All => true,
+                        crate::damage::Damage::Only(ids) => {
+                            ids.contains(&iced_id) || rebuild_ids.contains(&iced_id)
+                        }
+                    };
+                    self.user_interfaces.build(
+                        iced_id,
+                        cache,
+                        &mut window.renderer,
+                        window.state.viewport().logical_size(),
+                    );
+                    if needs_refresh {
+                        ev.request_refresh(window.id, RefreshRequest::NextFrame);
+                    }
+                }
             }
         } else {
             for (iced_id, window) in rebuilds {
@@ -972,6 +1039,7 @@ where
                         &mut window.renderer,
                         window.state.viewport().logical_size(),
                     );
+                    ev.request_refresh(window.id, RefreshRequest::NextFrame);
                 }
             }
         }
@@ -1059,10 +1127,12 @@ pub(crate) fn update<P: IcedProgram, E: Executor>(
     runtime: &mut MultiRuntime<E, P::Message>,
     messages: &mut Vec<P::Message>,
     waiting_layer_shell_actions: &mut Vec<(Option<iced_core::window::Id>, LayerShellCustomAction)>,
-) where
+) -> bool
+where
     P::Theme: DefaultStyle,
     P::Message: 'static + TryInto<LayerShellCustomActionWithId, Error = P::Message>,
 {
+    let mut applied = false;
     for message in messages.drain(..) {
         // NOTE: avoid something like
         // match message {
@@ -1077,6 +1147,7 @@ pub(crate) fn update<P: IcedProgram, E: Executor>(
             }
             Err(message) => message,
         };
+        applied = true;
         let task = runtime.enter(|| application.update(message));
 
         if let Some(stream) = iced_runtime::task::into_stream(task) {
@@ -1089,6 +1160,7 @@ pub(crate) fn update<P: IcedProgram, E: Executor>(
 
     iced_debug::subscriptions_tracked(recipes.len());
     runtime.track(recipes);
+    applied
 }
 
 #[allow(clippy::too_many_arguments)]
