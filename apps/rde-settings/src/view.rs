@@ -3673,15 +3673,7 @@ fn about<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> 
     if let Some(info) = &app.update_available
         && !app.update_installing
     {
-        let summary = if info.summary.trim().is_empty() {
-            format!("Novo commit {} disponível.", info.latest_short())
-        } else {
-            format!(
-                "Novo commit {} disponível: {}",
-                info.latest_short(),
-                info.summary.trim()
-            )
-        };
+        let summary = info.summary_lines().join("\n");
         body = body.push(Space::new().height(8));
         body = body.push(subtle_card(
             theme,

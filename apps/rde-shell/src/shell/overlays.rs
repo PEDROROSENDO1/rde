@@ -259,7 +259,7 @@ impl Shell {
                     return Task::none();
                 }
                 if let Overlay::UpdatePrompt(info) = &self.overlays.surface {
-                    self.update.dismissed = Some(info.latest_commit.clone());
+                    self.update.dismissed = Some(info.dismiss_key());
                     self.update.available = None;
                 }
                 if matches!(self.overlays.surface, Overlay::Updating(_)) {

@@ -82,7 +82,7 @@ impl Shell {
         if self.update.installing && !self.update.shutdown_checking {
             return Task::none();
         }
-        self.update.dismissed = Some(info.latest_commit.clone());
+        self.update.dismissed = Some(info.dismiss_key());
         match update_platform::start_update_install(info, shutdown_after) {
             Ok(()) => {
                 self.update.installing = true;
@@ -178,9 +178,9 @@ impl Shell {
                 self.update.last_check = Some(Instant::now());
                 match result {
                     Ok(info) if info.available => {
+                        let dismiss_key = info.dismiss_key();
                         if self.update.installing
-                            || self.update.dismissed.as_deref()
-                                == Some(info.latest_commit.as_str())
+                            || self.update.dismissed.as_deref() == Some(dismiss_key.as_str())
                         {
                             return Task::none();
                         }
@@ -210,7 +210,7 @@ impl Shell {
                     return self.begin_install(info, false);
                 }
                 if let Some(info) = &info {
-                    self.update.dismissed = Some(info.latest_commit.clone());
+                    self.update.dismissed = Some(info.dismiss_key());
                 }
                 self.update.available = None;
                 if matches!(self.overlays.surface, Overlay::UpdatePrompt(_)) {

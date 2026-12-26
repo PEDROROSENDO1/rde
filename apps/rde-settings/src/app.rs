@@ -1910,10 +1910,14 @@ impl SettingsApp {
                     }
                     Ok(info) => {
                         self.update_available = None;
+                        let rpila = info
+                            .rpila_current_short()
+                            .map(|commit| format!(" e rpila ({commit})"))
+                            .unwrap_or_default();
                         self.update_status = Some((
                             true,
                             format!(
-                                "Você está usando a versão mais recente ({}).",
+                                "Você está usando as versões mais recentes (RocketDesktop {}{rpila}).",
                                 info.current_short()
                             ),
                         ));

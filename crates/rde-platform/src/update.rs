@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -29,6 +30,7 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CURRENT_COMMIT: &str = env!("RDE_BUILD_COMMIT");
 
 const DEFAULT_REPO: &str = "PEDROROSENDO1/rde";
+const DEFAULT_RPILA_REPO: &str = "PEDROROSENDO1/rpila";
 const PROGRESS_FILE: &str = "update-progress.json";
 const LOCK_FILE: &str = "update.lock";
 
@@ -38,7 +40,12 @@ const ESTIMATED_DOWNLOAD_SECS: u64 = 25;
 const ESTIMATED_BUILD_SECS: u64 = 360;
 const ESTIMATED_INSTALL_SECS: u64 = 15;
 
-/// Resultado de uma verificação de atualização.
+const RPILA_DOWNLOAD_SECS: u64 = 25;
+const RPILA_BUILD_SECS: u64 = 300;
+const RPILA_INSTALL_SECS: u64 = 8;
+
+/// Resultado de uma verificação de atualização, cobrindo o RocketDesktop
+/// (`rde`) e o compositor (`rpila`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateInfo {
     pub current_version: String,
@@ -47,7 +54,18 @@ pub struct UpdateInfo {
     pub summary: String,
     pub published_at: Option<String>,
     pub download_url: String,
+    /// `true` quando `rde` ou `rpila` tem atualização disponível.
     pub available: bool,
+    #[serde(default)]
+    pub rpila_current_commit: Option<String>,
+    #[serde(default)]
+    pub rpila_latest_commit: Option<String>,
+    #[serde(default)]
+    pub rpila_summary: String,
+    #[serde(default)]
+    pub rpila_download_url: Option<String>,
+    #[serde(default)]
+    pub rpila_available: bool,
 }
 
 impl UpdateInfo {
@@ -57,6 +75,71 @@ impl UpdateInfo {
 
     pub fn latest_short(&self) -> &str {
         short_commit(&self.latest_commit)
+    }
+
+    pub fn rde_available(&self) -> bool {
+        !is_same_commit(&self.current_commit, &self.latest_commit)
+    }
+
+    pub fn rpila_current_short(&self) -> Option<&str> {
+        self.rpila_current_commit
+            .as_deref()
+            .map(short_commit)
+            .filter(|value| !value.is_empty())
+    }
+
+    pub fn rpila_latest_short(&self) -> Option<&str> {
+        self.rpila_latest_commit
+            .as_deref()
+            .map(short_commit)
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Linhas descritivas dos componentes que têm atualização.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.rde_available() {
+            let detail = self.summary.trim();
+            if detail.is_empty() {
+                lines.push(format!(
+                    "RocketDesktop: novo commit {} disponível.",
+                    self.latest_short()
+                ));
+            } else {
+                lines.push(format!(
+                    "RocketDesktop: commit {} — {}",
+                    self.latest_short(),
+                    detail
+                ));
+            }
+        }
+        if self.rpila_available {
+            let latest = self.rpila_latest_short().unwrap_or("?");
+            let current = self.rpila_current_short().unwrap_or("?");
+            let detail = self.rpila_summary.trim();
+            if detail.is_empty() {
+                lines.push(format!(
+                    "rpila: novo commit {latest} disponível (instalado: {current})."
+                ));
+            } else {
+                lines.push(format!(
+                    "rpila: commit {latest} disponível (instalado: {current}) — {detail}"
+                ));
+            }
+        }
+        if lines.is_empty() {
+            lines.push("Nenhuma atualização pendente.".to_string());
+        }
+        lines
+    }
+
+    /// Chave para lembrar que o usuário adiou esta atualização na sessão.
+    pub fn dismiss_key(&self) -> String {
+        format!(
+            "{}:{}",
+            self.latest_commit,
+            self.rpila_latest_commit.as_deref().unwrap_or("")
+        )
     }
 }
 
@@ -204,6 +287,22 @@ fn total_estimate() -> u64 {
     ESTIMATED_DOWNLOAD_SECS + ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS
 }
 
+fn rpila_estimate() -> u64 {
+    RPILA_DOWNLOAD_SECS + RPILA_BUILD_SECS + RPILA_INSTALL_SECS
+}
+
+fn estimate_for(info: &UpdateInfo) -> u64 {
+    let rde = if info.rde_available() { total_estimate() } else { 0 };
+    let rpila = if info.rpila_available { rpila_estimate() } else { 0 };
+    (rde + rpila).max(1)
+}
+
+fn scaled_percent(base: u8, width: u8, local: u8) -> u8 {
+    (f32::from(base) + f32::from(width) * f32::from(local) / 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8
+}
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -221,11 +320,19 @@ pub fn current_label() -> String {
 }
 
 fn repo_slug() -> String {
-    std::env::var("RDE_UPDATE_REPO")
+    repo_slug_for("RDE_UPDATE_REPO", DEFAULT_REPO)
+}
+
+fn rpila_repo_slug() -> String {
+    repo_slug_for("RDE_RPILA_REPO", DEFAULT_RPILA_REPO)
+}
+
+fn repo_slug_for(var: &str, default: &str) -> String {
+    std::env::var(var)
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+        .unwrap_or_else(|| default.to_string())
 }
 
 /// Caminho do arquivo de progresso compartilhado.
@@ -294,20 +401,23 @@ fn parse_latest_commit(json: &str) -> Result<(String, String, Option<String>), S
     Ok((sha.to_string(), summary, published_at))
 }
 
-/// Consulta o repositório remoto e retorna se há uma atualização disponível.
-pub fn check_for_update() -> Result<UpdateInfo, String> {
-    if !cmd::has_tool("curl") && !Path::new("/usr/bin/curl").is_file() {
-        return Err("'curl' não está instalado; não é possível verificar atualizações.".to_string());
-    }
-    let curl = if cmd::has_tool("curl") {
-        "curl"
+fn curl_program() -> Result<&'static str, String> {
+    if cmd::has_tool("curl") {
+        Ok("curl")
+    } else if Path::new("/usr/bin/curl").is_file() {
+        Ok("/usr/bin/curl")
     } else {
-        "/usr/bin/curl"
-    };
+        Err("'curl' não está instalado; não é possível verificar atualizações.".to_string())
+    }
+}
 
-    let repo = repo_slug();
-    let url = std::env::var("RDE_UPDATE_API_URL")
-        .ok()
+fn fetch_latest_commit(
+    label: &str,
+    repo: &str,
+    api_override: Option<String>,
+) -> Result<(String, String, Option<String>), String> {
+    let curl = curl_program()?;
+    let url = api_override
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("https://api.github.com/repos/{repo}/commits?per_page=1"));
     let output = cmd::run(
@@ -329,13 +439,40 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
     )?;
     if !output.success {
         return Err(format!(
-            "não foi possível consultar o servidor de atualizações: {}",
+            "não foi possível consultar o servidor de atualizações do {label}: {}",
             output.message()
         ));
     }
-    let (latest_commit, summary, published_at) = parse_latest_commit(&output.stdout)?;
-    let available = !is_same_commit(CURRENT_COMMIT, &latest_commit);
+    parse_latest_commit(&output.stdout)
+}
+
+/// Consulta os repositórios remotos do `rde` e do `rpila` e retorna se há
+/// atualização disponível para um ou para os dois.
+pub fn check_for_update() -> Result<UpdateInfo, String> {
+    let repo = repo_slug();
+    let rde_api = std::env::var("RDE_UPDATE_API_URL").ok();
+    let (latest_commit, summary, published_at) =
+        fetch_latest_commit("RocketDesktop", &repo, rde_api)?;
+    let rde_changed = !is_same_commit(CURRENT_COMMIT, &latest_commit);
     let download_url = format!("https://github.com/{repo}/archive/{latest_commit}.tar.gz");
+
+    let rpila_repo = rpila_repo_slug();
+    let rpila_api = std::env::var("RDE_RPILA_API_URL").ok();
+    let (rpila_latest, rpila_summary, _) =
+        fetch_latest_commit("rpila", &rpila_repo, rpila_api)?;
+    let pila_path = installed_pila_path();
+    let rpila_current = pila_path
+        .as_deref()
+        .and_then(installed_pila_commit);
+    let rpila_available = match (&rpila_current, &pila_path) {
+        (Some(current), _) => !is_same_commit(current, &rpila_latest),
+        (None, Some(_)) => true,
+        (None, None) => false,
+    };
+    let rpila_download_url = format!(
+        "https://github.com/{rpila_repo}/archive/{rpila_latest}.tar.gz"
+    );
+    let available = rde_changed || rpila_available;
 
     Ok(UpdateInfo {
         current_version: CURRENT_VERSION.to_string(),
@@ -345,7 +482,51 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
         published_at,
         download_url,
         available,
+        rpila_current_commit: rpila_current,
+        rpila_latest_commit: Some(rpila_latest),
+        rpila_summary,
+        rpila_download_url: Some(rpila_download_url),
+        rpila_available,
     })
+}
+
+/// Caminho do binário `pila` instalado, procurado primeiro no `PATH`.
+fn installed_pila_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join("pila");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let candidate = current_bin_dir().join("pila");
+    candidate.is_file().then_some(candidate)
+}
+
+fn installed_pila_commit(path: &Path) -> Option<String> {
+    let program = path.to_string_lossy();
+    let output = cmd::run(&program, &["--version"], None, Duration::from_secs(3)).ok()?;
+    if !output.success {
+        return None;
+    }
+    parse_pila_version_commit(&output.stdout)
+}
+
+/// Extrai o commit de `pila 0.15.0 (v0.15.0-294-gcf69aef2)` ou
+/// `pila 0.15.0 (cf69aef2f885)`.
+fn parse_pila_version_commit(output: &str) -> Option<String> {
+    let line = output.lines().next()?.trim();
+    let inside = line.rsplit_once('(')?.1.split(')').next()?.trim();
+    let cleaned = inside.trim_end_matches("-dirty");
+    let token = if let Some(pos) = cleaned.rfind("-g") {
+        &cleaned[pos + 2..]
+    } else {
+        cleaned.rsplit('-').next().unwrap_or(cleaned)
+    };
+    let token = token.trim_start_matches('g');
+    (token.len() >= 7 && token.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .then(|| token.to_string())
 }
 
 /// Bloqueio simples para evitar duas instalações simultâneas (shell + Settings).
@@ -452,7 +633,13 @@ pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<()
     } else {
         "Preparando atualização…"
     };
-    let initial = UpdateProgress::preparing(message, shutdown_after);
+    let initial = UpdateProgress::stage(
+        UpdateStage::Preparing,
+        Some(0),
+        Some(estimate_for(&info)),
+        message,
+        shutdown_after,
+    );
     write_progress(&initial);
 
     let spawn = std::thread::Builder::new()
@@ -495,54 +682,187 @@ fn run_install(
         .tempdir()
         .map_err(|err| format!("não foi possível criar a pasta temporária: {err}"))?;
     let work_dir = work.path();
+    let rde_needed = info.rde_available();
+    let rpila_needed = info.rpila_available;
+    let mut updated = Vec::new();
 
-    // 1. Download do tarball do commit mais recente.
+    if rpila_needed {
+        install_rpila_component(info, work_dir, shutdown_after, emitter)?;
+        updated.push(format!(
+            "rpila ({})",
+            info.rpila_latest_short().unwrap_or("?")
+        ));
+    }
+    if rde_needed {
+        let (base, width) = if rpila_needed { (45, 55) } else { (0, 100) };
+        install_rde_component(info, work_dir, shutdown_after, base, width, emitter)?;
+        updated.push(format!(
+            "RocketDesktop {} ({})",
+            info.current_version,
+            info.latest_short()
+        ));
+    }
+
+    if updated.is_empty() {
+        Ok("Sistema já está atualizado.".to_string())
+    } else {
+        Ok(format!("Atualizado: {}.", updated.join(" e ")))
+    }
+}
+
+fn install_rde_component(
+    info: &UpdateInfo,
+    work_dir: &Path,
+    shutdown_after: bool,
+    base: u8,
+    width: u8,
+    emitter: &mut ProgressEmitter,
+) -> Result<(), String> {
     let archive_path = work_dir.join("rde-update.tar.gz");
-    download_update(&info.download_url, &archive_path, shutdown_after, emitter)?;
+    download_update(
+        &info.download_url,
+        &archive_path,
+        "Baixando atualização do RocketDesktop…",
+        shutdown_after,
+        base,
+        width,
+        ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS,
+        emitter,
+    )?;
 
-    // 2. Extração.
+    let extract_dir = work_dir.join("rde-src");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|err| format!("não foi possível criar {}: {err}", extract_dir.display()))?;
     emitter.emit(UpdateProgress::new(
         UpdateStage::Extracting,
-        Some(32),
+        Some(scaled_percent(base, width, 32)),
         Some(ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS),
-        "Extraindo atualização…",
+        "Extraindo atualização do RocketDesktop…",
         shutdown_after,
     ));
-    archive::extract_archive(&archive_path, work_dir)?;
-    let repo_dir = find_extracted_repo(work_dir)
-        .ok_or_else(|| "o pacote baixado não contém a raiz do projeto".to_string())?;
+    archive::extract_archive(&archive_path, &extract_dir)?;
+    let repo_dir = find_extracted_project(&extract_dir).ok_or_else(|| {
+        "o pacote do RocketDesktop baixado não contém a raiz do projeto".to_string()
+    })?;
 
-    // 3. Compilação em release.
     let target_dir = cache_dir()
         .map(|dir| dir.join("update-target"))
-        .unwrap_or_else(|| work_dir.join("target"));
+        .unwrap_or_else(|| extract_dir.join("target"));
     fs::create_dir_all(&target_dir)
         .map_err(|err| format!("não foi possível criar {}: {err}", target_dir.display()))?;
-    build_update(&repo_dir, &target_dir, &info.latest_commit, shutdown_after, emitter)?;
+    build_project(
+        &repo_dir,
+        &target_dir,
+        &["build", "--release", "--workspace"],
+        "RDE_BUILD_COMMIT",
+        &info.latest_commit,
+        "Compilando atualização do RocketDesktop…",
+        ESTIMATED_BUILD_SECS,
+        ESTIMATED_INSTALL_SECS,
+        base,
+        width,
+        shutdown_after,
+        emitter,
+    )?;
+    install_built(&repo_dir, &target_dir, shutdown_after, base, width, emitter)
+}
 
-    // 4. Instalação dos binários no prefixo atual.
-    install_built(&repo_dir, &target_dir, shutdown_after, emitter)?;
+fn install_rpila_component(
+    info: &UpdateInfo,
+    work_dir: &Path,
+    shutdown_after: bool,
+    emitter: &mut ProgressEmitter,
+) -> Result<(), String> {
+    let url = info
+        .rpila_download_url
+        .as_deref()
+        .ok_or_else(|| "a verificação não retornou o pacote de atualização do rpila".to_string())?;
+    let commit = info
+        .rpila_latest_commit
+        .as_deref()
+        .ok_or_else(|| "a verificação não retornou o commit do rpila".to_string())?;
+    let rde_needed = info.rde_available();
+    let after_rpila = if rde_needed {
+        ESTIMATED_DOWNLOAD_SECS + ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS
+    } else {
+        0
+    };
+    let base = 0u8;
+    let width = if rde_needed { 45 } else { 100 };
+    let archive_path = work_dir.join("rpila-update.tar.gz");
+    download_update(
+        url,
+        &archive_path,
+        "Baixando atualização do rpila…",
+        shutdown_after,
+        base,
+        width,
+        RPILA_BUILD_SECS + RPILA_INSTALL_SECS + after_rpila,
+        emitter,
+    )?;
 
-    Ok(format!(
-        "Versão {} ({}) instalada.",
-        info.current_version,
-        info.latest_short()
-    ))
+    let extract_dir = work_dir.join("rpila-src");
+    fs::create_dir_all(&extract_dir)
+        .map_err(|err| format!("não foi possível criar {}: {err}", extract_dir.display()))?;
+    emitter.emit(UpdateProgress::new(
+        UpdateStage::Extracting,
+        Some(scaled_percent(base, width, 32)),
+        Some(RPILA_BUILD_SECS + RPILA_INSTALL_SECS + after_rpila),
+        "Extraindo atualização do rpila…",
+        shutdown_after,
+    ));
+    archive::extract_archive(&archive_path, &extract_dir)?;
+    let repo_dir = find_extracted_project(&extract_dir).ok_or_else(|| {
+        "o pacote do rpila baixado não contém a raiz do projeto".to_string()
+    })?;
+
+    let target_dir = cache_dir()
+        .map(|dir| dir.join("update-target-rpila"))
+        .unwrap_or_else(|| extract_dir.join("target"));
+    fs::create_dir_all(&target_dir)
+        .map_err(|err| format!("não foi possível criar {}: {err}", target_dir.display()))?;
+    build_project(
+        &repo_dir,
+        &target_dir,
+        &["build", "--release"],
+        "PILA_BUILD_COMMIT",
+        commit,
+        "Compilando atualização do rpila…",
+        RPILA_BUILD_SECS,
+        RPILA_INSTALL_SECS + after_rpila,
+        base,
+        width,
+        shutdown_after,
+        emitter,
+    )?;
+    install_rpila_binary(
+        &repo_dir,
+        &target_dir,
+        shutdown_after,
+        base,
+        width,
+        after_rpila,
+        emitter,
+    )
 }
 
 fn download_update(
     url: &str,
     dest: &Path,
+    message: &str,
     shutdown_after: bool,
+    base: u8,
+    width: u8,
+    eta_after_download: u64,
     emitter: &mut ProgressEmitter,
 ) -> Result<(), String> {
     let total = remote_content_length(url);
     let started = Instant::now();
     emitter.emit(UpdateProgress::new(
         UpdateStage::Downloading,
-        Some(0),
-        Some(total_estimate()),
-        "Baixando atualização…",
+        Some(scaled_percent(base, width, 0)),
+        Some(ESTIMATED_DOWNLOAD_SECS + eta_after_download),
+        message,
         shutdown_after,
     ));
 
@@ -603,17 +923,17 @@ fn download_update(
             let (percent, download_remaining) = match total {
                 Some(total) if total > 0 => {
                     let progress = (downloaded.min(total) as f64 / total as f64).clamp(0.0, 1.0);
-                    let percent = (progress * 30.0).round() as u8;
+                    let local = (progress * 30.0).round() as u8;
                     let remaining = ((total.saturating_sub(downloaded)) as f64 / downloaded.max(1) as f64 * elapsed).ceil() as u64;
-                    (Some(percent), remaining)
+                    (Some(scaled_percent(base, width, local)), remaining)
                 }
                 _ => (None, ESTIMATED_DOWNLOAD_SECS),
             };
             emitter.emit(UpdateProgress::new(
                 UpdateStage::Downloading,
                 percent,
-                Some(download_remaining + ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS),
-                "Baixando atualização…",
+                Some(download_remaining + eta_after_download),
+                message,
                 shutdown_after,
             ));
         }
@@ -639,8 +959,8 @@ fn download_update(
     }
     emitter.emit(UpdateProgress::new(
         UpdateStage::Downloading,
-        Some(30),
-        Some(ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS),
+        Some(scaled_percent(base, width, 30)),
+        Some(eta_after_download),
         "Download concluído.",
         shutdown_after,
     ));
@@ -675,14 +995,14 @@ fn remote_content_length(url: &str) -> Option<u64> {
     })
 }
 
-fn find_extracted_repo(root: &Path) -> Option<PathBuf> {
-    if root.join("Cargo.toml").is_file() && root.join("apps").is_dir() {
+fn find_extracted_project(root: &Path) -> Option<PathBuf> {
+    if root.join("Cargo.toml").is_file() {
         return Some(root.to_path_buf());
     }
     let entries = fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() && path.join("Cargo.toml").is_file() && path.join("apps").is_dir() {
+        if path.is_dir() && path.join("Cargo.toml").is_file() {
             return Some(path);
         }
     }
@@ -708,49 +1028,57 @@ fn find_cargo() -> OsString {
     OsString::from("cargo")
 }
 
-fn build_update(
+#[allow(clippy::too_many_arguments)]
+fn build_project(
     repo_dir: &Path,
     target_dir: &Path,
+    args: &[&str],
+    commit_env: &str,
     commit: &str,
+    message: &str,
+    estimate_secs: u64,
+    eta_after_build: u64,
+    base: u8,
+    width: u8,
     shutdown_after: bool,
     emitter: &mut ProgressEmitter,
 ) -> Result<(), String> {
     emitter.emit(UpdateProgress::new(
         UpdateStage::Building,
-        Some(35),
-        Some(ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS),
-        "Compilando atualização…",
+        Some(scaled_percent(base, width, 35)),
+        Some(estimate_secs + eta_after_build),
+        message,
         shutdown_after,
     ));
 
     let started = Instant::now();
     let mut command = Command::new(find_cargo());
     command
-        .args(["build", "--release", "--workspace"])
+        .args(args)
         .current_dir(repo_dir)
         .env("CARGO_TARGET_DIR", target_dir)
-        .env("RDE_BUILD_COMMIT", commit)
+        .env(commit_env, commit)
         .env("CARGO_TERM_COLOR", "never");
 
     run_streaming(command, |line| {
         let elapsed = started.elapsed().as_secs();
-        let fraction = (elapsed as f64 / ESTIMATED_BUILD_SECS as f64).clamp(0.0, 1.0);
-        let percent = (35.0 + fraction * 55.0).round().min(90.0) as u8;
-        let remaining = ESTIMATED_BUILD_SECS
+        let fraction = (elapsed as f64 / estimate_secs as f64).clamp(0.0, 1.0);
+        let local = (35.0 + fraction * 55.0).round().min(90.0) as u8;
+        let remaining = estimate_secs
             .saturating_sub(elapsed)
             .max(10)
-            + ESTIMATED_INSTALL_SECS;
+            + eta_after_build;
         let mut progress = UpdateProgress::new(
             UpdateStage::Building,
-            Some(percent),
+            Some(scaled_percent(base, width, local)),
             Some(remaining),
-            "Compilando atualização…",
+            message,
             shutdown_after,
         );
         progress.detail = Some(line.trim().to_string());
         emitter.emit(progress);
     })
-    .map_err(|err| format!("falha ao compilar a atualização: {err}"))?;
+    .map_err(|err| format!("falha ao compilar ({message}): {err}"))?;
 
     Ok(())
 }
@@ -759,6 +1087,8 @@ fn install_built(
     repo_dir: &Path,
     target_dir: &Path,
     shutdown_after: bool,
+    base: u8,
+    width: u8,
     emitter: &mut ProgressEmitter,
 ) -> Result<(), String> {
     let release_dir = target_dir.join("release");
@@ -774,36 +1104,225 @@ fn install_built(
     let started = Instant::now();
     emitter.emit(UpdateProgress::new(
         UpdateStage::Installing,
-        Some(92),
+        Some(scaled_percent(base, width, 92)),
         Some(ESTIMATED_INSTALL_SECS),
-        "Instalando atualização…",
+        "Instalando atualização do RocketDesktop…",
         shutdown_after,
     ));
 
     run_streaming(command, |line| {
         let elapsed = started.elapsed().as_secs();
         let fraction = (elapsed as f64 / ESTIMATED_INSTALL_SECS as f64).clamp(0.0, 1.0);
-        let percent = (92.0 + fraction * 7.0).round().min(99.0) as u8;
+        let local = (92.0 + fraction * 7.0).round().min(99.0) as u8;
         let remaining = ESTIMATED_INSTALL_SECS.saturating_sub(elapsed).max(2);
         let mut progress = UpdateProgress::new(
             UpdateStage::Installing,
-            Some(percent),
+            Some(scaled_percent(base, width, local)),
             Some(remaining),
-            "Instalando atualização…",
+            "Instalando atualização do RocketDesktop…",
             shutdown_after,
         );
         progress.detail = Some(line.trim().to_string());
         emitter.emit(progress);
     })
-    .map_err(|err| format!("falha ao instalar a atualização: {err}"))?;
+    .map_err(|err| format!("falha ao instalar o RocketDesktop: {err}"))?;
     Ok(())
 }
 
-fn installer_command(
-    installer: &Path,
+fn install_rpila_binary(
     repo_dir: &Path,
-    release_dir: &Path,
-) -> Result<Command, String> {
+    target_dir: &Path,
+    shutdown_after: bool,
+    base: u8,
+    width: u8,
+    eta_after: u64,
+    emitter: &mut ProgressEmitter,
+) -> Result<(), String> {
+    let source = target_dir.join("release").join("pila");
+    if !source.is_file() {
+        return Err(format!(
+            "o binário do rpila não foi encontrado em {}",
+            source.display()
+        ));
+    }
+    let dest = installed_pila_path().unwrap_or_else(|| current_bin_dir().join("pila"));
+    let bin_dir = dest
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(current_bin_dir);
+    let prefix = bin_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("/usr/local"));
+    let script = repo_dir.join("scripts/install");
+
+    let started = Instant::now();
+    emitter.emit(UpdateProgress::new(
+        UpdateStage::Installing,
+        Some(scaled_percent(base, width, 92)),
+        Some(RPILA_INSTALL_SECS + eta_after),
+        "Instalando atualização do rpila…",
+        shutdown_after,
+    ));
+
+    if script.is_file() {
+        // O `scripts/install --no-build` do rpila instala todos os arquivos
+        // dele (binário pila, pila-session, pila-check, pila-report, sessão
+        // Wayland, portal, unidades systemd etc.), substituindo os antigos.
+        let bundled = repo_dir.join("target/release/pila");
+        if let Some(parent) = bundled.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("não foi possível criar {}: {err}", parent.display()))?;
+        }
+        fs::copy(&source, &bundled)
+            .map_err(|err| format!("não foi possível preparar o binário do rpila: {err}"))?;
+        fs::set_permissions(&bundled, fs::Permissions::from_mode(0o755))
+            .map_err(|err| format!("não foi possível ajustar permissões do rpila: {err}"))?;
+
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let user_mode = bin_dir.ends_with("target/release")
+            || bin_dir.ends_with("target/debug")
+            || home
+                .as_ref()
+                .is_some_and(|home| bin_dir.starts_with(home.join(".local")));
+        let command = if user_mode {
+            let mut command = Command::new("bash");
+            command
+                .arg(&script)
+                .arg("--no-build")
+                .env("PREFIX", &prefix)
+                .env("BINDIR", &bin_dir)
+                .env("SYSCONFDIR", prefix.join("etc"));
+            command
+        } else {
+            // SAFETY: geteuid() não tem efeitos colaterais.
+            let is_root = unsafe { libc::geteuid() == 0 };
+            if is_root {
+                let mut command = Command::new("bash");
+                command
+                    .arg(&script)
+                    .arg("--no-build")
+                    .env("PREFIX", &prefix)
+                    .env("BINDIR", &bin_dir);
+                command
+            } else if cmd::has_tool("pkexec") {
+                let mut command = Command::new("pkexec");
+                command
+                    .arg("/usr/bin/env")
+                    .arg(format!("PREFIX={}", prefix.display()))
+                    .arg(format!("BINDIR={}", bin_dir.display()))
+                    .arg("bash")
+                    .arg(&script)
+                    .arg("--no-build");
+                command
+            } else if cmd::has_tool("sudo") {
+                let mut command = Command::new("sudo");
+                command
+                    .arg("-n")
+                    .arg("env")
+                    .arg(format!("PREFIX={}", prefix.display()))
+                    .arg(format!("BINDIR={}", bin_dir.display()))
+                    .arg("bash")
+                    .arg(&script)
+                    .arg("--no-build");
+                command
+            } else {
+                return Err(
+                    "a atualização do rpila precisa de privilégios administrativos, mas pkexec/sudo não estão disponíveis."
+                        .to_string(),
+                );
+            }
+        };
+        run_streaming(command, |line| {
+            let elapsed = started.elapsed().as_secs();
+            let fraction = (elapsed as f64 / RPILA_INSTALL_SECS as f64).clamp(0.0, 1.0);
+            let local = (92.0 + fraction * 6.0).round().min(98.0) as u8;
+            let mut progress = UpdateProgress::new(
+                UpdateStage::Installing,
+                Some(scaled_percent(base, width, local)),
+                Some(RPILA_INSTALL_SECS.saturating_sub(elapsed).max(2) + eta_after),
+                "Instalando atualização do rpila…",
+                shutdown_after,
+            );
+            progress.detail = Some(line.trim().to_string());
+            emitter.emit(progress);
+        })
+        .map_err(|err| format!("falha ao instalar o rpila: {err}"))?;
+    } else {
+        // Pacote sem o script de instalação: substitui ao menos o binário.
+        install_binary_file(&source, &dest)
+            .map_err(|err| format!("falha ao instalar o rpila em {}: {err}", dest.display()))?;
+    }
+
+    let elapsed = started.elapsed().as_secs();
+    let remaining = RPILA_INSTALL_SECS.saturating_sub(elapsed).max(1) + eta_after;
+    emitter.emit(UpdateProgress::new(
+        UpdateStage::Installing,
+        Some(scaled_percent(base, width, 99)),
+        Some(remaining),
+        "rpila instalado.",
+        shutdown_after,
+    ));
+    Ok(())
+}
+
+fn install_binary_file(source: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "destino de instalação inválido".to_string())?;
+    let file_name = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("pila");
+    let tmp = parent.join(format!(".rde-update-{}-{file_name}.tmp", std::process::id()));
+
+    let writable = fs::create_dir_all(parent).is_ok()
+        && OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .is_ok();
+    if writable {
+        let result = (|| {
+            fs::copy(source, &tmp).map_err(|err| err.to_string())?;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+                .map_err(|err| err.to_string())?;
+            fs::rename(&tmp, dest).map_err(|err| err.to_string())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    let _ = fs::remove_file(&tmp);
+
+    // SAFETY: geteuid() não tem efeitos colaterais.
+    let is_root = unsafe { libc::geteuid() == 0 };
+    let mut command = if is_root {
+        Command::new("install")
+    } else if cmd::has_tool("pkexec") {
+        let mut command = Command::new("pkexec");
+        command.arg("install");
+        command
+    } else if cmd::has_tool("sudo") {
+        let mut command = Command::new("sudo");
+        command.arg("-n").arg("install");
+        command
+    } else {
+        return Err(
+            "sem permissão para gravar no diretório e pkexec/sudo não estão disponíveis".to_string(),
+        );
+    };
+    command
+        .arg("-D")
+        .arg("-m")
+        .arg("755")
+        .arg(source)
+        .arg(dest);
+    run_streaming(command, |_| {})
+}
+
+fn current_bin_dir() -> PathBuf {
     let current_exe = std::env::current_exe().ok();
     let bin_dir = current_exe
         .as_deref()
@@ -813,7 +1332,15 @@ fn installer_command(
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin"))
         })
         .unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
-    let bin_dir = bin_dir.canonicalize().unwrap_or(bin_dir);
+    bin_dir.canonicalize().unwrap_or(bin_dir)
+}
+
+fn installer_command(
+    installer: &Path,
+    repo_dir: &Path,
+    release_dir: &Path,
+) -> Result<Command, String> {
+    let bin_dir = current_bin_dir();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let dev_build = bin_dir.ends_with("target/release") || bin_dir.ends_with("target/debug");
     let user_mode = dev_build
@@ -973,6 +1500,23 @@ mod tests {
         assert_eq!(summary, "Add updater");
         assert_eq!(date.as_deref(), Some("2026-12-25T12:00:00Z"));
         assert!(parse_latest_commit("[]").is_err());
+    }
+
+    #[test]
+    fn parses_pila_version_commits() {
+        assert_eq!(
+            parse_pila_version_commit("pila 0.15.0 (v0.15.0-294-gcf69aef2)\n").as_deref(),
+            Some("cf69aef2")
+        );
+        assert_eq!(
+            parse_pila_version_commit("pila 0.15.0 (cf69aef2f885)\n").as_deref(),
+            Some("cf69aef2f885")
+        );
+        assert_eq!(
+            parse_pila_version_commit("pila 0.15.0 (cf69aef2-dirty)\n").as_deref(),
+            Some("cf69aef2")
+        );
+        assert_eq!(parse_pila_version_commit("pila 0.15.0"), None);
     }
 
     #[test]

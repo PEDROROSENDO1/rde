@@ -223,15 +223,7 @@ pub fn update_prompt<'a>(
         ..container::Style::default()
     });
 
-    let summary = if info.summary.trim().is_empty() {
-        format!("Novo commit {} disponível.", info.latest_short())
-    } else {
-        format!(
-            "Novo commit {} disponível: {}",
-            info.latest_short(),
-            info.summary.trim()
-        )
-    };
+    let summary = info.summary_lines().join("\n");
 
     let card = container(
         column![
