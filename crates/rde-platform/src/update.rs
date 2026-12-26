@@ -677,10 +677,12 @@ fn run_install(
     shutdown_after: bool,
     emitter: &mut ProgressEmitter,
 ) -> Result<String, String> {
+    cleanup_legacy_update_targets();
     let work = tempfile::Builder::new()
         .prefix("rde-update-")
-        .tempdir()
-        .map_err(|err| format!("não foi possível criar a pasta temporária: {err}"))?;
+        .tempdir_in("/tmp")
+        .or_else(|_| tempfile::Builder::new().prefix("rde-update-").tempdir())
+        .map_err(|err| format!("não foi possível criar a pasta temporária em /tmp: {err}"))?;
     let work_dir = work.path();
     let rde_needed = info.rde_available();
     let rpila_needed = info.rpila_available;
@@ -745,9 +747,9 @@ fn install_rde_component(
         "o pacote do RocketDesktop baixado não contém a raiz do projeto".to_string()
     })?;
 
-    let target_dir = cache_dir()
-        .map(|dir| dir.join("update-target"))
-        .unwrap_or_else(|| extract_dir.join("target"));
+    // `target/` fica dentro da pasta temporária em `/tmp` e é removido ao
+    // final da atualização, evitando encher o cache/`target` do usuário.
+    let target_dir = work_dir.join("target-rde");
     fs::create_dir_all(&target_dir)
         .map_err(|err| format!("não foi possível criar {}: {err}", target_dir.display()))?;
     build_project(
@@ -765,6 +767,20 @@ fn install_rde_component(
         emitter,
     )?;
     install_built(&repo_dir, &target_dir, shutdown_after, base, width, emitter)
+}
+
+/// Remove diretórios de build de versões anteriores do atualizador, que
+/// ficavam em `~/.cache/rocket/rde/update-target*` em vez de `/tmp`.
+fn cleanup_legacy_update_targets() {
+    let Some(cache) = cache_dir() else {
+        return;
+    };
+    for name in ["update-target", "update-target-rpila"] {
+        let path = cache.join(name);
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn install_rpila_component(
@@ -816,9 +832,8 @@ fn install_rpila_component(
         "o pacote do rpila baixado não contém a raiz do projeto".to_string()
     })?;
 
-    let target_dir = cache_dir()
-        .map(|dir| dir.join("update-target-rpila"))
-        .unwrap_or_else(|| extract_dir.join("target"));
+    // Também compila em `/tmp`; o `target/` é descartado junto com o temporário.
+    let target_dir = work_dir.join("target-rpila");
     fs::create_dir_all(&target_dir)
         .map_err(|err| format!("não foi possível criar {}: {err}", target_dir.display()))?;
     build_project(
