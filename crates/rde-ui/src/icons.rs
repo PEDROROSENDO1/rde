@@ -179,6 +179,11 @@ def_icon!(
 );
 
 def_icon!(
+    spinner,
+    r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.6" stroke-linecap="round"><circle cx="12" cy="12" r="9" opacity="0.22"/><path d="M21 12a9 9 0 0 0-9-9"/></svg>"#
+);
+
+def_icon!(
     check,
     r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>"#
 );
@@ -447,6 +452,21 @@ pub fn icon<'a, Message: 'a>(handle: svg::Handle, size: f32, color: Color) -> El
     svg(handle)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
+        .style(move |_, _| svg::Style { color: Some(color) })
+        .into()
+}
+
+/// Como [`icon`], mas com rotação em radianos (usado em spinners).
+pub fn icon_rotated<'a, Message: 'a>(
+    handle: svg::Handle,
+    size: f32,
+    color: Color,
+    radians: f32,
+) -> Element<'a, Message> {
+    svg(handle)
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .rotation(radians)
         .style(move |_, _| svg::Style { color: Some(color) })
         .into()
 }

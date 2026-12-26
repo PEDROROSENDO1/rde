@@ -410,6 +410,10 @@ fn dirty_mask(message: &Message) -> DirtyMask {
             mask.launcher = true;
             mask.overlay = true;
         }
+        // Spinner: só a superfície da tela de atualização precisa redesenhar.
+        UpdateSpinnerTick => {
+            mask.overlay = true;
+        }
         _ => match message.group() {
             MessageGroup::Hardware
             | MessageGroup::Network
@@ -418,6 +422,7 @@ fn dirty_mask(message: &Message) -> DirtyMask {
             | MessageGroup::Clipboard
             | MessageGroup::Update => {
                 mask.top_bar = true;
+                mask.dock = true;
                 mask.overlay = true;
                 // Filtrado depois: só marca o Launchpad se ele estiver aberto
                 // ou tiver acabado de fechar (frame final de limpeza).
@@ -601,6 +606,21 @@ impl Shell {
         } else {
             Subscription::none()
         };
+        let update_spinner = if self.update.installing
+            || self
+                .update
+                .progress
+                .as_ref()
+                .is_some_and(|progress| progress.stage.is_running())
+            || matches!(
+                self.overlays.surface,
+                Overlay::Updating(ref progress) if progress.stage.is_running()
+            )
+        {
+            iced::time::every(Duration::from_millis(40)).map(|_| Message::UpdateSpinnerTick)
+        } else {
+            Subscription::none()
+        };
 
         // `listen_with` (em vez de `keyboard::listen`) recebe o evento mesmo
         // quando o `text_input` da busca o consome — necessário para o Esc
@@ -633,6 +653,7 @@ impl Shell {
             script_save,
             update_auto,
             update_tick,
+            update_spinner,
             shell_events,
         ])
     }

@@ -38,6 +38,7 @@ pub(super) struct LayerSyncKey {
     overlay_keyboard: KeyboardInteractivity,
     update_present: bool,
     update_active: bool,
+    dock_update_hidden: bool,
 }
 
 #[derive(Default)]
@@ -303,10 +304,12 @@ impl Shell {
             .windows
             .values()
             .any(|kind| *kind == WindowKind::Dock);
-        let dock_full =
-            self.dock.hovered || self.animations.dock_reveal.value() > 0.005 || !self.dock.autohide;
-        let (overlay_input, overlay_keyboard) = self.desired_overlay_state();
         let update_active = matches!(self.overlays.surface, Overlay::Updating(_));
+        let dock_full = !update_active
+            && (self.dock.hovered
+                || self.animations.dock_reveal.value() > 0.005
+                || !self.dock.autohide);
+        let (overlay_input, overlay_keyboard) = self.desired_overlay_state();
         let key = LayerSyncKey {
             dock_present,
             dock_io_ready: self.dock.io_ready,
@@ -318,6 +321,7 @@ impl Shell {
             overlay_keyboard,
             update_present: self.layer.update_window.is_some(),
             update_active,
+            dock_update_hidden: self.dock.update_hidden,
         };
         if self.layer.sync_key.as_ref() == Some(&key) {
             return Task::none();
@@ -354,11 +358,30 @@ impl Shell {
         // `wl_input_region` (evita a ação ser ignorada no primeiro frame).
         if let Some(id) = dock_id {
             if self.dock.io_ready {
-                // Com o ponteiro sobre a dock a região já é a superfície
-                // inteira: isso evita o ponteiro "sair" da faixa de 8 px
-                // enquanto a dock sobe (que causava subir/descer em loop).
-                if dock_full != self.dock.input_full {
-                    let height = ui::dock::layer_height(&self.config.dock).ceil() as i32;
+                let height = ui::dock::layer_height(&self.config.dock).ceil() as i32;
+                if update_active {
+                    // Tela preta de atualização: dock invisível e sem input.
+                    if !self.dock.update_hidden || self.dock.input_full {
+                        tasks.push(Task::done(Message::SetInputRegion {
+                            id,
+                            callback: empty_input_region(),
+                        }));
+                        self.dock.update_hidden = true;
+                        self.dock.input_full = false;
+                    }
+                } else if self.dock.update_hidden {
+                    let callback = if dock_full {
+                        full_input_region()
+                    } else {
+                        dock_reveal_region(height)
+                    };
+                    tasks.push(Task::done(Message::SetInputRegion { id, callback }));
+                    self.dock.update_hidden = false;
+                    self.dock.input_full = dock_full;
+                } else if dock_full != self.dock.input_full {
+                    // Com o ponteiro sobre a dock a região já é a superfície
+                    // inteira: isso evita o ponteiro "sair" da faixa de 8 px
+                    // enquanto a dock sobe (que causava subir/descer em loop).
                     let callback = if dock_full {
                         full_input_region()
                     } else {
@@ -491,25 +514,32 @@ impl Shell {
 
     /// Cada superfície layer-shell recebe só o seu pedaço de UI.
     pub(super) fn view_layer(&self, id: window::Id) -> Element<'_, Message> {
+        let updating = matches!(self.overlays.surface, Overlay::Updating(_));
         match self.layer.windows.get(&id) {
-            Some(WindowKind::Dock) => container(ui::dock::view(
-                &self.theme,
-                &self.dock_view(self.animations.dock_reveal.value(), true),
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
+            Some(WindowKind::Dock) => {
+                if updating {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                } else {
+                    container(ui::dock::view(
+                        &self.theme,
+                        &self.dock_view(self.animations.dock_reveal.value(), true),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+                }
+            }
             // Superfície persistente: fechada, ela fica transparente e sem
             // input (a barra continua visível acima dela).
             Some(WindowKind::Launcher) => {
-                if self.launcher.open {
+                if self.launcher.open && !updating {
                     self.launcher_element()
                 } else {
                     Space::new().width(Length::Fill).height(Length::Fill).into()
                 }
             }
             Some(WindowKind::Overlay) => {
-                if matches!(self.overlays.surface, Overlay::Updating(_)) {
+                if updating {
                     Space::new().width(Length::Fill).height(Length::Fill).into()
                 } else {
                     match self.overlay_content() {
@@ -519,7 +549,7 @@ impl Shell {
                 }
             }
             Some(WindowKind::Update) => {
-                if matches!(self.overlays.surface, Overlay::Updating(_)) {
+                if updating {
                     match self.overlay_content() {
                         Some(overlay) => overlay,
                         None => Space::new().width(Length::Fill).height(Length::Fill).into(),
@@ -529,14 +559,20 @@ impl Shell {
                 }
             }
             // A superfície inicial do daemon é a barra superior.
-            None => container(ui::top_bar::view(
-                &self.theme,
-                &self.top_bar_view(),
-                &self.config.top_bar,
-            ))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into(),
+            None => {
+                if updating {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                } else {
+                    container(ui::top_bar::view(
+                        &self.theme,
+                        &self.top_bar_view(),
+                        &self.config.top_bar,
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
+                }
+            }
         }
     }
 }

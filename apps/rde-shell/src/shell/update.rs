@@ -5,7 +5,6 @@ use rde_platform::update::{self as update_platform, UpdateInfo, UpdateProgress, 
 
 /// Intervalo entre verificações automáticas em segundo plano.
 const AUTO_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-const UPDATE_CLOSE_DELAY: Duration = Duration::from_secs(4);
 
 pub struct UpdateState {
     pub checking: bool,
@@ -159,14 +158,9 @@ impl Shell {
             self.overlays.show(Overlay::Updating(progress.clone()));
         }
         match progress.stage {
-            UpdateStage::Done => {
-                if progress.shutdown_after {
-                    self.update.close_at = None;
-                } else if self.update.close_at.is_none() {
-                    self.update.close_at = Some(Instant::now() + UPDATE_CLOSE_DELAY);
-                }
-            }
-            UpdateStage::Failed => {
+            // Ao terminar, o worker desliga ou reinicia o computador; a tela
+            // permanece mostrando a mensagem final até o sistema encerrar.
+            UpdateStage::Done | UpdateStage::Failed => {
                 self.update.close_at = None;
             }
             _ => {}
@@ -249,6 +243,7 @@ impl Shell {
                     self.overlays.close();
                 }
             }
+            Message::UpdateSpinnerTick => {}
             Message::UpdateStateFileChanged | Message::UpdateStateTick => {
                 if self.update.shutdown_checking {
                     return Task::none();

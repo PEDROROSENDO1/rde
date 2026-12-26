@@ -43,15 +43,18 @@ const DEFAULT_RPILA_REPO: &str = "PEDROROSENDO1/rpila";
 const PROGRESS_FILE: &str = "update-progress.json";
 const LOCK_FILE: &str = "update.lock";
 
-/// Estimativa inicial de cada etapa, usada para mostrar um tempo restante
-/// plausível enquanto o progresso exato (download) ainda não está disponível.
-const ESTIMATED_DOWNLOAD_SECS: u64 = 25;
-const ESTIMATED_BUILD_SECS: u64 = 360;
-const ESTIMATED_INSTALL_SECS: u64 = 15;
+/// Escala usada apenas para animar a barra de progresso nas etapas longas
+/// (compilação/instalação). O tempo exibido para o usuário é o decorrido real,
+/// e o ETA só aparece quando é medido de verdade (download com tamanho total).
+const ESTIMATED_BUILD_SECS: u64 = 900;
+const ESTIMATED_INSTALL_SECS: u64 = 30;
 
-const RPILA_DOWNLOAD_SECS: u64 = 25;
-const RPILA_BUILD_SECS: u64 = 300;
-const RPILA_INSTALL_SECS: u64 = 8;
+const RPILA_BUILD_SECS: u64 = 600;
+const RPILA_INSTALL_SECS: u64 = 15;
+
+/// Pequeno intervalo entre a mensagem final e o reboot/desligamento, para o
+/// usuário ver que a atualização terminou.
+const FINISH_DELAY: Duration = Duration::from_millis(1200);
 
 /// Resultado de uma verificação de atualização, cobrindo o RocketDesktop
 /// (`rde`) e o compositor (`rpila`).
@@ -190,6 +193,9 @@ pub struct UpdateProgress {
     pub detail: Option<String>,
     pub shutdown_after: bool,
     pub error: Option<String>,
+    /// Instante Unix em que a atualização começou (para mostrar o decorrido).
+    #[serde(default)]
+    pub started_at: u64,
     pub updated_at: u64,
 }
 
@@ -198,7 +204,7 @@ impl UpdateProgress {
         Self::new(
             UpdateStage::Preparing,
             Some(0),
-            Some(total_estimate()),
+            None,
             message,
             shutdown_after,
         )
@@ -214,6 +220,7 @@ impl UpdateProgress {
             detail: None,
             shutdown_after,
             error: Some(error),
+            started_at: now_unix(),
             updated_at: now_unix(),
         }
     }
@@ -243,6 +250,7 @@ impl UpdateProgress {
             detail: None,
             shutdown_after,
             error: None,
+            started_at: now_unix(),
             updated_at: now_unix(),
         }
     }
@@ -261,6 +269,8 @@ impl UpdateProgress {
                 let mut text = format!("Atualização concluída\n{}", self.message);
                 if self.shutdown_after {
                     text.push_str("\nDesligando o computador…");
+                } else {
+                    text.push_str("\nReiniciando o computador…");
                 }
                 text
             }
@@ -272,9 +282,31 @@ impl UpdateProgress {
                 if let Some(eta) = self.eta_secs {
                     text.push_str(&format!("\nTempo estimado: {}", format_eta(eta)));
                 }
+                let started = if self.started_at > 0 {
+                    self.started_at
+                } else {
+                    self.updated_at
+                };
+                let elapsed = now_unix().saturating_sub(started);
+                text.push_str(&format!(
+                    "\nTempo decorrido: {}",
+                    format_elapsed(elapsed)
+                ));
                 text
             }
         }
+    }
+}
+
+/// Formata o tempo decorrido como `mm:ss` (ou `h:mm:ss`).
+pub fn format_elapsed(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
     }
 }
 
@@ -290,20 +322,6 @@ pub fn format_eta(secs: u64) -> String {
         let minutes = (secs + 30) / 60;
         format!("cerca de {minutes} minutos")
     }
-}
-
-fn total_estimate() -> u64 {
-    ESTIMATED_DOWNLOAD_SECS + ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS
-}
-
-fn rpila_estimate() -> u64 {
-    RPILA_DOWNLOAD_SECS + RPILA_BUILD_SECS + RPILA_INSTALL_SECS
-}
-
-fn estimate_for(info: &UpdateInfo) -> u64 {
-    let rde = if info.rde_available() { total_estimate() } else { 0 };
-    let rpila = if info.rpila_available { rpila_estimate() } else { 0 };
-    (rde + rpila).max(1)
 }
 
 fn scaled_percent(base: u8, width: u8, local: u8) -> u8 {
@@ -821,6 +839,7 @@ struct ProgressEmitter {
     last_stage: Option<UpdateStage>,
     last_percent: Option<u8>,
     last_logged_stage: Option<UpdateStage>,
+    started_at: u64,
 }
 
 impl ProgressEmitter {
@@ -830,10 +849,12 @@ impl ProgressEmitter {
             last_stage: None,
             last_percent: None,
             last_logged_stage: None,
+            started_at: now_unix(),
         }
     }
 
     fn emit(&mut self, mut progress: UpdateProgress) {
+        progress.started_at = self.started_at;
         progress.updated_at = now_unix();
         let now = Instant::now();
         let force = progress.stage.is_finished()
@@ -890,7 +911,7 @@ pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<()
     let initial = UpdateProgress::stage(
         UpdateStage::Preparing,
         Some(0),
-        Some(estimate_for(&info)),
+        None,
         message,
         shutdown_after,
     );
@@ -908,6 +929,11 @@ pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<()
                     update_log(format!("atualização concluída: {message}"));
                     if shutdown_after {
                         emitter.emit(UpdateProgress::done(message, true));
+                        update_log(format!(
+                            "desligando o computador em {} ms",
+                            FINISH_DELAY.as_millis()
+                        ));
+                        std::thread::sleep(FINISH_DELAY);
                         if let Err(err) = trigger_poweroff() {
                             emitter.emit(UpdateProgress::failed(
                                 format!("atualização concluída, mas não foi possível desligar: {err}"),
@@ -916,6 +942,19 @@ pub fn start_update_install(info: UpdateInfo, shutdown_after: bool) -> Result<()
                         }
                     } else {
                         emitter.emit(UpdateProgress::done(message, false));
+                        update_log(format!(
+                            "reiniciando o computador em {} ms",
+                            FINISH_DELAY.as_millis()
+                        ));
+                        std::thread::sleep(FINISH_DELAY);
+                        if let Err(err) = trigger_reboot() {
+                            emitter.emit(UpdateProgress::failed(
+                                format!(
+                                    "atualização concluída, mas não foi possível reiniciar: {err}"
+                                ),
+                                false,
+                            ));
+                        }
                     }
                 }
                 Err(err) => {
@@ -994,7 +1033,6 @@ fn install_rde_component(
         shutdown_after,
         base,
         width,
-        ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS,
         emitter,
     )?;
 
@@ -1004,7 +1042,7 @@ fn install_rde_component(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Extracting,
         Some(scaled_percent(base, width, 32)),
-        Some(ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS),
+        None,
         "Extraindo atualização do RocketDesktop…",
         shutdown_after,
     ));
@@ -1037,7 +1075,6 @@ fn install_rde_component(
         &info.latest_commit,
         "Compilando atualização do RocketDesktop…",
         ESTIMATED_BUILD_SECS,
-        ESTIMATED_INSTALL_SECS,
         base,
         width,
         shutdown_after,
@@ -1075,11 +1112,6 @@ fn install_rpila_component(
         .as_deref()
         .ok_or_else(|| "a verificação não retornou o commit do rpila".to_string())?;
     let rde_needed = info.rde_available();
-    let after_rpila = if rde_needed {
-        ESTIMATED_DOWNLOAD_SECS + ESTIMATED_BUILD_SECS + ESTIMATED_INSTALL_SECS
-    } else {
-        0
-    };
     let base = 0u8;
     let width = if rde_needed { 45 } else { 100 };
     let archive_path = work_dir.join("rpila-update.tar.gz");
@@ -1090,7 +1122,6 @@ fn install_rpila_component(
         shutdown_after,
         base,
         width,
-        RPILA_BUILD_SECS + RPILA_INSTALL_SECS + after_rpila,
         emitter,
     )?;
 
@@ -1100,7 +1131,7 @@ fn install_rpila_component(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Extracting,
         Some(scaled_percent(base, width, 32)),
-        Some(RPILA_BUILD_SECS + RPILA_INSTALL_SECS + after_rpila),
+        None,
         "Extraindo atualização do rpila…",
         shutdown_after,
     ));
@@ -1132,7 +1163,6 @@ fn install_rpila_component(
         commit,
         "Compilando atualização do rpila…",
         RPILA_BUILD_SECS,
-        RPILA_INSTALL_SECS + after_rpila,
         base,
         width,
         shutdown_after,
@@ -1144,7 +1174,6 @@ fn install_rpila_component(
         shutdown_after,
         base,
         width,
-        after_rpila,
         emitter,
     )
 }
@@ -1156,7 +1185,6 @@ fn download_update(
     shutdown_after: bool,
     base: u8,
     width: u8,
-    eta_after_download: u64,
     emitter: &mut ProgressEmitter,
 ) -> Result<(), String> {
     update_log(format!("download iniciado: {url} -> {}", dest.display()));
@@ -1166,7 +1194,7 @@ fn download_update(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Downloading,
         Some(scaled_percent(base, width, 0)),
-        Some(ESTIMATED_DOWNLOAD_SECS + eta_after_download),
+        None,
         message,
         shutdown_after,
     ));
@@ -1225,19 +1253,19 @@ fn download_update(
         if last_emit.elapsed() >= Duration::from_millis(150) {
             last_emit = Instant::now();
             let elapsed = started.elapsed().as_secs_f64().max(0.001);
-            let (percent, download_remaining) = match total {
+            let (percent, eta_secs) = match total {
                 Some(total) if total > 0 => {
                     let progress = (downloaded.min(total) as f64 / total as f64).clamp(0.0, 1.0);
                     let local = (progress * 30.0).round() as u8;
                     let remaining = ((total.saturating_sub(downloaded)) as f64 / downloaded.max(1) as f64 * elapsed).ceil() as u64;
-                    (Some(scaled_percent(base, width, local)), remaining)
+                    (Some(scaled_percent(base, width, local)), Some(remaining))
                 }
-                _ => (None, ESTIMATED_DOWNLOAD_SECS),
+                _ => (None, None),
             };
             emitter.emit(UpdateProgress::new(
                 UpdateStage::Downloading,
                 percent,
-                Some(download_remaining + eta_after_download),
+                eta_secs,
                 message,
                 shutdown_after,
             ));
@@ -1272,7 +1300,7 @@ fn download_update(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Downloading,
         Some(scaled_percent(base, width, 30)),
-        Some(eta_after_download),
+        None,
         "Download concluído.",
         shutdown_after,
     ));
@@ -1349,7 +1377,6 @@ fn build_project(
     commit: &str,
     message: &str,
     estimate_secs: u64,
-    eta_after_build: u64,
     base: u8,
     width: u8,
     shutdown_after: bool,
@@ -1358,7 +1385,7 @@ fn build_project(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Building,
         Some(scaled_percent(base, width, 35)),
-        Some(estimate_secs + eta_after_build),
+        None,
         message,
         shutdown_after,
     ));
@@ -1384,14 +1411,10 @@ fn build_project(
         let elapsed = started.elapsed().as_secs();
         let fraction = (elapsed as f64 / estimate_secs as f64).clamp(0.0, 1.0);
         let local = (35.0 + fraction * 55.0).round().min(90.0) as u8;
-        let remaining = estimate_secs
-            .saturating_sub(elapsed)
-            .max(10)
-            + eta_after_build;
         let mut progress = UpdateProgress::new(
             UpdateStage::Building,
             Some(scaled_percent(base, width, local)),
-            Some(remaining),
+            None,
             message,
             shutdown_after,
         );
@@ -1433,7 +1456,7 @@ fn install_built(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Installing,
         Some(scaled_percent(base, width, 92)),
-        Some(ESTIMATED_INSTALL_SECS),
+        None,
         "Instalando atualização do RocketDesktop…",
         shutdown_after,
     ));
@@ -1442,11 +1465,10 @@ fn install_built(
         let elapsed = started.elapsed().as_secs();
         let fraction = (elapsed as f64 / ESTIMATED_INSTALL_SECS as f64).clamp(0.0, 1.0);
         let local = (92.0 + fraction * 7.0).round().min(99.0) as u8;
-        let remaining = ESTIMATED_INSTALL_SECS.saturating_sub(elapsed).max(2);
         let mut progress = UpdateProgress::new(
             UpdateStage::Installing,
             Some(scaled_percent(base, width, local)),
-            Some(remaining),
+            None,
             "Instalando atualização do RocketDesktop…",
             shutdown_after,
         );
@@ -1463,7 +1485,6 @@ fn install_rpila_binary(
     shutdown_after: bool,
     base: u8,
     width: u8,
-    eta_after: u64,
     emitter: &mut ProgressEmitter,
 ) -> Result<(), String> {
     let source = target_dir.join("release").join("pila");
@@ -1488,7 +1509,7 @@ fn install_rpila_binary(
     emitter.emit(UpdateProgress::new(
         UpdateStage::Installing,
         Some(scaled_percent(base, width, 92)),
-        Some(RPILA_INSTALL_SECS + eta_after),
+        None,
         "Instalando atualização do rpila…",
         shutdown_after,
     ));
@@ -1575,7 +1596,7 @@ fn install_rpila_binary(
             let mut progress = UpdateProgress::new(
                 UpdateStage::Installing,
                 Some(scaled_percent(base, width, local)),
-                Some(RPILA_INSTALL_SECS.saturating_sub(elapsed).max(2) + eta_after),
+                None,
                 "Instalando atualização do rpila…",
                 shutdown_after,
             );
@@ -1589,12 +1610,10 @@ fn install_rpila_binary(
             .map_err(|err| format!("falha ao instalar o rpila em {}: {err}", dest.display()))?;
     }
 
-    let elapsed = started.elapsed().as_secs();
-    let remaining = RPILA_INSTALL_SECS.saturating_sub(elapsed).max(1) + eta_after;
     emitter.emit(UpdateProgress::new(
         UpdateStage::Installing,
         Some(scaled_percent(base, width, 99)),
-        Some(remaining),
+        None,
         "rpila instalado.",
         shutdown_after,
     ));
@@ -1840,8 +1859,7 @@ fn run_streaming(
     Err(error)
 }
 
-/// Desliga o computador após a atualização.
-pub fn trigger_poweroff() -> Result<(), String> {
+fn trigger_systemctl(action: &str) -> Result<(), String> {
     if !cmd::has_tool("systemctl") && !Path::new("/usr/bin/systemctl").is_file() {
         return Err("'systemctl' não está instalado (systemd)".to_string());
     }
@@ -1850,8 +1868,29 @@ pub fn trigger_poweroff() -> Result<(), String> {
     } else {
         "/usr/bin/systemctl"
     };
-    cmd::run_ok(systemctl, &["--no-block", "poweroff"], None, Duration::from_secs(30))?;
+    update_log(format!("executando systemctl --no-block {action}"));
+    cmd::run_ok(
+        systemctl,
+        &["--no-block", action],
+        None,
+        Duration::from_secs(30),
+    )
+    .map_err(|err| {
+        update_log(format!("systemctl {action} falhou: {err}"));
+        err
+    })?;
+    update_log(format!("systemctl {action} enfileirado com sucesso"));
     Ok(())
+}
+
+/// Desliga o computador após a atualização.
+pub fn trigger_poweroff() -> Result<(), String> {
+    trigger_systemctl("poweroff")
+}
+
+/// Reinicia o computador após a atualização.
+pub fn trigger_reboot() -> Result<(), String> {
+    trigger_systemctl("reboot")
 }
 
 // Expõe o construtor interno para os módulos que precisam montar um estado
@@ -1938,6 +1977,9 @@ mod tests {
         assert_eq!(format_eta(20), "cerca de 20 segundos");
         assert_eq!(format_eta(90), "cerca de 1 minuto");
         assert_eq!(format_eta(300), "cerca de 5 minutos");
+        assert_eq!(format_elapsed(5), "00:05");
+        assert_eq!(format_elapsed(125), "02:05");
+        assert_eq!(format_elapsed(3725), "1:02:05");
 
         let progress = UpdateProgress::stage(
             UpdateStage::Building,
@@ -1950,6 +1992,12 @@ mod tests {
         assert!(text.contains("Compilando atualização…"));
         assert!(text.contains("Progresso: 60%"));
         assert!(text.contains("Tempo estimado: cerca de 3 minutos"));
+        assert!(text.contains("Tempo decorrido: 00:00"));
+
+        let done = UpdateProgress::done("Atualizado.", false);
+        assert!(done.screen_text().contains("Reiniciando o computador"));
+        let poweroff = UpdateProgress::done("Atualizado.", true);
+        assert!(poweroff.screen_text().contains("Desligando o computador"));
     }
 
     #[test]

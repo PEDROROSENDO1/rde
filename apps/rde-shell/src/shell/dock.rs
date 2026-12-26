@@ -28,6 +28,8 @@ pub struct DockState {
     pub hide_at: Instant,
     pub input_full: bool,
     pub io_ready: bool,
+    /// Dock oculta durante a tela preta de atualização.
+    pub update_hidden: bool,
 }
 
 impl Default for DockState {
@@ -48,6 +50,7 @@ impl Default for DockState {
             hide_at: Instant::now(),
             input_full: true,
             io_ready: false,
+            update_hidden: false,
         }
     }
 }

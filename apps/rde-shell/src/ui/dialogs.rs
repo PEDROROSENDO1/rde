@@ -249,7 +249,7 @@ pub fn update_prompt<'a>(
             Space::new().height(6),
             text(
                 theme,
-                "Deseja baixar e instalar a atualização agora?",
+                "Deseja baixar e instalar a atualização agora? O computador será reiniciado ao final.",
                 12.0,
                 theme.text_primary()
             ),
@@ -296,17 +296,30 @@ pub fn update_prompt<'a>(
         .into()
 }
 
-/// Tela preta exibida durante o download/instalação: apenas texto com o
-/// progresso/tempo estimado e, quando disponível, uma barra de progresso.
+/// Tela preta exibida durante o download/instalação: texto com progresso,
+/// tempo decorrido, spinner giratório e, quando disponível, barra de progresso.
 pub fn updating_screen<'a>(
     theme: &'a RdeTheme,
     progress: &'a UpdateProgress,
 ) -> Element<'a, Message> {
     let text_block = text(theme, progress.screen_text(), 18.0, Color::WHITE);
-    let mut content = column![text_block]
+    let mut content = column![]
         .align_x(Alignment::Center)
         .spacing(16)
         .max_width(720.0);
+    if progress.stage.is_running() {
+        let angle = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| (duration.as_secs_f64() % 1.1 / 1.1 * std::f64::consts::TAU) as f32)
+            .unwrap_or(0.0);
+        content = content.push(icons::icon_rotated(
+            icons::spinner().clone(),
+            48.0,
+            Color::WHITE,
+            angle,
+        ));
+    }
+    content = content.push(text_block);
     if progress.stage.is_running()
         && let Some(percent) = progress.percent
     {

@@ -245,6 +245,8 @@ pub enum Message {
     UpdateStateFileChanged,
     /// Tick enquanto uma atualização está em andamento.
     UpdateStateTick,
+    /// Tick rápido só para girar o spinner da tela de atualização.
+    UpdateSpinnerTick,
     /// Resultado da verificação feita por “Atualizar e desligar”.
     UpdateShutdownChecked(Result<UpdateInfo, String>),
 
@@ -430,6 +432,7 @@ impl Message {
             | UpdatePromptResponse(_)
             | UpdateStateFileChanged
             | UpdateStateTick
+            | UpdateSpinnerTick
             | UpdateShutdownChecked(_) => MessageGroup::Update,
 
             // Mensagens internas geradas pelo `#[to_layer_message]` do

@@ -3684,7 +3684,7 @@ fn about<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> 
                 Space::new().height(4),
                 text(
                     theme,
-                    "Deseja baixar e instalar a atualização agora? O processo pode levar alguns minutos e mostra o progresso em tela cheia.",
+                    "Deseja baixar e instalar a atualização agora? O processo mostra o progresso em tela cheia e reinicia o computador ao final.",
                     11.0,
                     theme.text_muted(),
                 ),
