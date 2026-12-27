@@ -1460,10 +1460,26 @@ fn arch_packages() -> Vec<&'static str> {
     packages
 }
 
+/// Pacotes que podem ser substituídos por outra implementação já instalada.
+///
+/// No Arch, `rust` e `rustup` entram em conflito, então quem já tem o
+/// toolchain pelo pacote `rust` não precisa instalar `rustup`.
+const PACKAGE_ALTERNATIVES: &[(&str, &[&str])] = &[("rustup", &["rust", "cargo"])];
+
+fn package_satisfied(package: &str, installed: &HashSet<String>) -> bool {
+    if installed.contains(package) {
+        return true;
+    }
+    PACKAGE_ALTERNATIVES
+        .iter()
+        .find(|(name, _)| *name == package)
+        .is_some_and(|(_, alternatives)| alternatives.iter().any(|alt| installed.contains(*alt)))
+}
+
 fn missing_from_installed(installed: &HashSet<String>) -> Vec<&'static str> {
     arch_packages()
         .into_iter()
-        .filter(|package| !installed.contains(*package))
+        .filter(|package| !package_satisfied(package, installed))
         .collect()
 }
 
@@ -2547,5 +2563,17 @@ launcher = "fuzzel" # launcher padrão
         let args = pacman_args(&["sshfs", "openssh", "fuse3"]);
         assert_eq!(&args[..3], ["-S", "--needed", "--noconfirm"]);
         assert_eq!(&args[3..], ["sshfs", "openssh", "fuse3"]);
+    }
+
+    #[test]
+    fn rust_package_satisfies_rustup_dependency() {
+        let with_rust: HashSet<String> = ["rust"].into_iter().map(str::to_string).collect();
+        assert!(!missing_from_installed(&with_rust).contains(&"rustup"));
+
+        let with_rustup: HashSet<String> = ["rustup"].into_iter().map(str::to_string).collect();
+        assert!(!missing_from_installed(&with_rustup).contains(&"rustup"));
+
+        let neither = HashSet::new();
+        assert!(missing_from_installed(&neither).contains(&"rustup"));
     }
 }
