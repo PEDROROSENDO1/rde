@@ -1054,6 +1054,222 @@ fn apply_pila_launcher(text: &str, command: &str) -> Option<String> {
     Some(output)
 }
 
+fn split_line_ending(raw: &str) -> (&str, &str) {
+    if let Some(body) = raw.strip_suffix("\r\n") {
+        (body, "\r\n")
+    } else if let Some(body) = raw.strip_suffix('\n') {
+        (body, "\n")
+    } else {
+        (raw, "")
+    }
+}
+
+/// Migra ações antigas de `snap` no `[bindings]` do Pila para a sintaxe
+/// atual (`snap-toward <direção>`), ignorando comentários e outros valores.
+fn migrate_pila_snap_bindings(text: &str) -> Option<String> {
+    let mut output = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut in_bindings = false;
+
+    for raw in text.split_inclusive('\n') {
+        let (body, newline) = split_line_ending(raw);
+        let trimmed = body.trim_start();
+        if trimmed.starts_with('[') {
+            let table = trimmed[1..].split(']').next().unwrap_or("").trim();
+            in_bindings = !trimmed.starts_with("[[") && table == "bindings";
+            output.push_str(raw);
+            continue;
+        }
+        if in_bindings && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some(eq) = find_unquoted_eq(body) {
+                let rest = &body[eq + 1..];
+                let comment_at = find_unquoted_hash(rest).unwrap_or(rest.len());
+                let value_part = &rest[..comment_at];
+                let value_trimmed = value_part.trim();
+                let replacement = match value_trimmed {
+                    "\"snap left\"" | "'snap left'" => Some("\"snap-toward left\""),
+                    "\"snap right\"" | "'snap right'" => Some("\"snap-toward right\""),
+                    "\"snap up\"" | "'snap up'" => Some("\"snap-toward up\""),
+                    "\"snap down\"" | "'snap down'" => Some("\"snap-toward down\""),
+                    _ => None,
+                };
+                if let Some(replacement) = replacement {
+                    let leading = &value_part[..value_part.len() - value_part.trim_start().len()];
+                    let trailing = &value_part[value_part.trim_end().len()..];
+                    output.push_str(&body[..eq + 1]);
+                    output.push_str(leading);
+                    output.push_str(replacement);
+                    output.push_str(trailing);
+                    output.push_str(&rest[comment_at..]);
+                    output.push_str(newline);
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        output.push_str(raw);
+    }
+
+    changed.then_some(output)
+}
+
+/// Final do valor TOML que começa em `text` (array, string ou escalar).
+fn toml_value_end(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let first = bytes.iter().position(|b| !b.is_ascii_whitespace())?;
+    if first >= bytes.len() {
+        return None;
+    }
+    if bytes[first] == b'[' {
+        let mut depth = 0usize;
+        let mut quote = None;
+        let mut escaped = false;
+        let mut comment = false;
+        for (idx, ch) in text[first..].char_indices() {
+            if comment {
+                if ch == '\n' {
+                    comment = false;
+                }
+                continue;
+            }
+            match quote {
+                Some('"') => {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == '"' {
+                        quote = None;
+                    }
+                }
+                Some('\'') => {
+                    if ch == '\'' {
+                        quote = None;
+                    }
+                }
+                Some(_) => {}
+                None => match ch {
+                    '"' | '\'' => quote = Some(ch),
+                    '#' => comment = true,
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            return Some(first + idx + ch.len_utf8());
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        return None;
+    }
+    if bytes[first] == b'"' || bytes[first] == b'\'' {
+        let quote = bytes[first] as char;
+        let mut escaped = false;
+        for (idx, ch) in text[first + 1..].char_indices() {
+            if quote == '"' {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    return Some(first + 1 + idx + 1);
+                }
+            } else if ch == quote {
+                return Some(first + 1 + idx + 1);
+            }
+        }
+        return None;
+    }
+    let end = text[first..]
+        .find(|ch: char| ch == '\n' || ch == '\r' || ch == '#')
+        .map(|pos| first + pos)
+        .unwrap_or(text.len());
+    Some(text[first..end].trim_end().len() + first)
+}
+
+/// Intervalo do valor de uma atribuição no nível raiz (`autostart = ...`).
+fn root_assignment_value_range(text: &str, wanted_key: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    for raw in text.split_inclusive('\n') {
+        let (body, _) = split_line_ending(raw);
+        let trimmed = body.trim_start();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            if let Some(eq) = find_unquoted_eq(body) {
+                let key = body[..eq].trim();
+                let key = if key.len() >= 2
+                    && ((key.starts_with('"') && key.ends_with('"'))
+                        || (key.starts_with('\'') && key.ends_with('\'')))
+                {
+                    &key[1..key.len() - 1]
+                } else {
+                    key
+                };
+                if key == wanted_key {
+                    let start = offset + eq + 1;
+                    let lead = text[start..].len() - text[start..].trim_start().len();
+                    let value_start = start + lead;
+                    let end = toml_value_end(&text[value_start..])? + value_start;
+                    return Some((value_start, end));
+                }
+            }
+        }
+        offset += raw.len();
+    }
+    None
+}
+
+/// Remove apenas entradas legadas do shell PenguinDE do `autostart` raiz,
+/// preservando outras entradas e o restante do arquivo.
+fn migrate_pila_autostart(text: &str) -> Option<String> {
+    let parsed: toml::Value = toml::from_str(text).ok()?;
+    let autostart = parsed.get("autostart")?.as_array()?;
+    let kept: Vec<toml::Value> = autostart
+        .iter()
+        .filter(|entry| {
+            let Some(value) = entry.as_str() else {
+                return true;
+            };
+            value.trim() != "penguimde"
+        })
+        .cloned()
+        .collect();
+    if kept.len() == autostart.len() {
+        return None;
+    }
+    let (start, end) = root_assignment_value_range(text, "autostart")?;
+    let replacement = toml::Value::Array(kept).to_string();
+    let mut output = String::with_capacity(text.len() + replacement.len());
+    output.push_str(&text[..start]);
+    output.push_str(&replacement);
+    output.push_str(&text[end..]);
+    Some(output)
+}
+
+/// Atualiza o `config.toml` do Pila para o RocketDesktop: launcher do RDE,
+/// bindings `snap` antigos e remoção do autostart legado do PenguinDE.
+fn apply_pila_config(text: &str, command: &str) -> Option<String> {
+    let mut output = text.to_string();
+    let mut changed = false;
+    if let Some(next) = apply_pila_launcher(&output, command) {
+        output = next;
+        changed = true;
+    }
+    if let Some(next) = migrate_pila_snap_bindings(&output) {
+        output = next;
+        changed = true;
+    }
+    if let Some(next) = migrate_pila_autostart(&output) {
+        output = next;
+        changed = true;
+    }
+    changed.then_some(output)
+}
+
 fn build_pila_config_action(
     paths: &InstallPaths,
     config_path: &Path,
@@ -1066,7 +1282,7 @@ fn build_pila_config_action(
     } else {
         String::new()
     };
-    let Some(contents) = apply_pila_launcher(&existing, &command) else {
+    let Some(contents) = apply_pila_config(&existing, &command) else {
         return Ok(None);
     };
     Ok(Some(Action {
@@ -2485,6 +2701,63 @@ launcher = "fuzzel" # launcher padrão
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn pila_config_migrates_legacy_penguin_config() {
+        let original = r#"# Pila mínimo: só compositor + PenguinDE por cima.
+# Sem pila-bar, sem pila-launcher, sem pila-osd, sem pila-shot.
+
+mod = "super"
+
+# O shell do PenguinDE é o que sobe junto com o Pila.
+autostart = ["penguimde"]
+
+# Sem launcher do Pila (o PenguinDE tem o dele).
+launcher = "/usr/local/bin/rde toggle-launcher"
+
+[bindings]
+"Mod+Return"      = "terminal"
+"Mod+Left"        = "snap left"
+"Mod+Right"       = "snap right"
+"Mod+Up"          = "snap up"
+"Mod+Down"        = "snap down"
+"#;
+        let command = "/usr/local/bin/rde toggle-launcher";
+        let updated = apply_pila_config(original, command).unwrap();
+        assert!(updated.contains("autostart = []"));
+        assert!(updated.contains("\"Mod+Left\"        = \"snap-toward left\""));
+        assert!(updated.contains("\"Mod+Right\"       = \"snap-toward right\""));
+        assert!(updated.contains("\"Mod+Up\"          = \"snap-toward up\""));
+        assert!(updated.contains("\"Mod+Down\"        = \"snap-toward down\""));
+        assert!(updated.contains("# Sem launcher do Pila"));
+        assert!(!updated.contains("\"snap left\""));
+        let parsed: toml::Table = updated.parse().unwrap();
+        assert_eq!(
+            parsed
+                .get("autostart")
+                .and_then(toml::Value::as_array)
+                .map(Vec::is_empty),
+            Some(true)
+        );
+        assert_eq!(
+            parsed.get("launcher").and_then(toml::Value::as_str),
+            Some(command)
+        );
+        assert!(apply_pila_config(&updated, command).is_none());
+    }
+
+    #[test]
+    fn pila_config_migration_preserves_other_autostart_and_commands() {
+        let original = r#"autostart = ["penguimde", "swaybg"]
+[bindings]
+"Mod+Left" = "snap left" # comentário
+"Print" = "spawn echo \"snap left\""
+"#;
+        let updated = apply_pila_config(original, "/opt/rde/bin/rde toggle-launcher").unwrap();
+        assert!(updated.contains("autostart = [\"swaybg\"]"));
+        assert!(updated.contains("\"Mod+Left\" = \"snap-toward left\" # comentário"));
+        assert!(updated.contains("\"Print\" = \"spawn echo \\\"snap left\\\"\""));
     }
 
     #[test]

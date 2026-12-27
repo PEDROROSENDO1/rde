@@ -312,9 +312,11 @@ Características:
 - instala sessão Wayland (`extra/rde-session`, `extra/desktop/rde.desktop`) e
   os `.desktop` de apps presentes, reescrevendo o `Exec=` para o caminho
   absoluto do binário instalado (essencial em `--user`/`--prefix`);
-- aponta `launcher` em `~/.config/pila/config.toml` para
-  `<prefixo>/bin/rde toggle-launcher`, preservando comentários e o restante do
-  arquivo (sob `sudo`, usa o usuário original e ajusta a posse);
+- atualiza `~/.config/pila/config.toml` para o RDE: aponta `launcher` para
+  `<prefixo>/bin/rde toggle-launcher`, migra bindings `snap <direção>` para
+  `snap-toward <direção>` e remove `penguimde` do `autostart` legado,
+  preservando comentários e o restante do arquivo (sob `sudo`, usa o usuário
+  original e ajusta a posse);
 - `--dry-run`, `--yes`, `--uninstall`, `--no-desktop`, `--check-deps` e
   `--install-deps` (alias `--install-packages`);
 - `--uninstall`, `--check-deps` e `--install-deps` não exigem o repositório;
