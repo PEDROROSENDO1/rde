@@ -38,6 +38,20 @@ fn build_marker() -> &'static str {
     std::hint::black_box(BUILD_COMMIT_MARKER)
 }
 
+/// Commit embutido nesta compilação, extraído do marcador textual.
+///
+/// Além de fornecer o valor, referencia [`build_marker`] em código realmente
+/// alcançável pelo shell/updater: sem isso o linker descarta a constante
+/// `BUILD_COMMIT_MARKER` dos binários que não chamam [`current_label`] (era o
+/// caso do `rde-shell`), e a verificação nunca encontra o marcador no binário
+/// instalado, passando a tratar a instalação como `unknown` para sempre.
+fn embedded_commit() -> &'static str {
+    build_marker()
+        .strip_prefix(BUILD_MARKER_PREFIX)
+        .filter(|commit| !commit.is_empty())
+        .unwrap_or(CURRENT_COMMIT)
+}
+
 const DEFAULT_REPO: &str = "PEDROROSENDO1/rde";
 const DEFAULT_RPILA_REPO: &str = "PEDROROSENDO1/rpila";
 const PROGRESS_FILE: &str = "update-progress.json";
@@ -346,9 +360,7 @@ fn update_log(message: impl AsRef<str>) {
 
 /// Rótulo curto da versão/commit atual, usado na aba Sobre.
 pub fn current_label() -> String {
-    let commit = build_marker()
-        .strip_prefix(BUILD_MARKER_PREFIX)
-        .unwrap_or(CURRENT_COMMIT);
+    let commit = embedded_commit();
     if commit.is_empty() || commit == "unknown" {
         format!("v{CURRENT_VERSION}")
     } else {
@@ -385,9 +397,14 @@ fn read_build_stamp(path: &Path) -> Option<String> {
 /// Commit da instalação de `rde` em disco no prefixo resolvido. Binário
 /// existente sem marcador é tratado como `unknown` para forçar atualização.
 fn installed_rde_commit() -> Option<String> {
-    let bin_dir = current_bin_dir();
+    installed_rde_commit_in(&current_bin_dir())
+}
+
+fn installed_rde_commit_in(bin_dir: &Path) -> Option<String> {
     let mut found_binary = false;
-    for name in ["rde-shell", "rde"] {
+    // Procura o marcador no shell e, como fallback, nos outros binários do
+    // mesmo pacote (versões antigas podiam ter o marcador só no Settings).
+    for name in ["rde-shell", "rde-settings", "rde"] {
         let path = bin_dir.join(name);
         if !path.is_file() {
             continue;
@@ -538,7 +555,7 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
             err
         })?;
     let current_rde_commit =
-        installed_rde_commit().unwrap_or_else(|| CURRENT_COMMIT.to_string());
+        installed_rde_commit().unwrap_or_else(|| embedded_commit().to_string());
     let rde_changed = !is_same_commit(&current_rde_commit, &latest_commit);
     let download_url = format!("https://github.com/{repo}/archive/{latest_commit}.tar.gz");
 
@@ -586,18 +603,27 @@ pub fn check_for_update() -> Result<UpdateInfo, String> {
     })
 }
 
-/// Caminho do binário `pila` instalado, procurado primeiro no `PATH`.
+/// Caminho do binário `pila` instalado. Prefere o mesmo prefixo dos binários
+/// do `rde` (onde a atualização realmente deve instalar) e só depois o `PATH`,
+/// para não detectar/atualizar um `pila` antigo de outro diretório.
 fn installed_pila_path() -> Option<PathBuf> {
+    let bin_dir = current_bin_dir();
+    let candidate = bin_dir.join("pila");
+    if candidate.is_file() {
+        return Some(candidate);
+    }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
+            if dir == bin_dir {
+                continue;
+            }
             let candidate = dir.join("pila");
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-    let candidate = current_bin_dir().join("pila");
-    candidate.is_file().then_some(candidate)
+    None
 }
 
 fn installed_pila_commit(path: &Path) -> Option<String> {
@@ -1003,6 +1029,7 @@ fn run_install(
     if rde_needed {
         let (base, width) = if rpila_needed { (45, 55) } else { (0, 100) };
         install_rde_component(info, work_dir, shutdown_after, base, width, emitter)?;
+        verify_installed_rde_commit(&info.latest_commit)?;
         updated.push(format!(
             "RocketDesktop {} ({})",
             info.current_version,
@@ -1171,11 +1198,52 @@ fn install_rpila_component(
     install_rpila_binary(
         &repo_dir,
         &target_dir,
+        commit,
         shutdown_after,
         base,
         width,
         emitter,
     )
+}
+
+fn verify_installed_rde_commit(expected: &str) -> Result<(), String> {
+    let bin_dir = current_bin_dir();
+    match installed_rde_commit_in(&bin_dir) {
+        Some(current) if is_same_commit(&current, expected) => {
+            update_log(format!(
+                "verificação pós-instalação do RocketDesktop ok: {current} (esperado {expected})"
+            ));
+            Ok(())
+        }
+        Some(current) => Err(format!(
+            "o RocketDesktop instalado em {} continua no commit {current}, mas o esperado era {expected}",
+            bin_dir.display()
+        )),
+        None => Err(format!(
+            "nenhum binário do RocketDesktop foi encontrado em {} após a instalação",
+            bin_dir.display()
+        )),
+    }
+}
+
+fn verify_installed_pila_commit(path: &Path, expected: &str) -> Result<(), String> {
+    match installed_pila_commit(path) {
+        Some(current) if is_same_commit(&current, expected) => {
+            update_log(format!(
+                "verificação pós-instalação do rpila ok: {} -> {current} (esperado {expected})",
+                path.display()
+            ));
+            Ok(())
+        }
+        Some(current) => Err(format!(
+            "o rpila instalado em {} continua no commit {current}, mas o esperado era {expected}",
+            path.display()
+        )),
+        None => Err(format!(
+            "não foi possível ler o commit do rpila instalado em {} após a instalação",
+            path.display()
+        )),
+    }
 }
 
 fn download_update(
@@ -1482,6 +1550,7 @@ fn install_built(
 fn install_rpila_binary(
     repo_dir: &Path,
     target_dir: &Path,
+    expected_commit: &str,
     shutdown_after: bool,
     base: u8,
     width: u8,
@@ -1609,6 +1678,8 @@ fn install_rpila_binary(
         install_binary_file(&source, &dest)
             .map_err(|err| format!("falha ao instalar o rpila em {}: {err}", dest.display()))?;
     }
+
+    verify_installed_pila_commit(&dest, expected_commit)?;
 
     emitter.emit(UpdateProgress::new(
         UpdateStage::Installing,
@@ -1919,6 +1990,37 @@ mod tests {
         assert_eq!(summary, "Add updater");
         assert_eq!(date.as_deref(), Some("2026-12-25T12:00:00Z"));
         assert!(parse_latest_commit("[]").is_err());
+    }
+
+    #[test]
+    fn build_marker_is_available_for_installed_commit_detection() {
+        assert!(build_marker().starts_with(BUILD_MARKER_PREFIX));
+        let commit = build_marker()
+            .strip_prefix(BUILD_MARKER_PREFIX)
+            .unwrap();
+        assert_eq!(embedded_commit(), commit);
+    }
+
+    #[test]
+    fn detects_installed_commit_from_fallback_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("rde-shell"), b"ELF sem marcador").unwrap();
+        fs::write(
+            dir.path().join("rde-settings"),
+            b"ELF rde-build-commit:abcdef1234567890 rest",
+        )
+        .unwrap();
+        assert_eq!(
+            installed_rde_commit_in(dir.path()).as_deref(),
+            Some("abcdef1234567890")
+        );
+
+        let legacy = tempfile::tempdir().unwrap();
+        fs::write(legacy.path().join("rde-shell"), b"ELF sem marcador").unwrap();
+        assert_eq!(
+            installed_rde_commit_in(legacy.path()).as_deref(),
+            Some("unknown")
+        );
     }
 
     #[test]
