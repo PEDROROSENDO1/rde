@@ -1,123 +1,28 @@
 //! Estado, mensagens e efeitos do terminal do RocketDesktop.
 //!
-//! Cada aba possui histórico, buffer de saída, `cwd`, scroll e rascunho de
-//! entrada próprios. O filesystem virtual é compartilhado entre as abas via
-//! `Arc<Mutex<VirtualFs>>`. Toda a lógica de comandos fica aqui; a view apenas
-//! desenha o estado.
+//! Cada aba é uma sessão real em um pseudo-terminal (PTY) executando o shell
+//! do usuário. A emulação VT (cores, cursor, tela alternativa, histórico,
+//! seleção, mouse e redimensionamento) é feita pelo `alacritty_terminal` via
+//! `iced_term`; este módulo só conecta abas, atalhos, tema e ciclo de vida.
 
 use crate::config::{self, TerminalConfig};
-use crate::vfs::{HOME, VirtualFs};
-use chrono::Local;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::operation::{self, RelativeOffset};
-use iced::{Subscription, Task, window};
+use iced::widget::operation;
+use iced::{Font, Subscription, Task, window};
+use iced_term::actions::Action as TerminalWidgetAction;
+use iced_term::bindings::{BindingAction, InputKind, KeyboardBinding};
+use iced_term::settings::{BackendSettings, FontSettings, Settings, ThemeSettings};
+use iced_term::{
+    ColorPalette, Command as TerminalCommand, Event as TerminalEvent, TermMode, Terminal,
+};
 use rde_core::ThemeMode;
 use rde_ui::RdeTheme;
-use std::sync::{Arc, Mutex};
+use rde_ui::prelude::{color, color_rgba, mix};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
-pub const TERMINAL_INPUT_ID: &str = "rde_terminal_input";
 pub const RENAME_INPUT_ID: &str = "rde_terminal_rename";
-
-/// Identificador dinâmico do `scrollable` de cada aba. Usar o id da aba evita
-/// que duas abas compartilhem a mesma posição de rolagem no widget tree.
-pub fn scroll_id(tab_id: u64) -> iced::widget::Id {
-    format!("rde_terminal_scroll_{tab_id}").into()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LineKind {
-    Command,
-    Output,
-    Error,
-    Info,
-}
-
-#[derive(Debug, Clone)]
-pub struct OutputLine {
-    pub text: String,
-    pub kind: LineKind,
-}
-
-impl OutputLine {
-    fn new(kind: LineKind, text: impl Into<String>) -> Self {
-        Self {
-            kind,
-            text: text.into(),
-        }
-    }
-}
-
-/// Estado isolado de uma sessão de terminal.
-pub struct TerminalTab {
-    pub id: u64,
-    pub title: String,
-    pub cwd: String,
-    pub lines: Vec<OutputLine>,
-    pub history: Vec<String>,
-    pub history_index: Option<usize>,
-    pub history_draft: String,
-    pub input: String,
-    /// Offset relativo (0.0 = topo, 1.0 = fim) preservado ao trocar de aba.
-    pub scroll_y: f32,
-}
-
-impl TerminalTab {
-    fn new(id: u64, title: impl Into<String>) -> Self {
-        let mut tab = Self {
-            id,
-            title: title.into(),
-            cwd: HOME.to_string(),
-            lines: Vec::new(),
-            history: Vec::new(),
-            history_index: None,
-            history_draft: String::new(),
-            input: String::new(),
-            scroll_y: 1.0,
-        };
-        tab.lines.push(OutputLine::new(
-            LineKind::Info,
-            "RocketDesktop Terminal — digite `help` para ver os comandos.",
-        ));
-        tab
-    }
-
-    /// Prompt exibido antes do campo de entrada.
-    pub fn prompt(&self) -> String {
-        format!("user@virtual:{}$ ", self.cwd)
-    }
-
-    fn history_previous(&mut self) -> bool {
-        if self.history.is_empty() {
-            return false;
-        }
-        let next = match self.history_index {
-            None => {
-                self.history_draft = self.input.clone();
-                self.history.len() - 1
-            }
-            Some(0) => return false,
-            Some(index) => index - 1,
-        };
-        self.history_index = Some(next);
-        self.input = self.history[next].clone();
-        true
-    }
-
-    fn history_next(&mut self) -> bool {
-        let Some(index) = self.history_index else {
-            return false;
-        };
-        if index + 1 < self.history.len() {
-            self.history_index = Some(index + 1);
-            self.input = self.history[index + 1].clone();
-        } else {
-            self.history_index = None;
-            self.input = std::mem::take(&mut self.history_draft);
-        }
-        true
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct RenameDialog {
@@ -138,23 +43,11 @@ pub enum TabAction {
     RenameCancel,
 }
 
-/// Mensagens do terminal e do campo de comando.
-#[derive(Debug, Clone)]
-pub enum TerminalAction {
-    InputChanged(String),
-    Submit,
-    Clear,
-    Scrolled { tab_id: u64, y: f32 },
-}
-
 /// Atalhos globais capturados pela `Subscription` de teclado.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     NewTab,
     CloseTab,
-    Clear,
-    HistoryPrevious,
-    HistoryNext,
     Rename,
     Escape,
 }
@@ -163,12 +56,20 @@ pub enum Shortcut {
 #[derive(Debug, Clone)]
 pub enum Message {
     Tab(TabAction),
-    Terminal(TerminalAction),
     Shortcut(Shortcut),
+    TerminalEvent(TerminalEvent),
     ThemeToggled,
     HeaderBar(rde_ui::HeaderBarAction),
     WindowResolved(Option<window::Id>),
     WindowFocused(window::Id, bool),
+}
+
+/// Estado de uma aba: uma sessão de terminal real (PTY + emulador VT).
+pub struct TerminalTab {
+    pub id: u64,
+    pub title: String,
+    pub shell: String,
+    pub term: Terminal,
 }
 
 pub struct TerminalApp {
@@ -178,55 +79,8 @@ pub struct TerminalApp {
     pub rename: Option<RenameDialog>,
     pub theme_mode: ThemeMode,
     pub theme: RdeTheme,
-    fs: Arc<Mutex<VirtualFs>>,
     window: Option<window::Id>,
     pub window_focused: bool,
-}
-
-enum SubmitStep {
-    Close(u64),
-    Clear(u64),
-    Output(u64),
-}
-
-struct CommandOutcome {
-    lines: Vec<OutputLine>,
-    clear: bool,
-    exit: bool,
-}
-
-impl CommandOutcome {
-    fn output(lines: Vec<OutputLine>) -> Self {
-        Self {
-            lines,
-            clear: false,
-            exit: false,
-        }
-    }
-
-    fn error(message: impl Into<String>) -> Self {
-        Self::output(vec![OutputLine::new(LineKind::Error, message)])
-    }
-
-    fn text(kind: LineKind, message: impl Into<String>) -> Self {
-        Self::output(vec![OutputLine::new(kind, message)])
-    }
-
-    fn clear() -> Self {
-        Self {
-            lines: Vec::new(),
-            clear: true,
-            exit: false,
-        }
-    }
-
-    fn exit() -> Self {
-        Self {
-            lines: Vec::new(),
-            clear: false,
-            exit: true,
-        }
-    }
 }
 
 impl TerminalApp {
@@ -241,15 +95,13 @@ impl TerminalApp {
             rename: None,
             theme_mode,
             theme,
-            fs: Arc::new(Mutex::new(VirtualFs::new())),
             window: None,
             window_focused: true,
         };
-        app.open_tab_state();
-        let task = Task::batch([
-            app.focus_active_task(),
-            window::oldest().map(Message::WindowResolved),
-        ]);
+        let mut task = window::oldest().map(Message::WindowResolved);
+        if let Some(id) = app.open_tab_state() {
+            task = Task::batch([app.focus_tab_task(id), task]);
+        }
         (app, task)
     }
 
@@ -264,28 +116,19 @@ impl TerminalApp {
         self.tabs.get(self.active)
     }
 
-    pub fn subscription(_app: &TerminalApp) -> Subscription<Message> {
-        let events = iced::event::listen_with(|event, _status, window_id| match event {
-            iced::Event::Window(window::Event::Focused) => {
-                Some(Message::WindowFocused(window_id, true))
-            }
-            iced::Event::Window(window::Event::Unfocused) => {
-                Some(Message::WindowFocused(window_id, false))
-            }
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                map_shortcut(key.as_ref(), modifiers).map(Message::Shortcut)
-            }
-            _ => None,
-        });
-        let resize = window::resize_events().map(|(id, _)| Message::WindowResolved(Some(id)));
-        Subscription::batch([events, resize])
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subscriptions = vec![global_events_subscription()];
+        for tab in &self.tabs {
+            subscriptions.push(tab.term.subscription().map(Message::TerminalEvent));
+        }
+        Subscription::batch(subscriptions)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => self.update_tab(action),
-            Message::Terminal(action) => self.update_terminal(action),
             Message::Shortcut(shortcut) => self.handle_shortcut(shortcut),
+            Message::TerminalEvent(event) => self.update_terminal_event(event),
             Message::ThemeToggled => {
                 self.toggle_theme();
                 Task::none()
@@ -319,7 +162,7 @@ impl TerminalApp {
                     Task::none()
                 }
             }
-            TabAction::Close(id) => self.close_tab(id),
+            TabAction::Close(id) => self.close_tab(id, false),
             TabAction::RenameStart(id) => self.start_rename(id),
             TabAction::RenameInput(value) => {
                 if let Some(dialog) = &mut self.rename {
@@ -336,31 +179,30 @@ impl TerminalApp {
         }
     }
 
-    fn update_terminal(&mut self, action: TerminalAction) -> Task<Message> {
+    fn update_terminal_event(&mut self, event: TerminalEvent) -> Task<Message> {
+        let TerminalEvent::BackendCall(term_id, cmd) = event;
+        let action = match self.tab_mut(term_id) {
+            Some(tab) => tab.term.handle(TerminalCommand::ProxyToBackend(cmd)),
+            None => return Task::none(),
+        };
+
         match action {
-            TerminalAction::InputChanged(value) => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.input = value;
-                    tab.history_index = None;
-                    tab.history_draft.clear();
+            TerminalWidgetAction::Shutdown => self.close_tab(term_id, true),
+            TerminalWidgetAction::ChangeTitle(title) => {
+                if let Some(tab) = self.tab_mut(term_id) {
+                    let title = title.trim();
+                    if !title.is_empty() {
+                        tab.title = title.to_string();
+                    }
                 }
                 Task::none()
             }
-            TerminalAction::Submit => self.submit_active(),
-            TerminalAction::Clear => self.clear_active(),
-            TerminalAction::Scrolled { tab_id, y } => {
-                if let Some(tab) = self.tab_mut(tab_id)
-                    && y.is_finite()
-                {
-                    tab.scroll_y = y.clamp(0.0, 1.0);
-                }
-                Task::none()
-            }
+            TerminalWidgetAction::Ignore => Task::none(),
         }
     }
 
     fn handle_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
-        // Com o diálogo de renomear aberto, só Escape e o próprio campo têm efeito.
+        // Com o diálogo de renomear aberto, só Escape tem efeito no app.
         if self.rename.is_some() {
             return match shortcut {
                 Shortcut::Escape => {
@@ -376,10 +218,7 @@ impl TerminalApp {
             Shortcut::CloseTab => self
                 .active_tab()
                 .map(|tab| tab.id)
-                .map_or(Task::none(), |id| self.close_tab(id)),
-            Shortcut::Clear => self.clear_active(),
-            Shortcut::HistoryPrevious => self.history_move(true),
-            Shortcut::HistoryNext => self.history_move(false),
+                .map_or(Task::none(), |id| self.close_tab(id, true)),
             Shortcut::Rename => self
                 .active_tab()
                 .map(|tab| tab.id)
@@ -392,30 +231,47 @@ impl TerminalApp {
         if self.rename.is_some() {
             return Task::none();
         }
-        let id = self.open_tab_state();
-        Task::batch([
-            operation::focus(TERMINAL_INPUT_ID),
-            operation::snap_to_end(scroll_id(id)),
-        ])
-    }
-
-    fn open_tab_state(&mut self) -> u64 {
-        let id = self.next_id;
-        self.next_id += 1;
-        let tab = TerminalTab::new(id, format!("Terminal {id}"));
-        self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
-        id
-    }
-
-    fn close_tab(&mut self, id: u64) -> Task<Message> {
-        // A última aba nunca é fechada; `exit` nela apenas limpa a saída.
-        if self.tabs.len() <= 1 {
-            return Task::none();
+        match self.open_tab_state() {
+            Some(id) => self.focus_tab_task(id),
+            None => Task::none(),
         }
+    }
+
+    fn open_tab_state(&mut self) -> Option<u64> {
+        let id = self.next_id;
+        let palette = palette_from_theme(&self.theme);
+        match spawn_terminal(id, palette) {
+            Ok((term, shell)) => {
+                self.next_id += 1;
+                self.tabs.push(TerminalTab {
+                    id,
+                    title: format!("Terminal {id}"),
+                    shell,
+                    term,
+                });
+                self.active = self.tabs.len() - 1;
+                Some(id)
+            }
+            Err(error) => {
+                tracing::error!(%error, "não foi possível iniciar uma sessão de terminal");
+                eprintln!("rde-terminal: {error}");
+                None
+            }
+        }
+    }
+
+    fn close_tab(&mut self, id: u64, close_window_on_last: bool) -> Task<Message> {
         let Some(index) = self.index_of(id) else {
             return Task::none();
         };
+        if self.tabs.len() <= 1 {
+            // A última aba só fecha junto com a janela (como no foot/gnome-console).
+            return if close_window_on_last {
+                self.close_window_task()
+            } else {
+                Task::none()
+            };
+        }
         if self
             .rename
             .as_ref()
@@ -430,6 +286,13 @@ impl TerminalApp {
             self.active = self.tabs.len() - 1;
         }
         self.focus_active_task()
+    }
+
+    fn close_window_task(&self) -> Task<Message> {
+        match self.window {
+            Some(id) => window::close(id),
+            None => window::latest().and_then(window::close),
+        }
     }
 
     fn start_rename(&mut self, id: u64) -> Task<Message> {
@@ -462,122 +325,18 @@ impl TerminalApp {
         self.focus_active_task()
     }
 
-    fn clear_active(&mut self) -> Task<Message> {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return Task::none();
-        };
-        tab.lines.clear();
-        tab.scroll_y = 0.0;
-        let id = tab.id;
-        Task::batch([
-            operation::focus(TERMINAL_INPUT_ID),
-            operation::snap_to(
-                scroll_id(id),
-                RelativeOffset {
-                    x: None,
-                    y: Some(0.0),
-                },
-            ),
-        ])
-    }
-
-    fn history_move(&mut self, previous: bool) -> Task<Message> {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            return Task::none();
-        };
-        let changed = if previous {
-            tab.history_previous()
-        } else {
-            tab.history_next()
-        };
-        if changed {
-            Task::batch([
-                operation::focus(TERMINAL_INPUT_ID),
-                operation::move_cursor_to_end(TERMINAL_INPUT_ID),
-            ])
-        } else {
-            Task::none()
-        }
-    }
-
-    fn submit_active(&mut self) -> Task<Message> {
-        let tab_count = self.tabs.len();
-        let fs = Arc::clone(&self.fs);
-
-        let step = {
-            let Some(tab) = self.tabs.get_mut(self.active) else {
-                return Task::none();
-            };
-            let raw = tab.input.trim().to_string();
-            tab.input.clear();
-            tab.history_index = None;
-            tab.history_draft.clear();
-
-            if raw.is_empty() {
-                return operation::focus(TERMINAL_INPUT_ID);
-            }
-
-            let prompt = tab.prompt();
-            tab.lines
-                .push(OutputLine::new(LineKind::Command, format!("{prompt}{raw}")));
-
-            if tab.history.last().map(|last| last != &raw).unwrap_or(true) {
-                tab.history.push(raw.clone());
-            }
-
-            let outcome = execute_command(&fs, tab, &raw);
-            if outcome.exit {
-                if tab_count > 1 {
-                    SubmitStep::Close(tab.id)
-                } else {
-                    tab.lines.clear();
-                    tab.scroll_y = 0.0;
-                    SubmitStep::Clear(tab.id)
-                }
-            } else if outcome.clear {
-                tab.lines.clear();
-                tab.scroll_y = 0.0;
-                SubmitStep::Clear(tab.id)
-            } else {
-                tab.lines.extend(outcome.lines);
-                tab.scroll_y = 1.0;
-                SubmitStep::Output(tab.id)
-            }
-        };
-
-        match step {
-            SubmitStep::Close(id) => self.close_tab(id),
-            SubmitStep::Clear(id) => Task::batch([
-                operation::focus(TERMINAL_INPUT_ID),
-                operation::snap_to(
-                    scroll_id(id),
-                    RelativeOffset {
-                        x: None,
-                        y: Some(0.0),
-                    },
-                ),
-            ]),
-            SubmitStep::Output(id) => Task::batch([
-                operation::focus(TERMINAL_INPUT_ID),
-                operation::snap_to_end(scroll_id(id)),
-            ]),
-        }
-    }
-
     fn focus_active_task(&self) -> Task<Message> {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return Task::none();
-        };
-        Task::batch([
-            operation::focus(TERMINAL_INPUT_ID),
-            operation::snap_to(
-                scroll_id(tab.id),
-                RelativeOffset {
-                    x: None,
-                    y: Some(tab.scroll_y.clamp(0.0, 1.0)),
-                },
-            ),
-        ])
+        match self.tabs.get(self.active) {
+            Some(tab) => operation::focus(tab.term.widget_id().clone()),
+            None => Task::none(),
+        }
+    }
+
+    fn focus_tab_task(&self, id: u64) -> Task<Message> {
+        match self.tab(id) {
+            Some(tab) => operation::focus(tab.term.widget_id().clone()),
+            None => Task::none(),
+        }
     }
 
     fn toggle_theme(&mut self) {
@@ -587,6 +346,11 @@ impl TerminalApp {
         };
         let tokens = config::builtin_theme(self.theme_mode);
         self.theme = RdeTheme::from_tokens(tokens.clone());
+        let palette = palette_from_theme(&self.theme);
+        for tab in &mut self.tabs {
+            tab.term
+                .handle(TerminalCommand::ChangeTheme(Box::new(palette.clone())));
+        }
         let config = TerminalConfig {
             theme_mode: self.theme_mode,
             ..TerminalConfig::default()
@@ -612,12 +376,100 @@ impl TerminalApp {
     }
 }
 
+fn global_events_subscription() -> Subscription<Message> {
+    let events = iced::event::listen_with(|event, _status, window_id| match event {
+        iced::Event::Window(window::Event::Focused) => {
+            Some(Message::WindowFocused(window_id, true))
+        }
+        iced::Event::Window(window::Event::Unfocused) => {
+            Some(Message::WindowFocused(window_id, false))
+        }
+        iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            map_shortcut(key.as_ref(), modifiers).map(Message::Shortcut)
+        }
+        _ => None,
+    });
+    let resize = window::resize_events().map(|(id, _)| Message::WindowResolved(Some(id)));
+    Subscription::batch([events, resize])
+}
+
+fn spawn_terminal(id: u64, palette: ColorPalette) -> Result<(Terminal, String), String> {
+    let candidates = shell_candidates();
+    let mut last_error = String::new();
+    for program in candidates {
+        let settings = terminal_settings(&program, palette.clone());
+        match Terminal::new(id, settings) {
+            Ok(mut term) => {
+                term.handle(TerminalCommand::AddBindings(reserved_bindings()));
+                return Ok((term, program));
+            }
+            Err(error) => last_error = format!("{program}: {error}"),
+        }
+    }
+    Err(format!(
+        "não foi possível iniciar nenhum shell ({last_error})"
+    ))
+}
+
+fn shell_candidates() -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Ok(shell) = std::env::var("SHELL") {
+        let shell = shell.trim().to_string();
+        if !shell.is_empty() {
+            candidates.push(shell);
+        }
+    }
+    for fallback in ["/bin/bash", "/bin/sh"] {
+        if !candidates.iter().any(|program| program == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+    candidates
+}
+
+fn terminal_settings(program: &str, palette: ColorPalette) -> Settings {
+    let mut env = HashMap::new();
+    env.insert("TERM".to_string(), "xterm-256color".to_string());
+    env.insert("COLORTERM".to_string(), "truecolor".to_string());
+    env.insert("TERM_PROGRAM".to_string(), "rde-terminal".to_string());
+
+    let working_directory = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir());
+
+    Settings {
+        font: FontSettings {
+            size: 14.0,
+            scale_factor: 1.25,
+            font_type: Font::MONOSPACE,
+        },
+        theme: ThemeSettings::new(Box::new(palette)),
+        backend: BackendSettings {
+            program: program.to_string(),
+            args: Vec::new(),
+            env,
+            working_directory,
+        },
+    }
+}
+
+/// Atalhos da UI que não devem chegar ao shell (o app trata na subscription).
+fn reserved_bindings() -> Vec<(KeyboardBinding, BindingAction)> {
+    iced_term::generate_bindings!(
+        KeyboardBinding;
+        "t", Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Ignore;
+        "w", Modifiers::SHIFT | Modifiers::COMMAND; BindingAction::Ignore;
+        F2; BindingAction::Ignore;
+    )
+}
+
 fn map_shortcut(key: Key<&str>, modifiers: Modifiers) -> Option<Shortcut> {
     let ctrl = modifiers.control();
     let shift = modifiers.shift();
     let alt = modifiers.alt();
 
-    if ctrl && !alt && !shift {
+    // Ctrl+Shift+T/W são atalhos da UI; Ctrl+T/W ficam para o shell.
+    if ctrl && shift && !alt {
         if let Key::Character(character) = key {
             if character.eq_ignore_ascii_case("t") {
                 return Some(Shortcut::NewTab);
@@ -625,219 +477,210 @@ fn map_shortcut(key: Key<&str>, modifiers: Modifiers) -> Option<Shortcut> {
             if character.eq_ignore_ascii_case("w") {
                 return Some(Shortcut::CloseTab);
             }
-            if character.eq_ignore_ascii_case("l") {
-                return Some(Shortcut::Clear);
-            }
         }
     }
 
     match key {
-        Key::Named(Named::F2) if !ctrl && !alt => Some(Shortcut::Rename),
+        Key::Named(Named::F2) if !ctrl && !alt && !shift => Some(Shortcut::Rename),
         Key::Named(Named::Escape) => Some(Shortcut::Escape),
-        Key::Named(Named::ArrowUp) if !ctrl && !alt && !shift => Some(Shortcut::HistoryPrevious),
-        Key::Named(Named::ArrowDown) if !ctrl && !alt && !shift => Some(Shortcut::HistoryNext),
         _ => None,
     }
 }
 
-fn execute_command(
-    fs: &Arc<Mutex<VirtualFs>>,
-    tab: &mut TerminalTab,
-    line: &str,
-) -> CommandOutcome {
-    let trimmed = line.trim();
-    let (command, rest) = match trimmed.find(char::is_whitespace) {
-        Some(index) => (&trimmed[..index], trimmed[index..].trim_start()),
-        None => (trimmed, ""),
+/// Converte os tokens do tema do RDE para a paleta do emulador de terminal.
+pub fn palette_from_theme(theme: &RdeTheme) -> ColorPalette {
+    let tokens = &theme.tokens;
+    let dark = theme.is_dark();
+    let bg = color_rgba(tokens.surfaces.window_bg_rgba);
+    let fg = color(tokens.text_rgb);
+    let red = color(tokens.surfaces.danger_rgb);
+    let green = color(tokens.surfaces.success_rgb);
+    let yellow = color(tokens.surfaces.warning_rgb);
+    let blue = color(tokens.accent_rgb);
+    let magenta = if dark {
+        iced::Color::from_rgb8(0xc6, 0x78, 0xdd)
+    } else {
+        iced::Color::from_rgb8(0x9b, 0x3f, 0xb5)
     };
+    let cyan = if dark {
+        iced::Color::from_rgb8(0x56, 0xb6, 0xc2)
+    } else {
+        iced::Color::from_rgb8(0x00, 0x7b, 0x8a)
+    };
+    let black = if dark {
+        mix(bg, fg, 0.15)
+    } else {
+        iced::Color::from_rgb8(0x1b, 0x1e, 0x23)
+    };
+    let white = iced::Color::from_rgb8(0xd8, 0xdc, 0xe3);
+    let bright_black = mix(fg, bg, 0.45);
 
-    match command {
-        "help" => CommandOutcome::output(
-            [
-                "Comandos disponíveis:",
-                "  help              lista os comandos",
-                "  clear             limpa a saída da aba",
-                "  echo <texto>      imprime o texto",
-                "  pwd               mostra o diretório atual",
-                "  ls [caminho]      lista arquivos e diretórios",
-                "  cd [dir]          muda de diretório",
-                "  cat <arquivo>     mostra o conteúdo do arquivo",
-                "  mkdir <dir>       cria um diretório",
-                "  touch <arquivo>   cria um arquivo vazio",
-                "  date              mostra a data e hora atuais",
-                "  whoami            mostra o usuário atual",
-                "  exit              fecha a aba (ou limpa, se for a última)",
-            ]
-            .into_iter()
-            .map(|text| OutputLine::new(LineKind::Output, text))
-            .collect(),
-        ),
-        "clear" => CommandOutcome::clear(),
-        "echo" => CommandOutcome::text(LineKind::Output, rest),
-        "pwd" => CommandOutcome::text(LineKind::Output, tab.cwd.clone()),
-        "ls" => match lock_fs(fs).and_then(|guard| guard.list(&tab.cwd, rest)) {
-            Ok(entries) => CommandOutcome::output(
-                entries
-                    .into_iter()
-                    .map(|entry| OutputLine::new(LineKind::Output, entry))
-                    .collect(),
-            ),
-            Err(error) => CommandOutcome::error(error),
-        },
-        "cd" => {
-            let result = lock_fs(fs).and_then(|guard| guard.change_dir(&tab.cwd, rest));
-            match result {
-                Ok(path) => {
-                    tab.cwd = path;
-                    CommandOutcome::output(Vec::new())
-                }
-                Err(error) => CommandOutcome::error(error),
-            }
-        }
-        "cat" => match lock_fs(fs).and_then(|guard| guard.read_file(&tab.cwd, rest)) {
-            Ok(contents) => CommandOutcome::output(
-                contents
-                    .lines()
-                    .map(|line| OutputLine::new(LineKind::Output, line.to_string()))
-                    .collect(),
-            ),
-            Err(error) => CommandOutcome::error(error),
-        },
-        "mkdir" => match lock_fs_mut(fs).and_then(|mut guard| guard.make_dir(&tab.cwd, rest)) {
-            Ok(()) => CommandOutcome::output(Vec::new()),
-            Err(error) => CommandOutcome::error(error),
-        },
-        "touch" => match lock_fs_mut(fs).and_then(|mut guard| guard.touch(&tab.cwd, rest)) {
-            Ok(()) => CommandOutcome::output(Vec::new()),
-            Err(error) => CommandOutcome::error(error),
-        },
-        "date" => CommandOutcome::text(
-            LineKind::Output,
-            Local::now().format("%a %b %d %H:%M:%S %Z %Y").to_string(),
-        ),
-        "whoami" => CommandOutcome::text(LineKind::Output, "user"),
-        "exit" => CommandOutcome::exit(),
-        "" => CommandOutcome::output(Vec::new()),
-        other => CommandOutcome::error(format!("comando não encontrado: {other}")),
+    let lighten = |c: iced::Color| mix(c, iced::Color::WHITE, if dark { 0.25 } else { 0.15 });
+    let dim = |c: iced::Color| mix(c, bg, 0.4);
+
+    palette_fields(
+        bg,
+        fg,
+        black,
+        red,
+        green,
+        yellow,
+        blue,
+        magenta,
+        cyan,
+        white,
+        bright_black,
+        lighten(red),
+        lighten(green),
+        lighten(yellow),
+        lighten(blue),
+        lighten(magenta),
+        lighten(cyan),
+        lighten(white),
+        mix(fg, bg, 0.35),
+        dim(black),
+        dim(red),
+        dim(green),
+        dim(yellow),
+        dim(blue),
+        dim(magenta),
+        dim(cyan),
+        dim(white),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn palette_fields(
+    background: iced::Color,
+    foreground: iced::Color,
+    black: iced::Color,
+    red: iced::Color,
+    green: iced::Color,
+    yellow: iced::Color,
+    blue: iced::Color,
+    magenta: iced::Color,
+    cyan: iced::Color,
+    white: iced::Color,
+    bright_black: iced::Color,
+    bright_red: iced::Color,
+    bright_green: iced::Color,
+    bright_yellow: iced::Color,
+    bright_blue: iced::Color,
+    bright_magenta: iced::Color,
+    bright_cyan: iced::Color,
+    bright_white: iced::Color,
+    dim_foreground: iced::Color,
+    dim_black: iced::Color,
+    dim_red: iced::Color,
+    dim_green: iced::Color,
+    dim_yellow: iced::Color,
+    dim_blue: iced::Color,
+    dim_magenta: iced::Color,
+    dim_cyan: iced::Color,
+    dim_white: iced::Color,
+) -> ColorPalette {
+    ColorPalette {
+        foreground: hex(foreground),
+        background: hex(background),
+        black: hex(black),
+        red: hex(red),
+        green: hex(green),
+        yellow: hex(yellow),
+        blue: hex(blue),
+        magenta: hex(magenta),
+        cyan: hex(cyan),
+        white: hex(white),
+        bright_black: hex(bright_black),
+        bright_red: hex(bright_red),
+        bright_green: hex(bright_green),
+        bright_yellow: hex(bright_yellow),
+        bright_blue: hex(bright_blue),
+        bright_magenta: hex(bright_magenta),
+        bright_cyan: hex(bright_cyan),
+        bright_white: hex(bright_white),
+        bright_foreground: None,
+        dim_foreground: hex(dim_foreground),
+        dim_black: hex(dim_black),
+        dim_red: hex(dim_red),
+        dim_green: hex(dim_green),
+        dim_yellow: hex(dim_yellow),
+        dim_blue: hex(dim_blue),
+        dim_magenta: hex(dim_magenta),
+        dim_cyan: hex(dim_cyan),
+        dim_white: hex(dim_white),
     }
 }
 
-fn lock_fs(fs: &Arc<Mutex<VirtualFs>>) -> Result<std::sync::MutexGuard<'_, VirtualFs>, String> {
-    fs.lock()
-        .map_err(|_| "filesystem virtual indisponível".to_string())
-}
-
-fn lock_fs_mut(fs: &Arc<Mutex<VirtualFs>>) -> Result<std::sync::MutexGuard<'_, VirtualFs>, String> {
-    fs.lock()
-        .map_err(|_| "filesystem virtual indisponível".to_string())
+fn hex(color: iced::Color) -> String {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(color.r),
+        channel(color.g),
+        channel(color.b)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn app_with_one_tab() -> TerminalApp {
-        let mut app = TerminalApp {
-            tabs: Vec::new(),
-            active: 0,
-            next_id: 1,
-            rename: None,
-            theme_mode: ThemeMode::Dark,
-            theme: RdeTheme::from_tokens(config::builtin_theme(ThemeMode::Dark)),
-            fs: Arc::new(Mutex::new(VirtualFs::new())),
-            window: None,
-            window_focused: true,
-        };
-        app.open_tab_state();
-        app
-    }
-
     #[test]
-    fn each_tab_has_isolated_cwd_history_and_output() {
-        let mut app = app_with_one_tab();
-        let first_id = app.tabs[0].id;
-
-        // Executa `cd Documents` na primeira aba.
-        app.tabs[0].input = "cd Documents".into();
-        let _ = app.submit_active();
-        assert_eq!(app.tabs[0].cwd, "/home/user/Documents");
-        assert!(app.tabs[0].history.contains(&"cd Documents".to_string()));
-
-        // Nova aba começa em HOME e sem histórico.
-        let _ = app.new_tab();
-        let second_id = app.tabs[1].id;
-        assert_ne!(first_id, second_id);
-        assert_eq!(app.tabs[1].cwd, HOME);
-        assert!(app.tabs[1].history.is_empty());
-        assert_eq!(app.tabs[1].lines.len(), 1);
-
-        // Voltar para a primeira preserva seu estado.
-        let _ = app.update(Message::Tab(TabAction::Select(first_id)));
-        assert_eq!(app.active, 0);
-        assert_eq!(app.tabs[0].cwd, "/home/user/Documents");
-    }
-
-    #[test]
-    fn last_tab_cannot_be_closed_and_exit_clears_it() {
-        let mut app = app_with_one_tab();
-        let id = app.tabs[0].id;
-        let _ = app.close_tab(id);
-        assert_eq!(app.tabs.len(), 1);
-
-        app.tabs[0].input = "echo ola".into();
-        let _ = app.submit_active();
-        assert!(app.tabs[0].lines.iter().any(|line| line.text == "ola"));
-
-        app.tabs[0].input = "exit".into();
-        let _ = app.submit_active();
-        assert_eq!(app.tabs.len(), 1);
-        assert!(app.tabs[0].lines.is_empty());
-    }
-
-    #[test]
-    fn history_navigation_restores_draft() {
-        let mut app = app_with_one_tab();
-        for command in ["echo um", "echo dois"] {
-            app.tabs[0].input = command.into();
-            let _ = app.submit_active();
-        }
-        app.tabs[0].input = "rascunho".into();
-        assert!(app.tabs[0].history_previous());
-        assert_eq!(app.tabs[0].input, "echo dois");
-        assert!(app.tabs[0].history_previous());
-        assert_eq!(app.tabs[0].input, "echo um");
-        assert!(!app.tabs[0].history_previous());
-        assert!(app.tabs[0].history_next());
-        assert_eq!(app.tabs[0].input, "echo dois");
-        assert!(app.tabs[0].history_next());
-        assert_eq!(app.tabs[0].input, "rascunho");
-    }
-
-    #[test]
-    fn virtual_fs_commands_work_through_execute_command() {
-        let mut app = app_with_one_tab();
-        let fs = Arc::clone(&app.fs);
-
-        app.tabs[0].input = "mkdir testes".into();
-        let _ = app.submit_active();
-        app.tabs[0].input = "touch testes/arquivo.txt".into();
-        let _ = app.submit_active();
-        app.tabs[0].input = "ls testes".into();
-        let _ = app.submit_active();
-        assert!(
-            app.tabs[0]
-                .lines
-                .iter()
-                .any(|line| line.text == "arquivo.txt")
+    fn shortcuts_use_ctrl_shift_and_leave_ctrl_letters_to_the_shell() {
+        let ctrl_shift = Modifiers::CTRL | Modifiers::SHIFT;
+        assert_eq!(
+            map_shortcut(Key::Character("t"), ctrl_shift),
+            Some(Shortcut::NewTab)
         );
-        assert!(fs.lock().unwrap().list(HOME, "testes").is_ok());
+        assert_eq!(
+            map_shortcut(Key::Character("w"), ctrl_shift),
+            Some(Shortcut::CloseTab)
+        );
+        assert_eq!(map_shortcut(Key::Character("t"), Modifiers::CTRL), None);
+        assert_eq!(map_shortcut(Key::Character("c"), Modifiers::CTRL), None);
+        assert_eq!(
+            map_shortcut(Key::Named(Named::F2), Modifiers::empty()),
+            Some(Shortcut::Rename)
+        );
+        assert_eq!(
+            map_shortcut(Key::Named(Named::Escape), Modifiers::empty()),
+            Some(Shortcut::Escape)
+        );
+    }
 
-        let outcome = execute_command(&fs, &mut app.tabs[0], "nao-existe");
-        assert!(
-            outcome
-                .lines
-                .iter()
-                .any(|line| line.kind == LineKind::Error)
+    #[test]
+    fn palette_uses_theme_background_and_valid_hex_colors() {
+        let theme = RdeTheme::from_tokens(config::builtin_theme(ThemeMode::Dark));
+        let palette = palette_from_theme(&theme);
+        for color in [
+            &palette.foreground,
+            &palette.background,
+            &palette.red,
+            &palette.bright_blue,
+            &palette.dim_white,
+        ] {
+            assert!(color.starts_with('#'));
+            assert_eq!(color.len(), 7);
+        }
+        assert_eq!(
+            palette.background,
+            hex(color_rgba(theme.tokens.surfaces.window_bg_rgba))
+        );
+        assert_ne!(palette.foreground, palette.background);
+    }
+
+    #[test]
+    fn terminal_settings_force_term_and_truecolor() {
+        let theme = RdeTheme::from_tokens(config::builtin_theme(ThemeMode::Dark));
+        let settings = terminal_settings("/bin/sh", palette_from_theme(&theme));
+        assert_eq!(settings.backend.program, "/bin/sh");
+        assert_eq!(
+            settings.backend.env.get("TERM").map(String::as_str),
+            Some("xterm-256color")
+        );
+        assert_eq!(
+            settings.backend.env.get("COLORTERM").map(String::as_str),
+            Some("truecolor")
         );
     }
 }

@@ -51,6 +51,9 @@ iced = {
     ],
 }
 iced-shadcn = "=0.5.1"
+# Widget de terminal (alacritty_terminal + canvas do iced), vendorizado em
+# vendor/iced_term com correções locais de teclado/foco.
+iced_term = "0.8.0"
 iced_layershell = { version = "=0.18.0", default-features = false }
 mimalloc = "0.1.52"
 notify = "9.0.0"
@@ -121,3 +124,6 @@ clipboard_wayland = { path = "vendor/clipboard_wayland" }
 # SVG do tema de ícones que traga esses atributos. O patch local aplica a
 # correção upstream (adiciona MarkerStart/Mid/End à lista `is_possible_none`).
 usvg = { path = "vendor/usvg" }
+# iced_term 0.8.0: correções locais de teclado (Ctrl/Alt/bindings), supressão
+# de atalhos da própria UI e encerramento limpo da subscription ao fechar aba.
+iced_term = { path = "vendor/iced_term" }

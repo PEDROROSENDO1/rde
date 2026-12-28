@@ -1,18 +1,12 @@
 //! Views do terminal do RocketDesktop.
 //!
-//! As funções aqui são puras sobre `TerminalApp`: nenhuma executa comandos ou
-//! altera o filesystem. A barra de abas vem do componente compartilhado
-//! `rde_ui::tab_bar`; o restante usa os widgets e tokens do design system.
+//! As funções aqui são puras sobre `TerminalApp`: o widget `iced_term`
+//! desenha o grid e trata teclado/mouse; a barra de abas vem do componente
+//! compartilhado `rde_ui::tab_bar`.
 
-use crate::app::{
-    LineKind, Message, OutputLine, RENAME_INPUT_ID, RenameDialog, TERMINAL_INPUT_ID, TabAction,
-    TerminalAction, TerminalApp, scroll_id,
-};
-use iced::widget::text::Wrapping;
-use iced::widget::{
-    Space, column, container, opaque, row, scrollable, stack, text as iced_text, text_input,
-};
-use iced::{Alignment, Background, Element, Font, Length, Padding};
+use crate::app::{Message, RENAME_INPUT_ID, RenameDialog, TabAction, TerminalApp};
+use iced::widget::{Space, column, container, opaque, row, stack, text_input};
+use iced::{Alignment, Background, Element, Length, Padding};
 use rde_core::ThemeMode;
 use rde_ui::icons;
 use rde_ui::prelude::*;
@@ -20,7 +14,7 @@ use rde_ui::prelude::*;
 pub fn view(app: &TerminalApp) -> Element<'_, Message> {
     let theme = &app.theme;
 
-    // CSD: barra de título própria no topo; o cwd e os botões da antiga
+    // CSD: barra de título própria no topo; o shell e os botões da antiga
     // toolbar do app ficam no slot central da HeaderBar.
     let header = header_bar(
         theme,
@@ -67,9 +61,20 @@ pub fn view(app: &TerminalApp) -> Element<'_, Message> {
     }
 }
 
-/// Conteúdo do slot central da HeaderBar: cwd + ações da antiga toolbar.
+/// Conteúdo do slot central da HeaderBar: shell ativo + ações da toolbar.
 fn toolbar<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, Message> {
-    let cwd = app.active_tab().map(|tab| tab.cwd.as_str()).unwrap_or("/");
+    let shell_label = app
+        .active_tab()
+        .map(|tab| {
+            let shell = tab
+                .shell
+                .rsplit('/')
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&tab.shell);
+            format!("{shell} · PTY")
+        })
+        .unwrap_or_else(|| "Nenhuma sessão".to_string());
 
     let theme_icon = if app.theme_mode == ThemeMode::Dark {
         icons::sun()
@@ -86,14 +91,6 @@ fn toolbar<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, Message
         ),
         icon_button(
             theme,
-            icons::eraser().clone(),
-            Some("Limpar aba (Ctrl+L)"),
-            false,
-            Some(Message::Terminal(TerminalAction::Clear)),
-            30.0,
-        ),
-        icon_button(
-            theme,
             theme_icon.clone(),
             Some("Alternar tema claro/escuro"),
             false,
@@ -106,12 +103,7 @@ fn toolbar<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, Message
 
     container(
         row![
-            text(
-                theme,
-                format!("user@virtual · {cwd}"),
-                11.0,
-                theme.text_muted()
-            ),
+            text(theme, shell_label, 11.0, theme.text_muted()),
             Space::new().width(Length::Fill),
             right,
         ]
@@ -140,9 +132,9 @@ fn tabs<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, Message> {
             on_close: can_close.then(|| Message::Tab(TabAction::Close(tab.id))),
             rename_tooltip: Some("Renomear aba (F2)"),
             close_tooltip: Some(if can_close {
-                "Fechar aba (Ctrl+W)"
+                "Fechar aba (Ctrl+Shift+W)"
             } else {
-                "A última aba não pode ser fechada"
+                "A última aba fecha com a janela"
             }),
         })
         .collect();
@@ -152,7 +144,7 @@ fn tabs<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, Message> {
         TabBarProps {
             items,
             on_new: Some(Message::Tab(TabAction::New)),
-            new_tooltip: Some("Nova aba (Ctrl+T)"),
+            new_tooltip: Some("Nova aba (Ctrl+Shift+T)"),
         },
     )
 }
@@ -161,7 +153,7 @@ fn terminal_body<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, M
     let Some(tab) = app.active_tab() else {
         return container(text(
             theme,
-            "Nenhuma aba aberta. Use Ctrl+T para criar uma.",
+            "Nenhuma aba aberta. Use Ctrl+Shift+T para iniciar um shell.",
             13.0,
             theme.text_muted(),
         ))
@@ -172,97 +164,17 @@ fn terminal_body<'a>(theme: &'a RdeTheme, app: &'a TerminalApp) -> Element<'a, M
         .into();
     };
 
-    let mut output = column![]
-        .spacing(2)
-        .width(Length::Fill)
-        .padding(Padding::from([12.0, 14.0]));
-    for line in &tab.lines {
-        output = output.push(output_line(theme, line));
-    }
-
-    let tab_id = tab.id;
-    let scroll = scrollable(output)
-        .id(scroll_id(tab.id))
+    container(iced_term::TerminalView::show(&tab.term).map(Message::TerminalEvent))
         .width(Length::Fill)
         .height(Length::Fill)
-        .on_scroll(move |viewport| {
-            let y = viewport.relative_offset().y;
-            Message::Terminal(TerminalAction::Scrolled {
-                tab_id,
-                y: if y.is_finite() { y } else { 1.0 },
-            })
-        })
-        .direction(style::thin_scrollbar())
-        .style(terminal_scroll_style(theme));
-
-    let input = text_input("Digite um comando…", &tab.input)
-        .id(TERMINAL_INPUT_ID)
-        .font(Font::MONOSPACE)
-        .size(style::INPUT_TEXT_SIZE)
-        .line_height(style::INPUT_LINE_HEIGHT)
-        .padding(style::INPUT_PADDING_COMPACT)
-        .width(Length::Fill)
-        .on_input(|value| Message::Terminal(TerminalAction::InputChanged(value)))
-        .on_submit(Message::Terminal(TerminalAction::Submit))
-        .style(style::text_input_status(theme, 8.0));
-
-    let input_bar = container(
-        row![
-            iced_text(tab.prompt())
-                .font(Font::MONOSPACE)
-                .size(style::INPUT_TEXT_SIZE)
-                .color(theme.accent()),
-            Space::new().width(4),
-            input,
-        ]
-        .align_y(Alignment::Center)
-        .width(Length::Fill),
-    )
-    .width(Length::Fill)
-    .padding(Padding::from([10.0, 12.0]))
-    .style(move |_| container::Style {
-        background: Some(Background::Color(theme.panel())),
-        text_color: Some(theme.text_primary()),
-        ..container::Style::default()
-    });
-
-    column![scroll, input_bar]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
-}
-
-fn output_line<'a>(theme: &'a RdeTheme, line: &'a OutputLine) -> Element<'a, Message> {
-    let color = match line.kind {
-        LineKind::Command => theme.accent(),
-        LineKind::Output => theme.text_primary(),
-        LineKind::Error => theme.danger(),
-        LineKind::Info => theme.text_muted(),
-    };
-
-    iced_text(line.text.as_str())
-        .font(Font::MONOSPACE)
-        .size(13.5)
-        .color(color)
-        .wrapping(Wrapping::WordOrGlyph)
-        .into()
-}
-
-fn terminal_scroll_style<'a>(
-    theme: &'a RdeTheme,
-) -> impl Fn(&iced::Theme, scrollable::Status) -> scrollable::Style + 'a {
-    let scrollbar = style::scrollbar(theme);
-    move |iced_theme, status| {
-        let mut style = scrollbar(iced_theme, status);
-        style.container = container::Style {
+        .padding(Padding::from(6.0))
+        .style(move |_| container::Style {
             background: Some(Background::Color(color_rgba(
                 theme.tokens.surfaces.window_bg_rgba,
             ))),
-            text_color: Some(theme.text_primary()),
             ..container::Style::default()
-        };
-        style
-    }
+        })
+        .into()
 }
 
 fn rename_dialog<'a>(theme: &'a RdeTheme, dialog: &'a RenameDialog) -> Element<'a, Message> {

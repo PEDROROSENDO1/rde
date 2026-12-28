@@ -11,6 +11,7 @@
 | `iced` 0.14 | `rde-ui`, `rde-shell` | Renderização, widgets, `Task`/subscriptions |
 | `iced-shadcn` 0.5.1 | `rde-ui`, `rde-shell` | Tema, botões, tooltips, popovers, dropdowns |
 | `iced_layershell` 0.18 | `rde-shell` | Superfícies layer-shell (barra, dock, overlay) |
+| `iced_term` 0.8 (`alacritty_terminal` 0.25, `vte` 0.15) | `rde-terminal` | Emulador de terminal real: PTY, VT/ANSI/truecolor, scrollback, seleção, mouse, copiar/colar e links |
 | `freedesktop-icons` | `rde-ui` | Resolução de ícones reais dos apps |
 | `xdg` | `rde-core`, `rde-platform` | Descoberta de `.desktop` e diretórios de dados |
 | `notify` | `rde-platform` | Watcher de `config.ron`, `theme.ron`, `.desktop`, pasta aberta e dispositivos em `/dev` |
@@ -54,6 +55,23 @@ O RDE usa `iced_layershell = "=0.18.0"` com um patch em
 cujo `NativeKeyCode` é `#[non_exhaustive]`; o `match` da crate não cobre o
 wildcard e não compila. O patch adiciona `_ => NativeCode::Unidentified` e
 remove um import não usado. Remova o patch quando upstream corrigir.
+
+## `iced_term` e o patch local
+
+O `rde-terminal` usa `iced_term` 0.8 com patch em `vendor/iced_term/`:
+
+- teclado: usa os modificadores do próprio evento (Ctrl/Alt), envia `ESC + tecla`
+  em Alt+tecla, corrige `Ctrl+U`, adiciona `Ctrl+Space`/`Ctrl+Backspace` e
+  permite bindings explícitos de supressão (`BindingAction::Ignore`) para que
+  `Ctrl+Shift+T/W` e `F2` fiquem com a UI sem também chegar ao PTY;
+- foco: clicar dentro do terminal foca; clicar na toolbar não desfoca;
+- abas: o estado do widget detecta a troca de terminal e força um resize no
+  PTY novo, que antes ficava preso em 80x50;
+- cursor: desenha o bloco invertido corretamente (independente de APP_CURSOR)
+  e evita divisão por célula zero;
+- subscription: encerra sem pânico quando uma aba é fechada.
+
+Remova o patch quando upstream incorporar as correções.
 
 ## Avaliados e não adotados
 

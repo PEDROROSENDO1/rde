@@ -17,7 +17,7 @@ RocketDesktop/
 │   ├── rde-files/        # arquivos (locais, lixeira, discos, arquivos compactados, AppImage)
 │   ├── rde-tasks/        # gerenciador de tarefas (processos, desempenho, inicialização, serviços systemd)
 │   ├── rde-editor/       # editor de texto com abas e sessão persistente
-│   ├── rde-terminal/     # terminal virtual com abas e tema persistente
+│   ├── rde-terminal/     # terminal real (PTY + alacritty_terminal) com abas e tema persistente
 │   ├── rde-polkit-agent/ # agente Polkit nativo (diálogo gráfico de autenticação)
 │   └── rde-greeter/      # tela de login (greetd/PAM, preview e menu de energia)
 ├── crates/

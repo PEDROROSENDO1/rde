@@ -9,8 +9,8 @@ name = "rde-terminal"
 path = "src/main.rs"
 
 [dependencies]
-chrono.workspace = true
 iced.workspace = true
+iced_term.workspace = true
 mimalloc.workspace = true
 rde-core.workspace = true
 rde-ui.workspace = true

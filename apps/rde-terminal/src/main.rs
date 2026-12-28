@@ -1,14 +1,13 @@
 //! Binário do terminal do RocketDesktop.
 //!
 //! O app é uma janela iced comum (não layer-shell), com abas de sessões
-//! independentes sobre um filesystem virtual em memória.
+//! reais em pseudo-terminais (PTY) rodando o shell do usuário.
 
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod app;
 mod config;
-mod vfs;
 mod view;
 
 use app::TerminalApp;
