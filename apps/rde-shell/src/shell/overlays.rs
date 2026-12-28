@@ -293,6 +293,12 @@ impl Shell {
                 return super::capture::windows_task();
             }
             Message::Power(action) => {
+                if action == PowerAction::Lock {
+                    self.overlays.close();
+                    self.launcher.open = false;
+                    self.lock_now();
+                    return Task::none();
+                }
                 self.overlays.show(Overlay::ConfirmPower(action));
                 self.animations.start(Surface::Dialog);
                 self.launcher.open = false;

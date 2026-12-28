@@ -1,0 +1,5 @@
+#%PAM-1.0
+# Serviço usado pelo bloqueador nativo (rde-lock) para autenticar a senha
+# do usuário atual sem encerrar os aplicativos da sessão.
+auth       include      system-auth
+account    include      system-auth

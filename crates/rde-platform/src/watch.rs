@@ -67,6 +67,18 @@ fn is_recording_state_file(path: &Path) -> bool {
     )
 }
 
+/// Stream que emite quando o bloqueador de sessão nativo (`rde-lock`) cria ou
+/// remove `$XDG_RUNTIME_DIR/rde/lock.state`.
+pub fn lock_watch() -> impl Stream<Item = ()> + use<> {
+    let dir = crate::lock::runtime_state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    watch_paths(
+        vec![(dir, RecursiveMode::NonRecursive)],
+        |path| path.file_name().and_then(|name| name.to_str()) == Some(crate::lock::LOCK_STATE_FILE),
+        Duration::from_millis(40),
+    )
+}
+
 /// Stream que emite quando `~/.cache/rocket/rde/update-progress.json` é
 /// criado ou atualizado pelo worker de atualização (shell ou Settings).
 pub fn update_watch() -> impl Stream<Item = ()> + use<> {

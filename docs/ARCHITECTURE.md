@@ -19,7 +19,8 @@ RocketDesktop/
 │   ├── rde-editor/       # editor de texto com abas e sessão persistente
 │   ├── rde-terminal/     # terminal real (PTY + alacritty_terminal) com abas e tema persistente
 │   ├── rde-polkit-agent/ # agente Polkit nativo (diálogo gráfico de autenticação)
-│   └── rde-greeter/      # tela de login (greetd/PAM, preview e menu de energia)
+│   ├── rde-greeter/      # tela de login (greetd/PAM, preview e menu de energia)
+│   └── rde-lock/         # bloqueador de sessão nativo (ext-session-lock + PAM, visual do login)
 ├── crates/
 │   ├── rde-core/         # dados/config/IPC — sem iced
 │   ├── rde-ui/           # design system — sem lógica de OS
@@ -76,9 +77,16 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
   remover;
 - `power` — bateria, brilho (`/sys/class/backlight` ou `brightnessctl`),
   perfis (`powerprofilesctl`) e ações de sessão/energia (`systemctl --no-block`
-  e `loginctl lock-session`); capacidades reais de desligar/reiniciar/
-  suspender/hibernar consultadas no logind via D-Bus (`Can*`) com fallback
-  `/sys/power/state`/systemd;
+  e, para bloquear, `rde-lock` com fallback `loginctl lock-session`);
+  capacidades reais de desligar/reiniciar/suspender/hibernar consultadas no
+  logind via D-Bus (`Can*`) com fallback `/sys/power/state`/systemd;
+- `idle` — worker Wayland isolado com `ext-idle-notify-v1` que converte os
+  prazos de `screen` (`dim_after_secs`/`lock_after_secs`) em eventos
+  `DimReached`/`LockReached`/`Resumed` para o shell; respeita inibidores de
+  ociosidade;
+- `lock` — estado do bloqueador nativo em `$XDG_RUNTIME_DIR/rde/lock.state`
+  (PID, com lock de instância única), detecção de sessão bloqueada e
+  lançamento destacado do `rde-lock`;
 - `defaults` — aplicativos padrão XDG: lê o padrão via `xdg-mime` e atualiza
   `~/.config/mimeapps.list` de forma atômica preservando as demais seções;
 - `account` — dados da conta atual (`getent passwd`/`id`), nome completo via
@@ -179,9 +187,12 @@ Processo único do shell. As superfícies são módulos independentes:
   `ui::dock::DockMetrics`);
 - `shell/launcher.rs`, `shell/overlays.rs`, `shell/network.rs`,
   `shell/hardware.rs`, `shell/clipboard.rs`, `shell/windows.rs`,
-  `shell/runtime.rs`, `shell/capture.rs`, `shell/autoclick.rs` — estado e handlers do respectivo
+  `shell/runtime.rs`, `shell/capture.rs`, `shell/autoclick.rs`, `shell/session.rs` — estado e handlers do respectivo
   componente; os overlays usam a máquina de estados `Overlay` (apenas uma
-  superfície aberta por vez). O AutoClick grava o script com debounce e o
+  superfície aberta por vez). `shell/session.rs` consome os eventos de
+  inatividade (`rde-platform::idle`), alterna o overlay `WindowKind::Dim`
+  (`rde-dim`, transparente a eventos) e observa `lock.state` para pausar os
+  temporizadores enquanto `rde-lock` está ativo; o AutoClick grava o script com debounce e o
   Settings só altera `show_button`, preservando os demais campos nos dois
   sentidos; no modo script o overlay pede teclado `OnDemand` e na captura de
   coordenada usa `Exclusive` + input fullscreen;
@@ -295,6 +306,35 @@ para cima) guiado pelas capacidades reais do logind/systemd. O wrapper
 `GREETD_SOCK` e pode ser fechado com `Esc` sem travar. Detalhes, causas do bug
 e checklist de teste em [`docs/GREETER.md`](GREETER.md).
 
+## Bloqueio de sessão (`rde-lock`)
+
+O `rde-lock` é um cliente Wayland próprio sobre `ext-session-lock-v1` (SCTK
+0.20) que mantém os aplicativos da sessão vivos. Ao ser iniciado, registra seu
+PID em `$XDG_RUNTIME_DIR/rde/lock.state`, pede a trava ao compositor e cria uma
+superfície de bloqueio por saída, renderizando por software (`tiny-skia` +
+`cosmic-text`) o mesmo layout de `rde-greeter`: imagem de fundo com
+escurecimento, relógio/data, avatar circular com inicial, nome do usuário,
+campo de senha arredondado, botão de destaque e mensagens de status. O fundo
+composto, os textos (pixmaps pequenos) e o `SwashCache` ficam em cache; quando
+o compositor oferece `Abgr8888`/`Xbgr8888` (como o Pila), o desenho vai direto
+para o buffer `wl_shm` e cada digitação/hover/relógio atualiza só o retângulo
+sujo correspondente (com fallback de cena RGBA + troca de canais para
+compositores só com `Argb8888`). Reutiliza
+`GreeterConfig::load_for_greeter()` e os tokens de tema de `rde-core`, então
+as preferências de visual da tela de login valem também para o bloqueio.
+
+A digitação é limitada às teclas necessárias (texto, Backspace, Enter, Esc e
+Ctrl+U) e a autenticação roda em thread separada via PAM
+(`rde-platform` apenas fornece o estado/lançamento; o FFI fica em
+`apps/rde-lock/src/auth.rs`): serviço `rde-lock` quando
+`/etc/pam.d/rde-lock` existe (instalado em modo sistema), com fallback para
+`login`/`system-auth`. Em caso de acerto, o processo solta a trava, remove o
+estado e encerra; o shell detecta a mudança, reativa a tela normal e reinicia
+os temporizadores de inatividade. O bloqueio manual vem do menu de energia do
+shell (ação **Bloquear**, sem confirmação), do botão **Bloquear** em
+`rde-settings` (`PowerAction::Lock`) ou do evento `LockReached` do worker de
+inatividade.
+
 ## Instalador
 
 `apps/install-rde` gera exatamente `target/release/install-rde`.
@@ -306,9 +346,11 @@ Características:
 - modos: usuário (`~/.local`, respeitando `XDG_DATA_HOME`), sistema
   (`/usr/local`, exige root) e `--prefix`;
 - instala binários presentes (`rde`, `rde-settings`, `rde-files`, `rde-tasks`,
-  `rde-terminal`, `rde-editor`, `rde-polkit-agent`, ...) de forma atômica (temporário no mesmo diretório +
+  `rde-terminal`, `rde-editor`, `rde-polkit-agent`, `rde-greeter`, `rde-lock`,
+  ...) de forma atômica (temporário no mesmo diretório +
   permissões + rename), permitindo sobrescrever binários em execução sem
-  `ETXTBSY`;
+  `ETXTBSY`; no modo sistema, instala também `/etc/pam.d/rde-lock` (serviço
+  `auth`/`account` incluindo `system-auth`) usado pelo bloqueador;
 - instala sessão Wayland (`extra/rde-session`, `extra/desktop/rde.desktop`) e
   os `.desktop` de apps presentes, reescrevendo o `Exec=` para o caminho
   absoluto do binário instalado (essencial em `--user`/`--prefix`);
@@ -344,7 +386,7 @@ Características:
   `tar`, `gzip`, `bzip2`, `xz`, `zstd`, `dosfstools`, `exfatprogs`,
   `ntfs-3g`, `e2fsprogs`, `btrfs-progs`, `fuse2`/`fuse3`, `sshfs`, `openssh`,
   `xdg-utils`, `glib2`, `ffmpeg`, `poppler`, `ghostscript`, `grim`, `slurp`,
-  `networkmanager`, `bluez`, `pipewire` e `greetd`).
+  `networkmanager`, `bluez`, `pipewire`, `greetd` e `pam`).
 
 Build completo:
 
@@ -360,6 +402,8 @@ target/release/rde-polkit-agent
 target/release/rde-settings
 target/release/rde-files
 target/release/rde-tasks
+target/release/rde-greeter
+target/release/rde-lock
 target/release/rde-wallpaper
 target/release/install-rde
 ```

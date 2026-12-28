@@ -24,15 +24,18 @@
 | `smallvec` | shell | Listas curtas da dock sem alocação |
 | `shlex` | core/platform | Parse seguro de `Exec=` |
 | `unicode-segmentation` / `unicode-width` | core | Truncamento sem quebrar emoji/acento |
-| `chrono` | shell, rde-platform, rde-files | Relógio/data local (horário da luz laranja) e datas de arquivos |
+| `chrono` | shell, rde-platform, rde-files, rde-lock | Relógio/data local (horário da luz laranja), datas de arquivos e relógio da tela de bloqueio |
 | `clap` | install-rde | CLI do instalador |
-| `mimalloc` | shell, rde-settings, rde-files, rde-tasks | Alocador global |
-| `zeroize` | shell, rde-files | Senhas de Wi-Fi e de elevação administrativa zerizadas em memória |
+| `mimalloc` | shell, rde-settings, rde-files, rde-tasks, rde-lock | Alocador global |
+| `zeroize` | shell, rde-files, rde-lock | Senhas de Wi-Fi, de elevação administrativa e de desbloqueio zerizadas em memória |
 | `tempfile` | dev/core | Testes de escrita atômica |
 | `dhat` | shell (opcional) | Profiling de heap via feature `profile-dhat` |
 | `futures` | `rde-platform` | Streams de relógio/watcher |
 | `zbus` | `rde-platform`, `rde-polkit-agent` | D-Bus: UDisks2 (montagem sem senha) e agente de autenticação Polkit do RDE |
-| `wayland-client` / `wayland-protocols-wlr` | `rde-platform`, `rde-wallpaper` | `wlr-output-management` (monitores), `wlr-gamma-control` (luz laranja) e `wlr-layer-shell` + `wl_shm` (papel de parede) |
+| `wayland-client` / `wayland-protocols-wlr` | `rde-platform`, `rde-wallpaper`, `rde-lock` | `wlr-output-management` (monitores), `wlr-gamma-control` (luz laranja), `wlr-layer-shell` + `wl_shm` (papel de parede) e `ext-session-lock-v1`/`ext-idle-notify-v1` (bloqueio e inatividade via SCTK 0.20) |
+| `smithay-client-toolkit` 0.20 | `rde-lock` | Cliente Wayland `ext-session-lock-v1`, teclado/ponteiro e `wl_shm` para o bloqueador de sessão |
+| `tiny-skia` / `cosmic-text` | `rde-lock` | Renderização por software da tela de bloqueio (formas, fundo e texto com a mesma tipografia empacotada do greeter) |
+| `libpam` (externo, FFI) | `rde-lock` | Autenticação da senha do usuário atual para desbloquear a sessão sem encerrar os apps |
 | `image` | `rde-platform` | Decodificação/geração de PNG, JPEG, WebP, BMP, TIFF e GIF dos papéis de parede e miniaturas do `rde-files` (AVIF/HEIC/SVG via fallback `ffmpeg`) |
 | `fast_image_resize` | `rde-platform` | Redimensionamento de imagens estáticas para a resolução exata do monitor e miniaturas 256 px do `rde-files` |
 | `libc` | `rde-platform` | Sinalizar/verificar o PID do daemon `rde-wallpaper`, UID atual e checagem de root em `account`, runtime de gravação |

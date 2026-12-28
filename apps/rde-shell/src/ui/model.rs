@@ -230,6 +230,7 @@ pub struct DragState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerAction {
+    Lock,
     Suspend,
     Hibernate,
     Reboot,
@@ -240,6 +241,7 @@ pub enum PowerAction {
 impl PowerAction {
     pub fn systemctl_arg(self) -> &'static str {
         match self {
+            Self::Lock => "",
             Self::Suspend => "suspend",
             Self::Hibernate => "hibernate",
             Self::Reboot => "reboot",
@@ -250,6 +252,7 @@ impl PowerAction {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::Lock => "Bloquear",
             Self::Suspend => "Suspender",
             Self::Hibernate => "Hibernar",
             Self::Reboot => "Reiniciar",
@@ -260,6 +263,7 @@ impl PowerAction {
 
     pub fn question(self) -> &'static str {
         match self {
+            Self::Lock => "Bloquear a sessão agora?",
             Self::Suspend => "Suspender o computador agora?",
             Self::Hibernate => "Hibernar o computador agora?",
             Self::Reboot => "Reiniciar o computador agora?",
@@ -272,6 +276,7 @@ impl PowerAction {
 
     pub fn confirm_label(self) -> &'static str {
         match self {
+            Self::Lock => "Bloquear",
             Self::Suspend => "Suspender",
             Self::Hibernate => "Hibernar",
             Self::Reboot => "Reiniciar",

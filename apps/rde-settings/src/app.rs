@@ -11,9 +11,9 @@ use crate::view;
 use iced::widget::image;
 use iced::{Size, Task, window};
 use rde_core::{
-    AppCatalog, GreeterConfig, RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ThemeMode, ThemeTokens,
-    WallpaperConfig, WallpaperFit, config_path, format_hhmm, greeter_config_path, parse_hhmm,
-    temperature_from_intensity,
+    AppCatalog, GreeterConfig, MAX_SCREEN_TIMEOUT_SECS, RdeConfig, SYSTEM_GREETER_CONFIG_PATH,
+    ThemeMode, ThemeTokens, WallpaperConfig, WallpaperFit, config_path, format_hhmm,
+    greeter_config_path, parse_hhmm, temperature_from_intensity,
 };
 use rde_platform::{
     AccountState, AudioState, BluetoothState, DefaultRole, DefaultsState, MediaInfo, Monitor,
@@ -347,6 +347,10 @@ pub(crate) enum Message {
     ConfirmPowerAction,
     CancelPowerAction,
     PowerActionDone(Result<String, String>),
+    /// Tempo sem entrada para escurecer a tela (0 = nunca).
+    SetDimAfter(u32),
+    /// Tempo sem entrada para bloquear a sessão (0 = nunca).
+    SetLockAfter(u32),
 
     RefreshNetwork,
     NetworkLoaded(NetworkOverview),
@@ -1292,6 +1296,20 @@ impl SettingsApp {
                     Message::PowerActionDone,
                 );
             }
+            Message::SetDimAfter(secs) => {
+                let secs = secs.min(MAX_SCREEN_TIMEOUT_SECS);
+                if self.config.screen.dim_after_secs != secs {
+                    self.config.screen.dim_after_secs = secs;
+                    return self.persist();
+                }
+            }
+            Message::SetLockAfter(secs) => {
+                let secs = secs.min(MAX_SCREEN_TIMEOUT_SECS);
+                if self.config.screen.lock_after_secs != secs {
+                    self.config.screen.lock_after_secs = secs;
+                    return self.persist();
+                }
+            }
             Message::PowerActionRequested(action) => {
                 if self.power_busy {
                     return Task::none();
@@ -2235,6 +2253,7 @@ async fn save_config(config: RdeConfig, revision: u64) -> Result<(), String> {
     // `pinned_apps` continuam vindo do disco (o shell pode tê-los alterado).
     merged.hidden_apps = config.hidden_apps;
     merged.night_light = config.night_light;
+    merged.screen = config.screen;
     merged.update = config.update;
 
     merged

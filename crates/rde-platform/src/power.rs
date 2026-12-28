@@ -337,10 +337,15 @@ pub fn snapshot() -> PowerState {
 pub fn perform_action(action: PowerAction) -> Result<String, String> {
     match action {
         PowerAction::Lock => {
-            if !cmd::has_tool("loginctl") {
-                return Err("'loginctl' não está instalado (systemd)".to_string());
+            if let Err(err) = crate::lock::spawn_lock_detached() {
+                // Fallback para sessões que registram um locker via logind
+                // (ex.: swaylock/swayidle configurados manualmente).
+                if cmd::has_tool("loginctl") {
+                    cmd::run_ok("loginctl", &["lock-session"], None, ACTION_TIMEOUT)?;
+                    return Ok("Sessão bloqueada.".to_string());
+                }
+                return Err(err);
             }
-            cmd::run_ok("loginctl", &["lock-session"], None, ACTION_TIMEOUT)?;
             Ok("Sessão bloqueada.".to_string())
         }
         other => {

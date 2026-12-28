@@ -50,6 +50,10 @@ O RocketDesktop tem duas camadas de configuração:
         end_time: "07:00",     // término local (HH:MM, 24 h)
         temperature_k: 3000,   // 2000 (mais laranja) a 6500 (quase neutra)
     ),
+    screen: (
+        dim_after_secs: 120,   // 0 = nunca escurecer
+        lock_after_secs: 300,  // 0 = nunca bloquear
+    ),
 )
 ```
 
@@ -115,6 +119,29 @@ são normalizados (`temperature_k` para 2000–6500 e horários para `HH:MM`). O
 filtro depende do protocolo `wlr-gamma-control` do Pila e só altera o gamma em
 sessões com acesso ao DRM (bare metal); em sessões aninhadas o compositor pode
 recusar a rampa e a tela permanece sem filtro.
+
+### Tela e bloqueio por inatividade (`screen`)
+
+A página **Energia** de `rde-settings` edita o bloco `screen` (seção **Tela e
+bloqueio por inatividade**), com as opções **Nunca**, 15 s, 30 s, 1 min, 2 min,
+5 min, 10 min, 15 min, 30 min, 1 h e o valor atual quando personalizado à mão.
+`dim_after_secs` controla o escurecimento (camada preta translúcida sobre o
+desktop, sem bloquear nem capturar entrada) e `lock_after_secs` controla o
+bloqueio da sessão; ambos usam segundos sem teclado, mouse ou toque e aceitam
+até 86400 s. `0` significa **Nunca** e desliga apenas o comportamento
+correspondente.
+
+O shell acompanha a inatividade pelo protocolo `ext-idle-notify-v1` do
+compositor (respeitando inibidores de ociosidade) e aplica mudanças de
+`config.ron` na hora. Quando o bloqueio dispara, ou pelo menu de energia /
+botão **Bloquear** do Settings, o shell inicia o `rde-lock`; ele cobre todas as
+saídas via `ext-session-lock-v1` com o mesmo visual de `rde-greeter` (fundo,
+relógio, avatar, nome e campo de senha) e autentica a senha do usuário atual
+via PAM (`/etc/pam.d/rde-lock`, com fallback para `login`/`system-auth`). Os
+aplicativos abertos continuam rodando; ao desbloquear, a sessão volta ao
+estado anterior e os temporizadores de inatividade são reiniciados. O estado do
+bloqueador fica em `$XDG_RUNTIME_DIR/rde/lock.state` (PID) e é observado pelo
+shell.
 
 ## Captura de tela e gravação (`capture.ron`)
 

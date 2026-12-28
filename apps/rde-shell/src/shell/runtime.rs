@@ -74,6 +74,7 @@ impl Shell {
                 let tokens = ThemeTokens::load_for(next.theme_mode);
                 self.theme = RdeTheme::from_tokens(tokens);
                 self.config = next;
+                self.sync_screen_timeouts();
                 if clipboard_changed {
                     self.clipboard.apply_config(&self.config.clipboard);
                     if !self.config.clipboard.show_history

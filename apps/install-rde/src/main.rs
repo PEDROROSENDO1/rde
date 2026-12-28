@@ -35,6 +35,7 @@ const OPTIONAL_BINS: &[&str] = &[
     "rde-editor",
     "rde-polkit-agent",
     "rde-greeter",
+    "rde-lock",
     "rde-wallpaper",
 ];
 /// Script que inicia a sessão Wayland.
@@ -48,6 +49,9 @@ const GREETER_COMPOSITOR_CONFIG: &str = "rde-greeter.toml";
 /// Regra Polkit que autoriza o usuário `greeter` às ações de energia do logind.
 const GREETER_POLKIT_RULE: &str = "49-rde-greeter.rules";
 const GREETER_POLKIT_RULE_PATH: &str = "/etc/polkit-1/rules.d/49-rde-greeter.rules";
+/// Serviço PAM do bloqueador nativo (`rde-lock`).
+const LOCK_BIN: &str = "rde-lock";
+const LOCK_PAM_SERVICE_PATH: &str = "/etc/pam.d/rde-lock";
 /// Regra udev que dá ao usuário ativo acesso ao `/dev/uinput` (AutoClick).
 const UINPUT_UDEV_RULE: &str = "60-rde-uinput.rules";
 const UINPUT_UDEV_RULE_PATH: &str = "/etc/udev/rules.d/60-rde-uinput.rules";
@@ -97,6 +101,7 @@ const ARCH_PACKAGE_GROUPS: &[PackageGroup] = &[
         label: "Sessão, login e captura",
         packages: &[
             "greetd",
+            "pam",
             "grim",
             "slurp",
             "libnotify",
@@ -677,6 +682,20 @@ fn build_plan(
                 });
             }
         }
+    }
+
+    if paths.mode == Mode::SystemDefault
+        && bin_dir.join(LOCK_BIN).is_file()
+        && Path::new("/etc/pam.d").is_dir()
+    {
+        actions.push(Action {
+            src: extra.join("pam").join("rde-lock"),
+            dest: PathBuf::from(LOCK_PAM_SERVICE_PATH),
+            mode: 0o644,
+            kind: "serviço PAM do bloqueio",
+            contents: Some(include_str!("../../../extra/pam/rde-lock").to_string()),
+            owner: None,
+        });
     }
 
     let udev_rule = extra.join("udev").join(UINPUT_UDEV_RULE);
@@ -1593,6 +1612,7 @@ fn uninstall(cli: &Cli, paths: &InstallPaths) -> Result<()> {
     if paths.mode == Mode::SystemDefault {
         files.push(Path::new(GREETD_DIR).join(GREETER_COMPOSITOR_CONFIG));
         files.push(PathBuf::from(GREETER_POLKIT_RULE_PATH));
+        files.push(PathBuf::from(LOCK_PAM_SERVICE_PATH));
         files.push(PathBuf::from(UINPUT_UDEV_RULE_PATH));
     }
 
@@ -1999,6 +2019,22 @@ fn dependency_report(has: &dyn Fn(&str) -> bool) -> Vec<(bool, String)> {
         lines.push((
             false,
             "diálogo Polkit: instale polkit (no Arch: sudo pacman -S polkit) para autenticação gráfica de pkexec/UDisks2"
+                .to_string(),
+        ));
+    }
+    let has_pam = Path::new("/usr/lib/libpam.so.0").is_file()
+        || Path::new("/usr/lib64/libpam.so.0").is_file()
+        || Path::new("/lib/x86_64-linux-gnu/libpam.so.0").is_file()
+        || Path::new("/usr/lib/x86_64-linux-gnu/libpam.so.0").is_file();
+    if has_pam {
+        lines.push((
+            true,
+            "RocketDesktop: bloqueio de sessão com senha via PAM (rde-lock)".to_string(),
+        ));
+    } else {
+        lines.push((
+            false,
+            "bloqueio de sessão: libpam ausente — instale pam (no Arch: sudo pacman -S pam)"
                 .to_string(),
         ));
     }

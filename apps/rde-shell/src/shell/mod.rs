@@ -10,6 +10,7 @@ mod layer;
 mod network;
 mod overlays;
 mod runtime;
+mod session;
 mod update;
 mod views;
 mod windows;
@@ -27,6 +28,7 @@ pub use launcher::LauncherState;
 pub use layer::{LayerState, OverlayInput, WindowKind};
 pub use network::NetworkUi;
 pub use overlays::{Overlay, OverlayState};
+pub use session::SessionState;
 pub use update::UpdateState;
 
 use crate::system;
@@ -273,6 +275,8 @@ pub struct Shell {
     update: UpdateState,
     /// Controle de gamma dos monitores para o modo luz laranja.
     night_light: NightLightHandle,
+    /// Inatividade (escurecer/bloquear) e estado do bloqueador nativo.
+    session: SessionState,
     /// Intervalo entre frames do driver de animação, derivado da taxa do
     /// monitor focado (fallback 60 Hz).
     frame_interval: Duration,
@@ -297,7 +301,7 @@ fn dirty_mask(message: &Message) -> DirtyMask {
     use Message::*;
     let mut mask = DirtyMask::default();
     match message {
-        ConfigChanged => mask.all = true,
+        ConfigChanged | IdleEvent(_) | LockStateChanged => mask.all = true,
         // Relógio/bateria aparecem na barra; o overlay aberto pode mostrar
         // horário/gravação/volume.
         Tick | HardwareTick => {
@@ -469,6 +473,12 @@ impl Shell {
         let hardware = HardwareState::new(hardware, battery_history);
         let clipboard = ClipboardState::new(&config.clipboard);
         let autoclick = AutoClickState::new(&config.autoclick);
+        let idle_timeouts = rde_platform::idle::IdleTimeouts::from_secs(
+            config.screen.dim_after_secs,
+            config.screen.lock_after_secs,
+        );
+        let (idle_handle, idle_rx) = rde_platform::idle::spawn(idle_timeouts);
+        session::register_idle_receiver(idle_rx);
         let mut night_light = NightLightHandle::spawn();
         night_light.set_temperature(
             config
@@ -494,6 +504,7 @@ impl Shell {
             autoclick,
             update: UpdateState::default(),
             night_light,
+            session: SessionState::new(idle_handle),
             frame_interval: Duration::from_secs_f64(1.0 / 60.0),
             layer_shell,
         };
@@ -637,6 +648,8 @@ impl Shell {
             system::clock::clock_watch(seconds),
             iced::time::every(Duration::from_secs(60)).map(|_| Message::HardwareTick),
             system::watch::compositor_watch(),
+            system::watch::lock_watch(),
+            session::idle_watch(),
             windows_fallback,
             iced::window::close_events().map(Message::WindowClosed),
             system::watch::config_watch(),
@@ -771,6 +784,7 @@ impl Shell {
             MessageGroup::AutoClick => self.handle_autoclick(message),
             MessageGroup::Clipboard => self.handle_clipboard(message),
             MessageGroup::Update => self.handle_update(message),
+            MessageGroup::Session => self.handle_session(message),
         }
     }
 }

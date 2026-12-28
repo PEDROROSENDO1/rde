@@ -13,6 +13,7 @@ use iced::window;
 use rde_core::{AppCatalog, AutoClickButton, AutoClickMode};
 use rde_platform::capture_config::RecordingSource;
 use rde_platform::clipboard::ClipboardEvent;
+use rde_platform::idle::IdleEvent;
 use rde_platform::power::{PowerProfile, PowerState};
 use rde_platform::update::UpdateInfo;
 use rde_ui::icons::AppIcon;
@@ -27,6 +28,10 @@ pub enum Message {
     HardwareTick,
     /// `config.ron`/`theme.ron` mudou no disco.
     ConfigChanged,
+    /// O compositor avisou que a sessão ficou ociosa (ou voltou a ter atividade).
+    IdleEvent(IdleEvent),
+    /// O estado do bloqueador nativo (`rde-lock`) mudou em runtime.
+    LockStateChanged,
     /// Id da janela principal (barra superior) resolvido pelo iced.
     MainWindowResolved(Option<window::Id>),
     /// Um `.desktop` foi criado, removido ou editado.
@@ -293,12 +298,15 @@ pub enum MessageGroup {
     AutoClick,
     Clipboard,
     Update,
+    Session,
 }
 
 impl Message {
     pub fn group(&self) -> MessageGroup {
         use Message::*;
         match self {
+            IdleEvent(_) | LockStateChanged => MessageGroup::Session,
+
             Tick
             | HardwareTick
             | ConfigChanged

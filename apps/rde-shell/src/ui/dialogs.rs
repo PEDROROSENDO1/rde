@@ -73,6 +73,21 @@ pub fn power_menu<'a>(
     let appear = appear.clamp(0.0, 1.0);
     let mut items = column![].spacing(2).width(Length::Fill);
 
+    items = items.push(power_item(
+        theme,
+        icons::lock().clone(),
+        PowerAction::Lock,
+    ));
+    if hardware.power.suspend
+        || hardware.power.hibernate
+        || hardware.power.reboot
+        || hardware.power.power_off
+    {
+        items = items.push(Space::new().height(4));
+        items = items.push(menu_divider(theme));
+        items = items.push(Space::new().height(4));
+    }
+
     if hardware.power.suspend {
         items = items.push(power_item(
             theme,

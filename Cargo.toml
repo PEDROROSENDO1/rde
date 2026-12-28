@@ -7,6 +7,7 @@ members = [
     "apps/rde-editor",
     "apps/rde-files",
     "apps/rde-greeter",
+    "apps/rde-lock",
     "apps/rde-polkit-agent",
     "apps/rde-settings",
     "apps/rde-shell",

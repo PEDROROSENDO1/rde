@@ -11,8 +11,8 @@ use crate::app::{
 use iced::widget::{Space, column, container, image, pick_list, row, scrollable, svg, text_input};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use rde_core::{
-    ThemeMode, WallpaperFit, config_path, format_hhmm, greeter_config_path,
-    intensity_from_temperature, theme_path,
+    ThemeMode, WallpaperFit, config_path, format_hhmm, format_inactivity_timeout,
+    greeter_config_path, intensity_from_temperature, theme_path,
 };
 use rde_platform::{
     AudioDevice, BluetoothDevice, DefaultCandidate, DefaultRole, NetworkDevice, PowerAction,
@@ -586,6 +586,57 @@ impl fmt::Display for RefreshChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.label)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeoutChoice(u32);
+
+impl fmt::Display for TimeoutChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_inactivity_timeout(self.0))
+    }
+}
+
+/// Opções de tempo de inatividade oferecidas nos seletores (0 = Nunca).
+const INACTIVITY_PRESETS: &[u32] = &[0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+
+fn timeout_choices(current: u32) -> Vec<TimeoutChoice> {
+    let mut values: Vec<u32> = INACTIVITY_PRESETS.to_vec();
+    if !values.contains(&current) {
+        values.push(current);
+        values.sort_unstable();
+    }
+    values.into_iter().map(TimeoutChoice).collect()
+}
+
+fn timeout_picker<'a>(
+    theme: &'a RdeTheme,
+    title: &'a str,
+    description: &'a str,
+    current: u32,
+    on_select: impl Fn(TimeoutChoice) -> Message + 'a,
+) -> Element<'a, Message> {
+    let picker = pick_list(
+        timeout_choices(current),
+        Some(TimeoutChoice(current)),
+        on_select,
+    )
+    .width(Length::Fixed(190.0))
+    .text_size(12.0)
+    .padding(Padding::from([7.0, 10.0]));
+    row![
+        column![
+            strong(theme, title, 12.5, theme.text_primary()),
+            text(theme, description, 11.0, theme.text_muted()),
+        ]
+        .spacing(2)
+        .width(Length::Fill),
+        picker,
+    ]
+    .align_y(Alignment::Center)
+    .spacing(12)
+    .width(Length::Fill)
+    .into()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1417,6 +1468,38 @@ fn power<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> 
             .width(Length::Fill),
         ));
     }
+
+    body = body.push(section_label(theme, "TELA E BLOQUEIO POR INATIVIDADE"));
+    body = body.push(subtle_card(
+        theme,
+        column![
+            text(
+                theme,
+                "Tempos sem teclado, mouse ou toque. Escolha “Nunca” para desligar cada comportamento; o bloqueio pede a senha do usuário atual e mantém os aplicativos abertos.",
+                11.5,
+                theme.text_muted(),
+            ),
+            Space::new().height(12),
+            timeout_picker(
+                theme,
+                "Escurecer a tela",
+                "Aplica uma camada escura sobre o desktop sem bloquear a sessão.",
+                app.config.screen.dim_after_secs,
+                |choice| Message::SetDimAfter(choice.0),
+            ),
+            Space::new().height(10),
+            menu_divider(theme),
+            Space::new().height(10),
+            timeout_picker(
+                theme,
+                "Bloquear a sessão",
+                "Mostra a tela de bloqueio com o visual do login até a senha correta.",
+                app.config.screen.lock_after_secs,
+                |choice| Message::SetLockAfter(choice.0),
+            ),
+        ]
+        .width(Length::Fill),
+    ));
 
     body = body.push(section_label(theme, "AÇÕES DE ENERGIA E SESSÃO"));
     let action_button = |action: PowerAction, tone: ButtonTone| {
@@ -3872,4 +3955,23 @@ fn footer<'a>(theme: &'a RdeTheme, error: Option<&'a str>) -> Element<'a, Messag
     ]
     .align_y(Alignment::Center)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_choices_include_never_presets_and_custom_value() {
+        let values: Vec<u32> = timeout_choices(120).into_iter().map(|choice| choice.0).collect();
+        assert_eq!(values.first(), Some(&0));
+        assert!(values.contains(&120));
+        assert_eq!(format_inactivity_timeout(0), "Nunca");
+
+        let custom: Vec<u32> = timeout_choices(42).into_iter().map(|choice| choice.0).collect();
+        assert!(custom.contains(&42));
+        let mut sorted = custom.clone();
+        sorted.sort_unstable();
+        assert_eq!(custom, sorted);
+    }
 }

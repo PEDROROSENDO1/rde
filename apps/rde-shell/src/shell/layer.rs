@@ -11,6 +11,8 @@ pub enum WindowKind {
     /// Tela preta de atualização, numa camada abaixo do overlay do agente
     /// Polkit para que o diálogo de senha do `pkexec` não fique escondido.
     Update,
+    /// Overlay preto translúcido do escurecimento por inatividade.
+    Dim,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,6 +41,8 @@ pub(super) struct LayerSyncKey {
     update_present: bool,
     update_active: bool,
     dock_update_hidden: bool,
+    dim_present: bool,
+    dim_active: bool,
 }
 
 #[derive(Default)]
@@ -49,10 +53,12 @@ pub struct LayerState {
     pub overlay_window: Option<window::Id>,
     pub launcher_window: Option<window::Id>,
     pub update_window: Option<window::Id>,
+    pub dim_window: Option<window::Id>,
     pub launcher_input: bool,
     pub overlay_input: OverlayInput,
     pub overlay_keyboard: Option<KeyboardInteractivity>,
     pub update_active: bool,
+    pub dim_active: bool,
     /// Últimas dimensões aplicadas às superfícies, para não reenviar ações
     /// idênticas a cada recarga de configuração.
     pub(super) applied_top_height: Option<u32>,
@@ -137,6 +143,22 @@ pub(super) fn update_layer_settings(active: bool) -> NewLayerShellSettings {
 /// Superfície própria do Launchpad: começa abaixo da HeaderBar e desce até a
 /// base (a dock é desenhada dentro dela, então continua visível e clicável).
 /// Persistente, como o overlay; quando fechada não recebe input nem teclado.
+/// Overlay de escurecimento por inatividade: cobre a tela inteira incluindo
+/// janelas normais e painéis, sem aceitar cliques nem teclado.
+pub(super) fn dim_layer_settings() -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: None,
+        layer: Layer::Top,
+        anchor: Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+        exclusive_zone: Some(-1),
+        margin: Some((0, 0, 0, 0)),
+        keyboard_interactivity: KeyboardInteractivity::None,
+        output_option: OutputOption::None,
+        events_transparent: true,
+        namespace: Some("rde-dim".to_string()),
+    }
+}
+
 pub(super) fn launcher_layer_settings(config: &RdeConfig, active: bool) -> NewLayerShellSettings {
     let top = config.top_bar.height.clamp(24.0, 64.0).ceil() as i32;
     NewLayerShellSettings {
@@ -305,6 +327,7 @@ impl Shell {
             .values()
             .any(|kind| *kind == WindowKind::Dock);
         let update_active = matches!(self.overlays.surface, Overlay::Updating(_));
+        let dim_active = self.session.dimmed && !self.session.locked && !update_active;
         let dock_full = !update_active
             && (self.dock.hovered
                 || self.animations.dock_reveal.value() > 0.005
@@ -322,6 +345,8 @@ impl Shell {
             update_present: self.layer.update_window.is_some(),
             update_active,
             dock_update_hidden: self.dock.update_hidden,
+            dim_present: self.layer.dim_window.is_some(),
+            dim_active,
         };
         if self.layer.sync_key.as_ref() == Some(&key) {
             return Task::none();
@@ -509,6 +534,21 @@ impl Shell {
             }));
         }
 
+        // Overlay de escurecimento persistente (transparente quando a tela
+        // está normal; preto translúcido quando ociosa).
+        if self.layer.dim_window.is_none() {
+            let id = window::Id::unique();
+            self.layer.dim_window = Some(id);
+            self.layer.dim_active = dim_active;
+            self.layer.windows.insert(id, WindowKind::Dim);
+            tasks.push(Task::done(Message::NewLayerShell {
+                settings: dim_layer_settings(),
+                id,
+            }));
+        } else {
+            self.layer.dim_active = dim_active;
+        }
+
         Task::batch(tasks)
     }
 
@@ -554,6 +594,20 @@ impl Shell {
                         Some(overlay) => overlay,
                         None => Space::new().width(Length::Fill).height(Length::Fill).into(),
                     }
+                } else {
+                    Space::new().width(Length::Fill).height(Length::Fill).into()
+                }
+            }
+            Some(WindowKind::Dim) => {
+                if self.session.dimmed && !self.session.locked && !updating {
+                    container(Space::new())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(iced::Background::Color(alpha(Color::BLACK, 0.55))),
+                            ..container::Style::default()
+                        })
+                        .into()
                 } else {
                     Space::new().width(Length::Fill).height(Length::Fill).into()
                 }

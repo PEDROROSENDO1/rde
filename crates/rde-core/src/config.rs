@@ -66,6 +66,93 @@ pub struct RdeConfig {
     pub night_light: NightLightConfig,
     /// Preferências do verificador de atualizações do sistema.
     pub update: UpdateConfig,
+    /// Tempos de inatividade para escurecer e bloquear a tela.
+    pub screen: ScreenConfig,
+}
+
+/// Tempos de inatividade da tela, em segundos.
+///
+/// `0` significa "nunca" e desliga o comportamento correspondente. Os valores
+/// são independentes: o bloqueio pode acontecer antes ou depois do
+/// escurecimento; quando ambos estão ativos, o primeiro prazo dispara primeiro.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ScreenConfig {
+    /// Segundos sem entrada antes de escurecer a tela (`0` = nunca).
+    pub dim_after_secs: u32,
+    /// Segundos sem entrada antes de bloquear a sessão (`0` = nunca).
+    pub lock_after_secs: u32,
+}
+
+/// Limite máximo aceito para os temporizadores de inatividade (24 horas).
+pub const MAX_SCREEN_TIMEOUT_SECS: u32 = 24 * 60 * 60;
+
+impl Default for ScreenConfig {
+    fn default() -> Self {
+        Self {
+            dim_after_secs: 120,
+            lock_after_secs: 300,
+        }
+    }
+}
+
+impl ScreenConfig {
+    /// Normaliza valores carregados de disco para a faixa segura.
+    pub fn normalize(&mut self) {
+        self.dim_after_secs = self.dim_after_secs.min(MAX_SCREEN_TIMEOUT_SECS);
+        self.lock_after_secs = self.lock_after_secs.min(MAX_SCREEN_TIMEOUT_SECS);
+    }
+
+    /// Prazo de escurecimento em segundos, se ativo.
+    pub fn dim_after(&self) -> Option<u32> {
+        (self.dim_after_secs > 0).then_some(self.dim_after_secs)
+    }
+
+    /// Prazo de bloqueio em segundos, se ativo.
+    pub fn lock_after(&self) -> Option<u32> {
+        (self.lock_after_secs > 0).then_some(self.lock_after_secs)
+    }
+}
+
+/// Formata um tempo de inatividade em segundos para exibição na interface
+/// (ex.: `0` → "Nunca", `120` → "2 minutos", `90` → "1 minuto e 30 segundos").
+pub fn format_inactivity_timeout(secs: u32) -> String {
+    if secs == 0 {
+        return "Nunca".to_string();
+    }
+    if secs < 60 {
+        return if secs == 1 {
+            "1 segundo".to_string()
+        } else {
+            format!("{secs} segundos")
+        };
+    }
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    let mut parts = Vec::new();
+    if hours > 0 {
+        parts.push(if hours == 1 {
+            "1 hora".to_string()
+        } else {
+            format!("{hours} horas")
+        });
+    }
+    if minutes > 0 {
+        parts.push(if minutes == 1 {
+            "1 minuto".to_string()
+        } else {
+            format!("{minutes} minutos")
+        });
+    }
+    if seconds > 0 {
+        parts.push(if seconds == 1 {
+            "1 segundo".to_string()
+        } else {
+            format!("{seconds} segundos")
+        });
+    }
+    parts.join(" e ")
 }
 
 /// Preferências de atualização do RocketDesktop.
@@ -331,6 +418,7 @@ impl Default for RdeConfig {
             launchpad_order: Vec::new(),
             night_light: NightLightConfig::default(),
             update: UpdateConfig::default(),
+            screen: ScreenConfig::default(),
         }
     }
 }
@@ -608,6 +696,7 @@ impl RdeConfig {
         self.clipboard.normalize();
         self.autoclick.normalize();
         self.night_light.normalize();
+        self.screen.normalize();
         self.wallpaper.source = self
             .wallpaper
             .source
@@ -1370,6 +1459,29 @@ mod tests {
         assert_eq!(config.top_bar.height, 24.0);
         assert_eq!(config.autoclick, AutoClickConfig::default());
         assert_eq!(config.pinned_apps, vec!["a"]);
+        assert_eq!(config.screen, ScreenConfig::default());
+    }
+
+    #[test]
+    fn screen_inactivity_normalizes_and_never_means_disabled() {
+        let mut config = RdeConfig::default();
+        config.screen.dim_after_secs = 0;
+        config.screen.lock_after_secs = MAX_SCREEN_TIMEOUT_SECS + 50;
+        config.normalize();
+
+        assert_eq!(config.screen.dim_after(), None);
+        assert_eq!(
+            config.screen.lock_after(),
+            Some(MAX_SCREEN_TIMEOUT_SECS)
+        );
+        assert_eq!(format_inactivity_timeout(0), "Nunca");
+        assert_eq!(format_inactivity_timeout(1), "1 segundo");
+        assert_eq!(format_inactivity_timeout(90), "1 minuto e 30 segundos");
+        assert_eq!(format_inactivity_timeout(7200), "2 horas");
+
+        let text = ron::ser::to_string_pretty(&config, pretty()).unwrap();
+        let back: RdeConfig = ron::from_str(&text).unwrap();
+        assert_eq!(config, back);
     }
 
     fn tmp_leftovers(dir: &Path) -> Vec<String> {

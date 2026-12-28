@@ -199,9 +199,22 @@ impl Shell {
                 ..container::Style::default()
             });
 
+        let base: Element<'_, Message> = if self.session.dimmed && !self.session.locked {
+            let dim = container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(alpha(Color::BLACK, 0.55))),
+                    ..container::Style::default()
+                });
+            stack![base, dim].into()
+        } else {
+            base.into()
+        };
+
         match self.overlay_content() {
             Some(overlay) => stack![base, overlay].into(),
-            None => base.into(),
+            None => base,
         }
     }
 

@@ -1,0 +1,26 @@
+[package]
+name = "rde-lock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rde-lock"
+path = "src/main.rs"
+
+[dependencies]
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+chrono.workspace = true
+cosmic-text = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+libc.workspace = true
+mimalloc.workspace = true
+rde-core.workspace = true
+rde-platform.workspace = true
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop", "xkbcommon"] }
+tiny-skia = "0.11"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wayland-client = "0.31"
+zeroize.workspace = true

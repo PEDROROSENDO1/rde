@@ -68,6 +68,11 @@ pub fn update_watch() -> iced::Subscription<Message> {
     iced::Subscription::run(watch_update)
 }
 
+/// Mudanças em `$XDG_RUNTIME_DIR/rde/lock.state` (bloqueador nativo).
+pub fn lock_watch() -> iced::Subscription<Message> {
+    iced::Subscription::run(watch_lock)
+}
+
 fn watch_compositor() -> impl Stream<Item = Message> {
     rde_platform::session::subscribe().map(Message::CompositorEvent)
 }
@@ -78,6 +83,10 @@ fn watch_recording() -> impl Stream<Item = Message> {
 
 fn watch_update() -> impl Stream<Item = Message> {
     rde_platform::watch::update_watch().map(|()| Message::UpdateStateFileChanged)
+}
+
+fn watch_lock() -> impl Stream<Item = Message> {
+    rde_platform::watch::lock_watch().map(|()| Message::LockStateChanged)
 }
 
 fn watch_config() -> impl Stream<Item = Message> {
