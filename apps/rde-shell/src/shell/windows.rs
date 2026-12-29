@@ -266,6 +266,7 @@ impl Shell {
                 if matches!(kind, Some(WindowKind::Dock)) {
                     self.dock.io_ready = false;
                     self.dock.input_full = true;
+                    self.layer.applied_dock_blur = None;
                 }
                 if self.layer.overlay_window == Some(id) {
                     self.layer.overlay_window = None;

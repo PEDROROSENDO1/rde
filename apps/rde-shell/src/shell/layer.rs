@@ -41,6 +41,7 @@ pub(super) struct LayerSyncKey {
     update_present: bool,
     update_active: bool,
     dock_update_hidden: bool,
+    dock_blur: Option<ui::dock::DockBlur>,
     dim_present: bool,
     dim_active: bool,
 }
@@ -63,6 +64,7 @@ pub struct LayerState {
     /// idênticas a cada recarga de configuração.
     pub(super) applied_top_height: Option<u32>,
     pub(super) applied_dock_height: Option<u32>,
+    pub(super) applied_dock_blur: Option<ui::dock::DockBlur>,
     pub(super) applied_launcher_top: Option<i32>,
     /// Última combinação sincronizada; evita recalcular/aplicar ações de
     /// superfície a cada mensagem quando nada que elas dependem mudou.
@@ -306,6 +308,29 @@ impl Shell {
         (desired, desired_keyboard)
     }
 
+    /// Região de blur da pílula da dock para o estado atual.
+    fn desired_dock_blur(&self, update_active: bool) -> Option<ui::dock::DockBlur> {
+        if update_active {
+            return None;
+        }
+        let surface_width = self
+            .dock
+            .last_outputs
+            .iter()
+            .find(|output| output.focused)
+            .or_else(|| self.dock.last_outputs.first())
+            .map(|output| output.width as f32)
+            .unwrap_or(1920.0);
+        let metrics = ui::dock::DockMetrics::new(self.config.dock.icon_size);
+        metrics.blur_region(
+            self.dock.items.len(),
+            surface_width,
+            self.config.dock.margin,
+            self.animations.dock_reveal.value(),
+            style::dock_radius(&self.theme),
+        )
+    }
+
     /// Mantém as superfícies layer-shell e sincroniza input/teclado.
     ///
     /// A dock, o Launchpad e o overlay são **persistentes**: fechar um painel
@@ -333,6 +358,7 @@ impl Shell {
                 || self.animations.dock_reveal.value() > 0.005
                 || !self.dock.autohide);
         let (overlay_input, overlay_keyboard) = self.desired_overlay_state();
+        let dock_blur = self.desired_dock_blur(update_active);
         let key = LayerSyncKey {
             dock_present,
             dock_io_ready: self.dock.io_ready,
@@ -345,6 +371,7 @@ impl Shell {
             update_present: self.layer.update_window.is_some(),
             update_active,
             dock_update_hidden: self.dock.update_hidden,
+            dock_blur,
             dim_present: self.layer.dim_window.is_some(),
             dim_active,
         };
@@ -370,6 +397,7 @@ impl Shell {
                 self.dock.io_ready = false;
                 self.layer.applied_dock_height =
                     Some(ui::dock::layer_height(&self.config.dock).ceil() as u32);
+                self.layer.applied_dock_blur = None;
                 tasks.push(Task::done(Message::NewLayerShell {
                     settings: dock_layer_settings(&self.config),
                     id,
@@ -417,6 +445,15 @@ impl Shell {
                 }
             } else {
                 self.dock.io_ready = true;
+            }
+            // O blur não depende do `wl_input_region` já existente: a ação é
+            // enfileirada pelo iced_layershell até a janela ficar pronta.
+            if self.layer.applied_dock_blur != dock_blur {
+                tasks.push(Task::done(Message::SetBlurRegion {
+                    id,
+                    callback: dock_blur_region(dock_blur),
+                }));
+                self.layer.applied_dock_blur = dock_blur;
             }
         }
 
@@ -662,4 +699,15 @@ pub(super) fn dock_reveal_region(height: i32) -> ActionCallback {
 /// Região de input restrita ao popup do menu da barra.
 pub(super) fn popup_input_region(x: i32, y: i32, width: i32, height: i32) -> ActionCallback {
     ActionCallback::new(move |region| region.add(x, y, width, height))
+}
+
+/// Região de blur da pílula da dock (vazia quando escondida/atualizando).
+pub(super) fn dock_blur_region(blur: Option<ui::dock::DockBlur>) -> ActionCallback {
+    ActionCallback::new(move |region| {
+        if let Some(blur) = blur {
+            for (x, y, width, height) in blur.rects() {
+                region.add(x, y, width, height);
+            }
+        }
+    })
 }

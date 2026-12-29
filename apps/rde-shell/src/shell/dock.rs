@@ -326,6 +326,7 @@ impl Shell {
         self.dock.io_ready = false;
         self.layer.applied_dock_height =
             Some(ui::dock::layer_height(&self.config.dock).ceil() as u32);
+        self.layer.applied_dock_blur = None;
         Task::done(Message::NewLayerShell {
             settings: dock_layer_settings(&self.config),
             id,

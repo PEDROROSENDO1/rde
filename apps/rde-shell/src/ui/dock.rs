@@ -62,9 +62,47 @@ impl DockMetrics {
         self.icon_size + DOCK_BOUNCE_ROOM + 4.0 + 3.0
     }
 
-    /// Altura da faixa da dock: pílula (topo 2 + tile + base 8) + margem.
+    /// Altura da pílula (topo 2 + tile + base 8).
+    pub fn pill_height(self) -> f32 {
+        2.0 + self.tile_height() + 8.0
+    }
+
+    /// Altura da faixa da dock: pílula + margem.
     pub fn layer_height(self, margin: f32) -> f32 {
-        2.0 + self.tile_height() + 8.0 + margin.max(4.0)
+        self.pill_height() + margin.max(4.0)
+    }
+
+    /// Região arredondada da pílula no espaço da superfície da dock.
+    pub fn blur_region(
+        self,
+        item_count: usize,
+        surface_width: f32,
+        margin: f32,
+        reveal: f32,
+        radius: f32,
+    ) -> Option<DockBlur> {
+        let surface_width = surface_width.round().max(1.0) as i32;
+        let surface_height = self.layer_height(margin).ceil().max(1.0) as i32;
+        let width = self.dock_width(item_count).round().max(1.0) as i32;
+        let height = self.pill_height().round().max(1.0) as i32;
+        let x = ((surface_width as f32 - width as f32) / 2.0).round() as i32;
+        let base_top = surface_height as f32 - margin.max(4.0) - self.pill_height();
+        let offset = (1.0 - reveal.clamp(0.0, 1.0)) * self.layer_height(margin);
+        let y = (base_top + offset).round() as i32;
+        // Fora da superfície (dock escondida) o compositor não teria nada
+        // para desfocar: uma região vazia também limpa o blur anterior.
+        if y >= surface_height || y + height <= 0 {
+            return None;
+        }
+        Some(DockBlur {
+            x,
+            y,
+            width,
+            height,
+            radius: radius.round().max(0.0) as i32,
+            surface_width,
+            surface_height,
+        })
     }
 
     /// Largura da pílula para `item_count` apps (inclui o lançador).
@@ -106,6 +144,76 @@ impl DockMetrics {
     /// Distância da base da superfície até logo acima da pílula da dock.
     pub fn menu_bottom_offset(self, margin: f32) -> f32 {
         margin + 2.0 + self.tile_height() + 8.0 + 8.0
+    }
+}
+
+/// Região de blur da pílula da dock, em coordenadas da superfície.
+///
+/// A pílula tem cantos arredondados; o `ext-background-effect-v1` recebe
+/// retângulos, então ela é teselada em faixas de 1 px nas bordas curvas e uma
+/// faixa central (<= 57 retângulos, abaixo do limite de 64 do Pila antes de
+/// ele cair para a caixa delimitadora).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DockBlur {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    radius: i32,
+    surface_width: i32,
+    surface_height: i32,
+}
+
+impl DockBlur {
+    /// Retângulos da região, já recortados à superfície.
+    pub fn rects(self) -> Vec<(i32, i32, i32, i32)> {
+        let mut rects = Vec::new();
+        if self.width <= 0 || self.height <= 0 {
+            return rects;
+        }
+        let radius = self.radius.clamp(0, self.width.min(self.height) / 2);
+        let push = |rects: &mut Vec<(i32, i32, i32, i32)>, x: i32, y: i32, w: i32, h: i32| {
+            let x0 = x.max(0);
+            let y0 = y.max(0);
+            let x1 = (x + w).min(self.surface_width);
+            let y1 = (y + h).min(self.surface_height);
+            if x1 > x0 && y1 > y0 {
+                rects.push((x0, y0, x1 - x0, y1 - y0));
+            }
+        };
+
+        if radius == 0 {
+            push(&mut rects, self.x, self.y, self.width, self.height);
+            return rects;
+        }
+
+        // As linhas de cima e de baixo usam a mesma meia-corda da circunferência
+        // de cada canto; a faixa central fica retangular.
+        let radius_f = radius as f32;
+        for row in 0..radius {
+            let dy = radius_f - (row as f32 + 0.5);
+            let chord = (radius_f * radius_f - dy * dy).max(0.0).sqrt();
+            let inset = ((radius as f32) - chord).ceil() as i32;
+            let inset = inset.clamp(0, radius);
+            let w = self.width - 2 * inset;
+            if w <= 0 {
+                continue;
+            }
+            let x = self.x + inset;
+            push(&mut rects, x, self.y + row, w, 1);
+            push(&mut rects, x, self.y + self.height - 1 - row, w, 1);
+        }
+        let center_height = self.height - 2 * radius;
+        if center_height > 0 {
+            push(
+                &mut rects,
+                self.x,
+                self.y + radius,
+                self.width,
+                center_height,
+            );
+        }
+        rects
     }
 }
 
@@ -343,7 +451,7 @@ fn launch_hop(launch: &LaunchedApp) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::DockMetrics;
+    use super::{DockBlur, DockMetrics};
 
     #[test]
     fn drop_index_uses_item_centers() {
@@ -359,6 +467,39 @@ mod tests {
         assert_eq!(metrics.drop_index(first + 2.0 * step + 0.1, 3), 3);
         assert_eq!(metrics.drop_index(first + 3.0 * step + 10.0, 3), 3);
         assert_eq!(metrics.drop_index(999.0, 0), 0);
+    }
+
+    #[test]
+    fn blur_region_is_rounded_and_bounded() {
+        let metrics = DockMetrics::new(46.0);
+        let blur = metrics
+            .blur_region(4, 1920.0, 12.0, 1.0, 24.0)
+            .expect("visible dock has a blur region");
+        let rects = blur.rects();
+        assert!(rects.len() <= 64, "{} retângulos", rects.len());
+        assert_eq!(rects.len(), 49);
+        // As linhas dos cantos são mais estreitas que a faixa central e tudo
+        // fica dentro da superfície.
+        let width = metrics.dock_width(4).round() as i32;
+        for &(x, y, w, h) in &rects {
+            assert!(x >= 0 && y >= 0);
+            assert!(x + w <= 1920 && y + h <= metrics.layer_height(12.0).ceil() as i32);
+            assert!(w <= width);
+            if y == 0 || y == blur.height - 1 {
+                assert!(w < width);
+            }
+        }
+        // Escondida (deslocada para fora da superfície) não desfoca nada.
+        assert!(metrics.blur_region(4, 1920.0, 12.0, 0.0, 24.0).is_none());
+        // Raio zero vira um único retângulo.
+        let square = DockBlur { radius: 0, ..blur };
+        assert_eq!(square.rects().len(), 1);
+        // O maior raio do tema ainda cabe no limite do compositor.
+        let big = metrics
+            .blur_region(4, 1920.0, 12.0, 1.0, 28.0)
+            .expect("visible dock has a blur region");
+        assert_eq!(big.rects().len(), 57);
+        assert!(big.rects().len() < 64);
     }
 
     #[test]

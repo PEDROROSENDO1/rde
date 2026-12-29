@@ -120,15 +120,25 @@ pub fn top_bar(theme: &RdeTheme) -> container::Style {
     }
 }
 
+/// Raio dos cantos da pílula da dock, compartilhado com a região de blur.
+pub fn dock_radius(theme: &RdeTheme) -> f32 {
+    (theme.radius_panel() + 6.0).min(28.0)
+}
+
+/// Fundo translúcido da pílula da dock: o blur do compositor aparece atrás.
+pub fn dock_background(theme: &RdeTheme) -> iced::Color {
+    alpha(theme.panel(), 0.72)
+}
+
 /// Pílula flutuante da dock.
 pub fn dock(theme: &RdeTheme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(theme.panel())),
+        background: Some(Background::Color(dock_background(theme))),
         text_color: Some(theme.text_primary()),
         border: Border {
             color: theme.border(),
             width: 1.0,
-            radius: (theme.radius_panel() + 6.0).min(28.0).into(),
+            radius: dock_radius(theme).into(),
         },
         shadow: Shadow {
             color: alpha(iced::Color::BLACK, 0.42),

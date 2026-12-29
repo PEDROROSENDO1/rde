@@ -116,6 +116,12 @@ opt-level = 3
 # adiciona o braço `_`; remova quando upstream corrigir.
 [patch.crates-io]
 iced_layershell = { path = "vendor/iced_layershell" }
+# O layershellev 0.18.1 não expõe ext-background-effect-v1. O patch vincula o
+# manager no build e adiciona `WindowState::set_blur_region` para a dock.
+layershellev = { path = "vendor/layershellev" }
+# O iced_layershell_macros 0.18.1 precisa conhecer a ação SetBlurRegion para
+# gerar a variante correspondente em `#[to_layer_message(multi)]`.
+iced_layershell_macros = { path = "vendor/iced_layershell_macros" }
 # O clipboard_wayland do window_clipboard usa smithay-clipboard numa conexão
 # Wayland sem foco, que não recebe seleções no Pila. O patch usa
 # ext_data_control_v1 (quando disponível) e mantém o smithay como fallback.

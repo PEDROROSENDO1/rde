@@ -770,6 +770,14 @@ where
                     .set_input_region(self.wl_input_region.as_ref());
                 layer_shell_window.get_wlsurface().commit();
             }
+            LayerShellCustomAction::SetBlurRegion(set_region) => {
+                ref_layer_shell_window!(ev, iced_id, layer_shell_id, layer_shell_window);
+                let set_region = set_region.0;
+                let layer_shell_id = layer_shell_window.id();
+                let surface = layer_shell_window.get_wlsurface().clone();
+                ev.set_blur_region(layer_shell_id, |region| set_region(region));
+                surface.commit();
+            }
             LayerShellCustomAction::VirtualKeyboardPressed { key } => {
                 use layershellev::reexport::wayland_client::KeyState;
                 let ky = ev.get_virtual_keyboard().unwrap();

@@ -2123,8 +2123,6 @@ dependencies = [
 [[package]]
 name = "iced_layershell_macros"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d591978798f06cc6b46fee575174decf7d33e96977829153e104c1b265e7633"
 dependencies = [
  "darling",
  "manyhow",
@@ -2601,8 +2599,6 @@ dependencies = [
 [[package]]
 name = "layershellev"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88f48eaa0c702d491d6411620eca91eae3beecc018e79402708f97e1cc948ad8"
 dependencies = [
  "calloop 0.14.5",
  "calloop-wayland-source 0.4.2",

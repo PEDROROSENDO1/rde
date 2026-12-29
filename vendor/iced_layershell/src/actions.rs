@@ -81,6 +81,7 @@ pub enum LayerShellCustomAction {
         id: IcedId,
     },
     SetInputRegion(ActionCallback),
+    SetBlurRegion(ActionCallback),
     NewPopUp {
         settings: IcedNewPopupSettings,
         id: IcedId,
