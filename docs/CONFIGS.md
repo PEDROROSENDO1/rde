@@ -19,6 +19,7 @@ O RocketDesktop tem duas camadas de configuração:
         magnify: true,
         show_running_indicators: true,
         margin: 10.0,          // margem entre a dock e a borda da tela
+        opacity: 0.72,         // opacidade do fundo da pílula (0.1–1.0)
     ),
     top_bar: (
         height: 32.0,
@@ -75,6 +76,31 @@ de segurança e desliga essa permissão (removendo o arquivo) quando o históric
 conteúdo é salvo em disco. O shell lê o clipboard via `ext_data_control_v1`
 (sem depender de foco); nos apps iced, o `clipboard_wayland` local faz o mesmo
 com fallback para `smithay-clipboard`.
+
+### Aparência da dock
+
+A página **Aparência → Dock** de `rde-settings` controla o tamanho dos ícones,
+a margem e os itens de comportamento. Na seção **Fundo e desfoque** ela também
+ajusta a opacidade do fundo da pílula (`dock.opacity` em `config.ron`, de 10% a
+100%, padrão 72%) e a intensidade do desfoque atrás da dock de 0% a 100% (0%
+desliga o desfoque; padrão 50%).
+
+A opacidade é aplicada pelo shell ao vivo pelo watcher de `config.ron`. Já a
+intensidade do desfoque vive no Pila como `blur-strength` na regra de camada do
+namespace `rde-dock` em `~/.config/pila/config.toml`:
+
+```toml
+[[layer-rule]]
+namespace = "rde-dock"
+blur-strength = 0.5
+```
+
+O `rde-settings` lê o valor efetivo dessa regra (considerando curingas e regras
+posteriores) e, ao salvar, atualiza a regra exata ou acrescenta uma no fim para
+que tenha efeito; o restante do `config.toml` e os comentários são preservados.
+O Pila recarrega o arquivo e redesenha o desfoque na hora. O padrão de
+`blur-strength` no Pila é 0.5 (metade do alcance original) e vale para as
+demais superfícies que pedem blur.
 
 ### Papel de parede
 

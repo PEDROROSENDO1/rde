@@ -126,14 +126,14 @@ pub fn dock_radius(theme: &RdeTheme) -> f32 {
 }
 
 /// Fundo translúcido da pílula da dock: o blur do compositor aparece atrás.
-pub fn dock_background(theme: &RdeTheme) -> iced::Color {
-    alpha(theme.panel(), 0.72)
+pub fn dock_background(theme: &RdeTheme, opacity: f32) -> iced::Color {
+    alpha(theme.panel(), opacity.clamp(0.0, 1.0))
 }
 
 /// Pílula flutuante da dock.
-pub fn dock(theme: &RdeTheme) -> container::Style {
+pub fn dock(theme: &RdeTheme, opacity: f32) -> container::Style {
     container::Style {
-        background: Some(Background::Color(dock_background(theme))),
+        background: Some(Background::Color(dock_background(theme, opacity))),
         text_color: Some(theme.text_primary()),
         border: Border {
             color: theme.border(),

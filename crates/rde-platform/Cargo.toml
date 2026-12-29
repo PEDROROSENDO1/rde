@@ -24,6 +24,7 @@ sctk = { package = "smithay-client-toolkit", version = "0.20", default-features 
 tempfile.workspace = true
 tokio.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 tracing.workspace = true
 wayland-backend = { version = "0.3", default-features = false, features = ["client_system"] }
 wayland-client = "0.31"

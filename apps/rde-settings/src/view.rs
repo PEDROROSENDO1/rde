@@ -11,8 +11,8 @@ use crate::app::{
 use iced::widget::{Space, column, container, image, pick_list, row, scrollable, svg, text_input};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use rde_core::{
-    ThemeMode, WallpaperFit, config_path, format_hhmm, format_inactivity_timeout,
-    greeter_config_path, intensity_from_temperature, theme_path,
+    DOCK_OPACITY_MAX, DOCK_OPACITY_MIN, ThemeMode, WallpaperFit, config_path, format_hhmm,
+    format_inactivity_timeout, greeter_config_path, intensity_from_temperature, theme_path,
 };
 use rde_platform::{
     AudioDevice, BluetoothDevice, DefaultCandidate, DefaultRole, NetworkDevice, PowerAction,
@@ -2951,6 +2951,12 @@ fn avatar_settings<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a,
 fn dock<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
     let icon_size = app.config.dock.icon_size.round().clamp(36.0, 54.0) as u8;
     let margin = app.config.dock.margin.round().clamp(0.0, 64.0) as u8;
+    let opacity_min = (DOCK_OPACITY_MIN * 100.0).round() as u8;
+    let opacity_max = (DOCK_OPACITY_MAX * 100.0).round() as u8;
+    let opacity = (app.config.dock.opacity * 100.0)
+        .round()
+        .clamp(f32::from(opacity_min), f32::from(opacity_max)) as u8;
+    let blur = app.dock_blur_percent.min(100);
 
     column![
         section_label(theme, "ÍCONES E COMPORTAMENTO"),
@@ -2990,6 +2996,46 @@ fn dock<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
                     "Mostra um ponto abaixo dos aplicativos abertos.",
                     app.config.dock.show_running_indicators,
                     Message::ToggleDockIndicators,
+                ),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ),
+        Space::new().height(16),
+        section_label(theme, "FUNDO E DESFOQUE"),
+        Space::new().height(6),
+        subtle_card(
+            theme,
+            column![
+                slider_setting(
+                    theme,
+                    "Opacidade do fundo",
+                    "Transparência da pílula da dock sobre o que está atrás (10–100%).",
+                    format!("{opacity}%"),
+                    level_slider_range(
+                        theme,
+                        opacity,
+                        opacity_min,
+                        opacity_max,
+                        Message::DockOpacity,
+                        Message::Commit,
+                    ),
+                ),
+                Space::new().height(4),
+                menu_divider(theme),
+                slider_setting(
+                    theme,
+                    "Intensidade do desfoque",
+                    "Desfoque do compositor atrás da dock (0% desliga o desfoque).",
+                    format!("{blur}%"),
+                    level_slider_range(
+                        theme,
+                        blur,
+                        0,
+                        100,
+                        Message::DockBlurStrength,
+                        Message::Commit,
+                    ),
                 ),
             ]
             .spacing(4)

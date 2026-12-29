@@ -143,6 +143,9 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
 - `hotkeys` — leitura/inspeção de `~/.config/pila/config.toml` (`[bindings]`),
   detecção de conflitos (inclusive padrões do Pila) e instalação sem
   sobrescrever bindings existentes;
+- `pila_blur` — lê e grava `blur-strength` da regra de camada `rde-dock` no
+  `config.toml` do Pila (usado pela página Aparência → Dock do Settings),
+  considerando regras com curinga e preservando o restante do arquivo;
 - `ipc` — servidor/cliente Unix socket em `$XDG_RUNTIME_DIR/rde/shell.sock`
   para `rde toggle-launcher` alternar o Launchpad de fora do shell;
 - `clipboard`/`clipboard_history` — cliente `ext_data_control_v1` sem foco

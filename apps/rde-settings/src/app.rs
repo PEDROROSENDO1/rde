@@ -11,15 +11,15 @@ use crate::view;
 use iced::widget::image;
 use iced::{Size, Task, window};
 use rde_core::{
-    AppCatalog, GreeterConfig, MAX_SCREEN_TIMEOUT_SECS, RdeConfig, SYSTEM_GREETER_CONFIG_PATH,
-    ThemeMode, ThemeTokens, WallpaperConfig, WallpaperFit, config_path, format_hhmm,
-    greeter_config_path, parse_hhmm, temperature_from_intensity,
+    AppCatalog, DOCK_OPACITY_MAX, DOCK_OPACITY_MIN, GreeterConfig, MAX_SCREEN_TIMEOUT_SECS,
+    RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ThemeMode, ThemeTokens, WallpaperConfig, WallpaperFit,
+    config_path, format_hhmm, greeter_config_path, parse_hhmm, temperature_from_intensity,
 };
 use rde_platform::{
     AccountState, AudioState, BluetoothState, DefaultRole, DefaultsState, MediaInfo, Monitor,
     MonitorSetting, NetworkOverview, PowerAction, PowerProfile, PowerState, SystemUser,
     account as account_platform, audio, avatar, bluetooth, defaults, monitors,
-    network as network_platform, power, update as update_platform, wallpaper,
+    network as network_platform, pila_blur, power, update as update_platform, wallpaper,
 };
 use rde_platform::update::{UpdateInfo, UpdateProgress, UpdateStage};
 use rde_ui::RdeTheme;
@@ -292,6 +292,8 @@ pub(crate) enum Message {
 
     DockIconSize(u8),
     DockMargin(u8),
+    DockOpacity(u8),
+    DockBlurStrength(u8),
     TopBarHeight(u8),
     ToggleDockMagnify,
     ToggleDockIndicators,
@@ -441,6 +443,9 @@ pub(crate) enum Message {
 
 pub(crate) struct SettingsApp {
     pub(crate) config: RdeConfig,
+    /// Intensidade do desfoque da dock no Pila (0–100%).
+    pub(crate) dock_blur_percent: u8,
+    dock_blur_dirty: bool,
     pub(crate) greeter: GreeterConfig,
     pub(crate) greeter_bg_input: String,
     pub(crate) greeter_sync_status: Option<(bool, String)>,
@@ -531,6 +536,10 @@ pub(crate) struct SettingsApp {
 impl SettingsApp {
     pub(crate) fn boot() -> (Self, Task<Message>) {
         let config = RdeConfig::load();
+        let dock_blur_percent = pila_blur::load_dock_blur_percent().unwrap_or_else(|err| {
+            tracing::warn!(%err, "não foi possível ler o desfoque da dock no Pila");
+            pila_blur::DEFAULT_DOCK_BLUR_PERCENT
+        });
         let greeter = GreeterConfig::load_user();
         let greeter_bg_input = greeter.background_image.clone().unwrap_or_default();
         let nightlight_start_input = config.night_light.start_time.clone();
@@ -557,6 +566,8 @@ impl SettingsApp {
         (
             Self {
                 config,
+                dock_blur_percent,
+                dock_blur_dirty: false,
                 greeter,
                 greeter_bg_input,
                 greeter_sync_status: None,
@@ -804,6 +815,19 @@ impl SettingsApp {
             }
             Message::DockMargin(margin) => {
                 self.config.dock.margin = f32::from(margin.min(64));
+                self.draft = true;
+            }
+            Message::DockOpacity(percent) => {
+                let percent = percent.clamp(
+                    (DOCK_OPACITY_MIN * 100.0) as u8,
+                    (DOCK_OPACITY_MAX * 100.0) as u8,
+                );
+                self.config.dock.opacity = f32::from(percent) / 100.0;
+                self.draft = true;
+            }
+            Message::DockBlurStrength(percent) => {
+                self.dock_blur_percent = percent.min(100);
+                self.dock_blur_dirty = true;
                 self.draft = true;
             }
             Message::TopBarHeight(height) => {
@@ -2037,8 +2061,16 @@ impl SettingsApp {
         self.revision += 1;
         let revision = self.revision;
         let config = self.config.clone();
-
-        Task::perform(save_config(config, revision), Message::Saved)
+        let mut tasks = vec![Task::perform(save_config(config, revision), Message::Saved)];
+        if self.dock_blur_dirty {
+            self.dock_blur_dirty = false;
+            let percent = self.dock_blur_percent;
+            tasks.push(Task::perform(
+                async move { pila_blur::save_dock_blur_percent_revision(percent, revision) },
+                Message::Saved,
+            ));
+        }
+        Task::batch(tasks)
     }
 
     fn persist_greeter(&self) -> Task<Message> {

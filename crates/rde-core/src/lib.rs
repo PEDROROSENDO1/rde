@@ -26,12 +26,12 @@ pub use autoclick_script::{
 };
 pub use config::{
     APP_NAMESPACE, AutoClickButton, AutoClickConfig, AutoClickMode, CONFIG_SCHEMA_VERSION,
-    ClipboardConfig, ConfigError, DockConfig, GreeterConfig, LAUNCHPAD_FOLDER_PREFIX,
-    LaunchpadFolder, MAX_SCREEN_TIMEOUT_SECS, RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ScreenConfig,
-    ThemeMode, TopBarConfig, UpdateConfig, WallpaperConfig, WallpaperFit, app_config_path, cache_dir,
-    config_dir, config_dir_for, config_path, data_dir, format_inactivity_timeout,
-    greeter_config_path, launchpad_folder_token, theme_path, wallpaper_cache_dir, wallpapers_dir,
-    write_atomic, write_atomic_bytes,
+    ClipboardConfig, ConfigError, DOCK_OPACITY_DEFAULT, DOCK_OPACITY_MAX, DOCK_OPACITY_MIN,
+    DockConfig, GreeterConfig, LAUNCHPAD_FOLDER_PREFIX, LaunchpadFolder, MAX_SCREEN_TIMEOUT_SECS,
+    RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ScreenConfig, ThemeMode, TopBarConfig, UpdateConfig,
+    WallpaperConfig, WallpaperFit, app_config_path, cache_dir, config_dir, config_dir_for,
+    config_path, data_dir, format_inactivity_timeout, greeter_config_path, launchpad_folder_token,
+    theme_path, wallpaper_cache_dir, wallpapers_dir, write_atomic, write_atomic_bytes,
 };
 pub use logging::{FileLogWriter, append_log, file_log_writer, log_file_path};
 pub use night_light::{

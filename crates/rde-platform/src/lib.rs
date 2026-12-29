@@ -27,6 +27,7 @@ pub mod monitors;
 pub mod network;
 pub mod nightlight;
 pub mod outputs;
+pub mod pila_blur;
 pub mod power;
 pub mod process;
 pub mod recording;

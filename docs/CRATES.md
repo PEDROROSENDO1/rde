@@ -44,6 +44,7 @@
 | `tokio` | `rde-platform::recording` | Runtime assíncrono do cliente D-Bus/portal durante a gravação |
 | `evdev` 0.13.2 | `rde-platform::autoclick` | Ponteiro virtual via `/dev/uinput` com eixos absolutos `ABS_X`/`ABS_Y` e botões (AutoClick contínuo e script funcionam em Wayland sem protocolo do compositor) |
 | `toml` | `rde-platform::hotkeys` | Leitura/validação e inserção preservando formato de `~/.config/pila/config.toml` (`[bindings]`) |
+| `toml_edit` | `rde-platform::pila_blur` | Edição preservando comentários da regra `[[layer-rule]]` `rde-dock` (`blur-strength`) em `~/.config/pila/config.toml` |
 | `ffmpeg` (externo) | `rde-platform::capture/recording/thumbnail` | Encoder WebP com perdas (`libwebp`), gravador WebM (`libvpx`/`libvpx-vp9` + `libopus`/`libvorbis`) e frame representativo de miniaturas de vídeo (1 thread, timeout 8 s) |
 | `pdftoppm` / `gs` (externos) | `rde-platform::thumbnail` | Primeira página de PDF em PNG para miniatura (poppler; fallback ghostscript), com timeout e limites de tamanho |
 | `pacman` (externo) | `install-rde` | Instala o catálogo `ARCH_PACKAGE_GROUPS` de dependências oficiais do Arch Linux com `pacman -S --needed --noconfirm` (via `sudo`/`pkexec` quando necessário); `--install-deps` executa só essa etapa e o fluxo normal detecta pacotes ausentes com `pacman -Qq` e pergunta/instala antes dos arquivos |
@@ -86,7 +87,6 @@ Remova o patch quando upstream incorporar as correções.
 | `criterion` / `divan` | Benchmarks de catálogo, busca e reconciliação de janelas. |
 | `cargo-audit` / `cargo-deny` | Podem entrar no CI. |
 | `ignore` / `rayon` | `rde-files` usa `std::fs`, cacheia os índices filtrados/ordenados e lê diretórios fora da UI thread. As miniaturas usam um pool próprio de 1–3 threads com fila cancelável por viewport/época (`apps/rde-files/src/thumbs.rs`); `rayon` não foi adotado porque um pool paralelo fixo não oferece priorização lazy nem descarte de tarefas obsoletas. `ignore` continua candidato só se a busca recursiva crescer. |
-| `toml_edit` | Não adotado: `rde` usa RON e, para o `config.toml` do Pila, insere linhas preservando o texto com `toml` sem reformatar o arquivo. |
 | `jwalk` | Não adicionar; a própria crate recomenda alternativas. |
 | `mpris`, `networkmanager`, `bluez-async` | Evitar a stack D-Bus antiga; usar `zbus`. |
 | `notify-rust` | Só faz sentido quando houver servidor de notificações. |
