@@ -147,18 +147,16 @@ fn normalize_search(input: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppearanceTab {
     Theme,
-    Effects,
     Dock,
     TopBar,
 }
 
 impl AppearanceTab {
-    pub(crate) const ALL: [Self; 4] = [Self::Theme, Self::Effects, Self::Dock, Self::TopBar];
+    pub(crate) const ALL: [Self; 3] = [Self::Theme, Self::Dock, Self::TopBar];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Theme => "Tema",
-            Self::Effects => "Efeitos",
             Self::Dock => "Dock",
             Self::TopBar => "Barra superior",
         }

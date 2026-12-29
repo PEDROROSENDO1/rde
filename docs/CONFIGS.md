@@ -82,9 +82,9 @@ A página **Aparência → Dock** de `rde-settings` controla o tamanho dos ícon
 a margem e os itens de comportamento da dock. O fundo da dock e o fundo do
 **Launchpad** usam o desfoque do Pila (`ext-background-effect-v1`).
 
-A página **Aparência → Efeitos** ajusta o desfoque e a opacidade de **todas as
-superfícies com blur do sistema** (dock, Launchpad, painéis e janelas que
-pedem blur ou têm blur forçado por regra):
+A aba **Aparência → Tema** (seção **Desfoque e transparência**) ajusta o
+desfoque e a opacidade de **todas as superfícies com blur do sistema** (dock,
+Launchpad, painéis e janelas que pedem blur ou têm blur forçado por regra):
 
 - **Opacidade dos elementos com blur** — 10% a 100% (padrão 72%).
 - **Intensidade do desfoque** — 0% a 100% (padrão 50%; 0% desliga o blur).

@@ -229,7 +229,6 @@ fn appearance<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Mess
 
     let body: Element<'a, Message> = match app.appearance_tab {
         AppearanceTab::Theme => appearance_theme(theme, app),
-        AppearanceTab::Effects => appearance_effects(theme, app),
         AppearanceTab::Dock => dock(theme, app),
         AppearanceTab::TopBar => top_bar(theme, app),
     };
@@ -549,6 +548,8 @@ fn appearance_theme<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a
             ]
             .width(Length::Fill),
         ),
+        Space::new().height(16),
+        appearance_effects(theme, app),
     ]
     .width(Length::Fill)
     .into()

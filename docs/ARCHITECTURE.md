@@ -144,7 +144,7 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
   detecção de conflitos (inclusive padrões do Pila) e instalação sem
   sobrescrever bindings existentes;
 - `pila_blur` — lê e grava `[blur] strength` e `[blur] opacity` no
-  `config.toml` do Pila (seção Efeitos do Settings), preservando o restante do
+  `config.toml` do Pila (seção Desfoque e transparência em Aparência → Tema), preservando o restante do
   arquivo e migrando a regra `rde-dock` antiga;
 - `ipc` — servidor/cliente Unix socket em `$XDG_RUNTIME_DIR/rde/shell.sock`
   para `rde toggle-launcher` alternar o Launchpad de fora do shell;
