@@ -332,7 +332,6 @@ pub fn view<'a>(theme: &'a RdeTheme, data: &DockView<'a>) -> Element<'a, Message
         );
     }
 
-    let dock_opacity = data.config.opacity;
     let pill = container(items)
         .padding(Padding {
             top: 2.0,
@@ -340,7 +339,7 @@ pub fn view<'a>(theme: &'a RdeTheme, data: &DockView<'a>) -> Element<'a, Message
             bottom: 8.0,
             left: 12.0,
         })
-        .style(move |_| style::dock(theme, dock_opacity));
+        .style(move |_| style::dock(theme));
 
     // A pílula inteira é a área de drop: o ponteiro em qualquer ponto (inclusive
     // vãos e padding) resolve para a posição de inserção mais próxima. Sair da

@@ -143,9 +143,9 @@ permanecer testável e reutilizável pelo instalador e por ferramentas CLI:
 - `hotkeys` — leitura/inspeção de `~/.config/pila/config.toml` (`[bindings]`),
   detecção de conflitos (inclusive padrões do Pila) e instalação sem
   sobrescrever bindings existentes;
-- `pila_blur` — lê e grava `blur-strength` da regra de camada `rde-dock` no
-  `config.toml` do Pila (usado pela página Aparência → Dock do Settings),
-  considerando regras com curinga e preservando o restante do arquivo;
+- `pila_blur` — lê e grava `[blur] strength` e `[blur] opacity` no
+  `config.toml` do Pila (seção Efeitos do Settings), preservando o restante do
+  arquivo e migrando a regra `rde-dock` antiga;
 - `ipc` — servidor/cliente Unix socket em `$XDG_RUNTIME_DIR/rde/shell.sock`
   para `rde toggle-launcher` alternar o Launchpad de fora do shell;
 - `clipboard`/`clipboard_history` — cliente `ext_data_control_v1` sem foco
@@ -357,6 +357,8 @@ Características:
 - instala sessão Wayland (`extra/rde-session`, `extra/desktop/rde.desktop`) e
   os `.desktop` de apps presentes, reescrevendo o `Exec=` para o caminho
   absoluto do binário instalado (essencial em `--user`/`--prefix`);
+- o shell também pede blur no fundo do Launchpad (`namespace = "rde-launcher"`),
+  cuja superfície cobre toda a área abaixo da barra superior;
 - atualiza `~/.config/pila/config.toml` para o RDE: aponta `launcher` para
   `<prefixo>/bin/rde toggle-launcher`, migra bindings `snap <direção>` para
   `snap-toward <direção>` e remove `penguimde` do `autostart` legado,

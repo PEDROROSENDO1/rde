@@ -11,8 +11,8 @@ use crate::app::{
 use iced::widget::{Space, column, container, image, pick_list, row, scrollable, svg, text_input};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding};
 use rde_core::{
-    DOCK_OPACITY_MAX, DOCK_OPACITY_MIN, ThemeMode, WallpaperFit, config_path, format_hhmm,
-    format_inactivity_timeout, greeter_config_path, intensity_from_temperature, theme_path,
+    ThemeMode, WallpaperFit, config_path, format_hhmm, format_inactivity_timeout,
+    greeter_config_path, intensity_from_temperature, theme_path,
 };
 use rde_platform::{
     AudioDevice, BluetoothDevice, DefaultCandidate, DefaultRole, NetworkDevice, PowerAction,
@@ -229,6 +229,7 @@ fn appearance<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Mess
 
     let body: Element<'a, Message> = match app.appearance_tab {
         AppearanceTab::Theme => appearance_theme(theme, app),
+        AppearanceTab::Effects => appearance_effects(theme, app),
         AppearanceTab::Dock => dock(theme, app),
         AppearanceTab::TopBar => top_bar(theme, app),
     };
@@ -432,6 +433,60 @@ fn app_visibility_setting<'a>(
         },
         ..container::Style::default()
     })
+}
+
+fn appearance_effects<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
+    let opacity_min = rde_platform::pila_blur::MIN_OPACITY_PERCENT;
+    let opacity_max = rde_platform::pila_blur::MAX_OPACITY_PERCENT;
+    let opacity = app.blur_opacity_percent.clamp(opacity_min, opacity_max);
+    let strength = app.blur_strength_percent.clamp(
+        rde_platform::pila_blur::MIN_STRENGTH_PERCENT,
+        rde_platform::pila_blur::MAX_STRENGTH_PERCENT,
+    );
+
+    column![
+        section_label(theme, "DESFOQUE E TRANSPARÊNCIA"),
+        Space::new().height(6),
+        subtle_card(
+            theme,
+            column![
+                slider_setting(
+                    theme,
+                    "Opacidade dos elementos com blur",
+                    "Transparência das superfícies com desfoque no sistema inteiro — dock, Launchpad, painéis e janelas (10–100%).",
+                    format!("{opacity}%"),
+                    level_slider_range(
+                        theme,
+                        opacity,
+                        opacity_min,
+                        opacity_max,
+                        Message::BlurOpacity,
+                        Message::Commit,
+                    ),
+                ),
+                Space::new().height(4),
+                menu_divider(theme),
+                slider_setting(
+                    theme,
+                    "Intensidade do desfoque",
+                    "Força do desfoque do compositor atrás de todas as superfícies com blur (0% desliga).",
+                    format!("{strength}%"),
+                    level_slider_range(
+                        theme,
+                        strength,
+                        0,
+                        100,
+                        Message::BlurStrength,
+                        Message::Commit,
+                    ),
+                ),
+            ]
+            .spacing(4)
+            .width(Length::Fill),
+        ),
+    ]
+    .width(Length::Fill)
+    .into()
 }
 
 fn appearance_theme<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
@@ -2951,12 +3006,6 @@ fn avatar_settings<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a,
 fn dock<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
     let icon_size = app.config.dock.icon_size.round().clamp(36.0, 54.0) as u8;
     let margin = app.config.dock.margin.round().clamp(0.0, 64.0) as u8;
-    let opacity_min = (DOCK_OPACITY_MIN * 100.0).round() as u8;
-    let opacity_max = (DOCK_OPACITY_MAX * 100.0).round() as u8;
-    let opacity = (app.config.dock.opacity * 100.0)
-        .round()
-        .clamp(f32::from(opacity_min), f32::from(opacity_max)) as u8;
-    let blur = app.dock_blur_percent.min(100);
 
     column![
         section_label(theme, "ÍCONES E COMPORTAMENTO"),
@@ -2996,46 +3045,6 @@ fn dock<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<'a, Message> {
                     "Mostra um ponto abaixo dos aplicativos abertos.",
                     app.config.dock.show_running_indicators,
                     Message::ToggleDockIndicators,
-                ),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-        ),
-        Space::new().height(16),
-        section_label(theme, "FUNDO E DESFOQUE"),
-        Space::new().height(6),
-        subtle_card(
-            theme,
-            column![
-                slider_setting(
-                    theme,
-                    "Opacidade do fundo",
-                    "Transparência da pílula da dock sobre o que está atrás (10–100%).",
-                    format!("{opacity}%"),
-                    level_slider_range(
-                        theme,
-                        opacity,
-                        opacity_min,
-                        opacity_max,
-                        Message::DockOpacity,
-                        Message::Commit,
-                    ),
-                ),
-                Space::new().height(4),
-                menu_divider(theme),
-                slider_setting(
-                    theme,
-                    "Intensidade do desfoque",
-                    "Desfoque do compositor atrás da dock (0% desliga o desfoque).",
-                    format!("{blur}%"),
-                    level_slider_range(
-                        theme,
-                        blur,
-                        0,
-                        100,
-                        Message::DockBlurStrength,
-                        Message::Commit,
-                    ),
                 ),
             ]
             .spacing(4)

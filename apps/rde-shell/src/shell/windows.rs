@@ -276,6 +276,7 @@ impl Shell {
                 if self.layer.launcher_window == Some(id) {
                     self.layer.launcher_window = None;
                     self.layer.launcher_input = false;
+                    self.layer.applied_launcher_blur = None;
                 }
                 if self.layer.update_window == Some(id) {
                     self.layer.update_window = None;

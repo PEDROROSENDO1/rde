@@ -35,6 +35,7 @@ pub(super) struct LayerSyncKey {
     dock_full: bool,
     launcher_present: bool,
     launcher_open: bool,
+    launcher_blur: bool,
     overlay_present: bool,
     overlay_input: OverlayInput,
     overlay_keyboard: KeyboardInteractivity,
@@ -65,6 +66,7 @@ pub struct LayerState {
     pub(super) applied_top_height: Option<u32>,
     pub(super) applied_dock_height: Option<u32>,
     pub(super) applied_dock_blur: Option<ui::dock::DockBlur>,
+    pub(super) applied_launcher_blur: Option<bool>,
     pub(super) applied_launcher_top: Option<i32>,
     /// Última combinação sincronizada; evita recalcular/aplicar ações de
     /// superfície a cada mensagem quando nada que elas dependem mudou.
@@ -359,12 +361,14 @@ impl Shell {
                 || !self.dock.autohide);
         let (overlay_input, overlay_keyboard) = self.desired_overlay_state();
         let dock_blur = self.desired_dock_blur(update_active);
+        let launcher_blur = self.launcher.open && !update_active;
         let key = LayerSyncKey {
             dock_present,
             dock_io_ready: self.dock.io_ready,
             dock_full,
             launcher_present: self.layer.launcher_window.is_some(),
             launcher_open: self.launcher.open,
+            launcher_blur,
             overlay_present: self.layer.overlay_window.is_some(),
             overlay_input,
             overlay_keyboard,
@@ -462,6 +466,7 @@ impl Shell {
             let id = window::Id::unique();
             self.layer.launcher_window = Some(id);
             self.layer.launcher_input = self.launcher.open;
+            self.layer.applied_launcher_blur = None;
             self.layer.applied_launcher_top =
                 Some(self.config.top_bar.height.clamp(24.0, 64.0).ceil() as i32);
             self.layer.windows.insert(id, WindowKind::Launcher);
@@ -489,6 +494,15 @@ impl Shell {
                     KeyboardInteractivity::None
                 },
             }));
+        }
+        if let Some(id) = self.layer.launcher_window
+            && self.layer.applied_launcher_blur != Some(launcher_blur)
+        {
+            tasks.push(Task::done(Message::SetBlurRegion {
+                id,
+                callback: launcher_blur_region(launcher_blur),
+            }));
+            self.layer.applied_launcher_blur = Some(launcher_blur);
         }
 
         // Overlay persistente (menus, Control Center, dock menu e diálogos).
@@ -708,6 +722,16 @@ pub(super) fn dock_blur_region(blur: Option<ui::dock::DockBlur>) -> ActionCallba
             for (x, y, width, height) in blur.rects() {
                 region.add(x, y, width, height);
             }
+        }
+    })
+}
+
+/// Região de blur do fundo do Launchpad: a superfície inteira abaixo da
+/// barra superior, limpa quando fechado ou durante a atualização.
+pub(super) fn launcher_blur_region(active: bool) -> ActionCallback {
+    ActionCallback::new(move |region| {
+        if active {
+            region.add(0, 0, 1_000_000, 1_000_000);
         }
     })
 }

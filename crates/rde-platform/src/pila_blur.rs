@@ -1,37 +1,49 @@
-//! Intensidade do desfoque de fundo da dock no Pila.
+//! Configuração global de desfoque e opacidade no Pila.
 //!
-//! O Pila aplica desfoque a pedido dos clientes (`ext-background-effect`). A
-//! força fica na regra de camada `[[layer-rule]]` do namespace `rde-dock`
-//! (`blur-strength`, de 0 a 1; 0 desliga). O padrão do Pila é 0.5 e esta
-//! interface também expõe o valor em porcentagem (0–100%).
+//! O Pila aplica desfoque a pedido dos clientes (`ext-background-effect`) e
+//! pelas regras de janela/camada. A força e a opacidade globais ficam em
+//! `~/.config/pila/config.toml`, na seção `[blur]`:
+//!
+//! ```toml
+//! [blur]
+//! strength = 0.5   # 0.0 a 1.0; 0 desliga o desfoque
+//! opacity = 0.72   # 0.1 a 1.0; opacidade das superfícies com desfoque
+//! ```
+//!
+//! A página de Configurações ajusta esses valores em porcentagem (0–100% e
+//! 10–100%). Regras individuais `[[window-rule]]`/`[[layer-rule]]` ainda podem
+//! sobrescrever `opacity` e `blur-strength` no próprio `config.toml`.
 
 use rde_core::write_atomic;
 use std::{fs, path::Path, sync::Mutex};
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, Item, Table, value};
 
-/// Namespace da superfície da dock no shell (`dock_layer_settings`).
-pub const DOCK_NAMESPACE: &str = "rde-dock";
-/// Mesmo padrão de `blur::DEFAULT_BLUR_STRENGTH` no Pila.
-pub const DEFAULT_BLUR_STRENGTH: f64 = 0.5;
-pub const DEFAULT_DOCK_BLUR_PERCENT: u8 = 50;
+/// Namespace usado pela versão anterior para uma regra só da dock; ao salvar,
+/// o `blur-strength` dessa regra é removido para a configuração global valer.
+const LEGACY_DOCK_NAMESPACE: &str = "rde-dock";
 
-fn wildcard_match(pattern: &str, text: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    let Some(mut rest) = text.strip_prefix(first) else {
-        return false;
-    };
-    let parts: Vec<&str> = parts.collect();
-    let Some((last, middle)) = parts.split_last() else {
-        return rest.is_empty();
-    };
-    for part in middle {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
+pub const MIN_STRENGTH_PERCENT: u8 = 0;
+pub const MAX_STRENGTH_PERCENT: u8 = 100;
+pub const DEFAULT_STRENGTH_PERCENT: u8 = 50;
+pub const MIN_OPACITY_PERCENT: u8 = 10;
+pub const MAX_OPACITY_PERCENT: u8 = 100;
+pub const DEFAULT_OPACITY_PERCENT: u8 = 72;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalBlurSettings {
+    /// Intensidade do desfoque em porcentagem (0–100%).
+    pub strength_percent: u8,
+    /// Opacidade das superfícies com desfoque em porcentagem (10–100%).
+    pub opacity_percent: u8,
+}
+
+impl Default for GlobalBlurSettings {
+    fn default() -> Self {
+        Self {
+            strength_percent: DEFAULT_STRENGTH_PERCENT,
+            opacity_percent: DEFAULT_OPACITY_PERCENT,
         }
     }
-    rest.len() >= last.len() && rest.ends_with(last)
 }
 
 fn number(item: &Item) -> Option<f64> {
@@ -39,63 +51,85 @@ fn number(item: &Item) -> Option<f64> {
         .or_else(|| item.as_integer().map(|value| value as f64))
 }
 
-/// Lê a intensidade efetiva da dock em `~/.config/pila/config.toml`.
-pub fn load_dock_blur_percent() -> Result<u8, String> {
-    load_dock_blur_percent_from(&crate::hotkeys::pila_config_path())
-}
-
-pub fn load_dock_blur_percent_from(path: &Path) -> Result<u8, String> {
-    if !path.exists() {
-        return Ok(DEFAULT_DOCK_BLUR_PERCENT);
+fn percent(value: f64, min: f64, max: f64, name: &str, path: &Path) -> Result<u8, String> {
+    if !value.is_finite() || !(min..=max).contains(&value) {
+        return Err(format!(
+            "{name} fora da faixa ({min} a {max}) em {}: {value}",
+            path.display()
+        ));
     }
-    let text = fs::read_to_string(path)
-        .map_err(|err| format!("não foi possível ler {}: {err}", path.display()))?;
-    parse_dock_blur_percent(&text, path)
+    Ok((value * 100.0).round().clamp(0.0, 100.0) as u8)
 }
 
-fn parse_dock_blur_percent(text: &str, path: &Path) -> Result<u8, String> {
+fn parse_global_blur(text: &str, path: &Path) -> Result<GlobalBlurSettings, String> {
     if text.trim().is_empty() {
-        return Ok(DEFAULT_DOCK_BLUR_PERCENT);
+        return Ok(GlobalBlurSettings::default());
     }
     let doc = text
         .parse::<DocumentMut>()
         .map_err(|err| format!("TOML inválido em {}: {err}", path.display()))?;
-    let mut strength = DEFAULT_BLUR_STRENGTH;
-    if let Some(rules) = doc.get("layer-rule").and_then(Item::as_array_of_tables) {
-        for table in rules.iter() {
-            let matches = table
-                .get("namespace")
-                .and_then(Item::as_str)
-                .is_none_or(|pattern| wildcard_match(pattern, DOCK_NAMESPACE));
-            if !matches {
-                continue;
-            }
-            if let Some(item) = table.get("blur-strength") {
-                let Some(value) = number(item) else {
-                    return Err(format!("blur-strength inválido em {}", path.display()));
-                };
-                if !(0.0..=1.0).contains(&value) {
-                    return Err(format!(
-                        "blur-strength fora da faixa (0 a 1) em {}: {value}",
-                        path.display()
-                    ));
+    let mut settings = GlobalBlurSettings::default();
+    if let Some(blur) = doc.get("blur") {
+        let table = blur
+            .as_table()
+            .ok_or_else(|| format!("seção [blur] inválida em {}", path.display()))?;
+        if let Some(item) = table.get("strength") {
+            let value = number(item)
+                .ok_or_else(|| format!("blur.strength inválido em {}", path.display()))?;
+            settings.strength_percent = percent(value, 0.0, 1.0, "blur.strength", path)?;
+        }
+        if let Some(item) = table.get("opacity") {
+            let value = number(item)
+                .ok_or_else(|| format!("blur.opacity inválido em {}", path.display()))?;
+            settings.opacity_percent = percent(value, 0.1, 1.0, "blur.opacity", path)?;
+        }
+    }
+    // Compatibilidade com a regra específica da dock gravada pela versão
+    // anterior, até o próximo salvamento.
+    if doc.get("blur").and_then(Item::as_table).is_none() {
+        if let Some(rules) = doc.get("layer-rule").and_then(Item::as_array_of_tables) {
+            for table in rules.iter() {
+                if table.get("namespace").and_then(Item::as_str) != Some(LEGACY_DOCK_NAMESPACE) {
+                    continue;
                 }
-                strength = value;
+                if let Some(item) = table.get("blur-strength") {
+                    let value = number(item)
+                        .ok_or_else(|| format!("blur-strength inválido em {}", path.display()))?;
+                    settings.strength_percent = percent(value, 0.0, 1.0, "blur-strength", path)?;
+                }
             }
         }
     }
-    Ok((strength * 100.0).round().clamp(0.0, 100.0) as u8)
+    Ok(settings)
 }
 
-/// Grava a intensidade da dock em `~/.config/pila/config.toml` e deixa o
-/// Pila recarregar a configuração (o watcher dele aplica a regra na hora).
-pub fn save_dock_blur_percent(percent: u8) -> Result<(), String> {
-    save_dock_blur_percent_to(&crate::hotkeys::pila_config_path(), percent)
+/// Lê a configuração global de desfoque e opacidade de
+/// `~/.config/pila/config.toml`.
+pub fn load_global_blur() -> Result<GlobalBlurSettings, String> {
+    load_global_blur_from(&crate::hotkeys::pila_config_path())
 }
 
-/// Como [`save_dock_blur_percent`], ignorando gravações antigas fora de ordem
+pub fn load_global_blur_from(path: &Path) -> Result<GlobalBlurSettings, String> {
+    if !path.exists() {
+        return Ok(GlobalBlurSettings::default());
+    }
+    let text = fs::read_to_string(path)
+        .map_err(|err| format!("não foi possível ler {}: {err}", path.display()))?;
+    parse_global_blur(&text, path)
+}
+
+/// Grava a configuração global em `~/.config/pila/config.toml` e deixa o
+/// Pila recarregar a configuração (o watcher dele aplica na hora).
+pub fn save_global_blur(settings: GlobalBlurSettings) -> Result<(), String> {
+    save_global_blur_to(&crate::hotkeys::pila_config_path(), settings)
+}
+
+/// Como [`save_global_blur`], ignorando gravações antigas fora de ordem
 /// (`revision` monotônica, compartilhada com o salvamento das configurações).
-pub fn save_dock_blur_percent_revision(percent: u8, revision: u64) -> Result<(), String> {
+pub fn save_global_blur_revision(
+    settings: GlobalBlurSettings,
+    revision: u64,
+) -> Result<(), String> {
     static APPLIED: Mutex<u64> = Mutex::new(0);
     let mut applied = APPLIED
         .lock()
@@ -103,14 +137,21 @@ pub fn save_dock_blur_percent_revision(percent: u8, revision: u64) -> Result<(),
     if revision <= *applied {
         return Ok(());
     }
-    save_dock_blur_percent(percent)?;
+    save_global_blur(settings)?;
     *applied = revision;
     Ok(())
 }
 
-pub fn save_dock_blur_percent_to(path: &Path, percent: u8) -> Result<(), String> {
-    let percent = percent.min(100);
-    let strength = f64::from(percent) / 100.0;
+pub fn save_global_blur_to(path: &Path, settings: GlobalBlurSettings) -> Result<(), String> {
+    let strength_percent = settings
+        .strength_percent
+        .clamp(MIN_STRENGTH_PERCENT, MAX_STRENGTH_PERCENT);
+    let opacity_percent = settings
+        .opacity_percent
+        .clamp(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT);
+    let strength = f64::from(strength_percent) / 100.0;
+    let opacity = f64::from(opacity_percent) / 100.0;
+
     let text = if path.exists() {
         fs::read_to_string(path)
             .map_err(|err| format!("não foi possível ler {}: {err}", path.display()))?
@@ -124,74 +165,57 @@ pub fn save_dock_blur_percent_to(path: &Path, percent: u8) -> Result<(), String>
             .map_err(|err| format!("TOML inválido em {}: {err}", path.display()))?
     };
 
-    let update_index = doc
-        .get("layer-rule")
-        .and_then(Item::as_array_of_tables)
-        .and_then(|rules| {
-            let mut last_exact = None;
-            let mut last_matching_strength = None;
-            for (index, table) in rules.iter().enumerate() {
-                let Some(namespace) = table.get("namespace").and_then(Item::as_str) else {
-                    // Sem namespace, a regra vale para toda superfície.
-                    if table.get("blur-strength").is_some() {
-                        last_matching_strength = Some(index);
-                    }
-                    continue;
-                };
-                if namespace == DOCK_NAMESPACE {
-                    last_exact = Some(index);
-                }
-                if wildcard_match(namespace, DOCK_NAMESPACE) && table.get("blur-strength").is_some()
-                {
-                    last_matching_strength = Some(index);
-                }
-            }
-            match last_exact {
-                Some(exact) if last_matching_strength.is_none_or(|last| last <= exact) => {
-                    Some(exact)
-                }
-                _ => None,
-            }
-        });
-
     let mut changed = false;
-    if let Some(index) = update_index {
-        if let Some(table) = doc
-            .get_mut("layer-rule")
-            .and_then(Item::as_array_of_tables_mut)
-            .and_then(|rules| rules.get_mut(index))
-        {
-            let same = table
-                .get("blur-strength")
-                .and_then(number)
-                .is_some_and(|value| (value - strength).abs() < 1e-9);
-            if !same {
-                table["blur-strength"] = value(strength);
-                changed = true;
-            }
+    if let Some(item) = doc.get_mut("blur") {
+        if item.as_table().is_none() {
+            return Err(format!("seção [blur] inválida em {}", path.display()));
         }
     } else {
-        let mut table = Table::new();
-        table["namespace"] = value(DOCK_NAMESPACE);
-        table["blur-strength"] = value(strength);
-        match doc.get_mut("layer-rule") {
-            Some(item) => {
-                let rules = item.as_array_of_tables_mut().ok_or_else(|| {
-                    format!(
-                        "layer-rule não é uma lista de tabelas em {}",
-                        path.display()
-                    )
-                })?;
-                rules.push(table);
-            }
-            None => {
-                let mut rules = ArrayOfTables::new();
-                rules.push(table);
-                doc.insert("layer-rule", Item::ArrayOfTables(rules));
-            }
-        }
+        doc.insert("blur", Item::Table(Table::new()));
         changed = true;
     }
+    if let Some(table) = doc.get_mut("blur").and_then(Item::as_table_mut) {
+        let same = table
+            .get("strength")
+            .and_then(number)
+            .is_some_and(|value| (value - strength).abs() < 1e-9);
+        if !same {
+            table["strength"] = value(strength);
+            changed = true;
+        }
+        let same = table
+            .get("opacity")
+            .and_then(number)
+            .is_some_and(|value| (value - opacity).abs() < 1e-9);
+        if !same {
+            table["opacity"] = value(opacity);
+            changed = true;
+        }
+    }
+
+    if let Some(rules) = doc
+        .get_mut("layer-rule")
+        .and_then(Item::as_array_of_tables_mut)
+    {
+        let mut empty_dock_tables = Vec::new();
+        for (index, table) in rules.iter_mut().enumerate() {
+            if table.get("namespace").and_then(Item::as_str) != Some(LEGACY_DOCK_NAMESPACE) {
+                continue;
+            }
+            if table.remove("blur-strength").is_some() {
+                changed = true;
+            }
+            let only_namespace = table.len() == 1 && table.contains_key("namespace");
+            if only_namespace {
+                empty_dock_tables.push(index);
+            }
+        }
+        for index in empty_dock_tables.into_iter().rev() {
+            rules.remove(index);
+            changed = true;
+        }
+    }
+
     if !changed {
         return Ok(());
     }
@@ -204,14 +228,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_config_uses_half() {
+    fn missing_config_uses_global_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        assert_eq!(load_dock_blur_percent_from(&path).unwrap(), 50);
+        assert_eq!(
+            load_global_blur_from(&path).unwrap(),
+            GlobalBlurSettings::default()
+        );
+        assert_eq!(GlobalBlurSettings::default().strength_percent, 50);
+        assert_eq!(GlobalBlurSettings::default().opacity_percent, 72);
     }
 
     #[test]
-    fn updates_only_the_dock_rule_and_preserves_comments() {
+    fn updates_global_blur_and_preserves_other_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
@@ -220,48 +249,104 @@ mod tests {
         )
         .unwrap();
 
-        save_dock_blur_percent_to(&path, 35).unwrap();
+        let saved = GlobalBlurSettings {
+            strength_percent: 35,
+            opacity_percent: 60,
+        };
+        save_global_blur_to(&path, saved).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# comentário do usuário"));
-        assert!(text.contains("namespace = \"rde-dock\""));
-        assert!(text.contains("blur-strength = 0.35"));
-        assert_eq!(load_dock_blur_percent_from(&path).unwrap(), 35);
+        assert!(text.contains("namespace = \"outro\""));
+        assert!(text.contains("opacity = 0.4"));
+        assert!(text.contains("strength = 0.35"));
+        assert!(text.contains("opacity = 0.6"));
+        assert_eq!(load_global_blur_from(&path).unwrap(), saved);
 
-        save_dock_blur_percent_to(&path, 80).unwrap();
+        let saved = GlobalBlurSettings {
+            strength_percent: 80,
+            opacity_percent: 90,
+        };
+        save_global_blur_to(&path, saved).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("namespace = \"rde-dock\"").count(), 1);
-        assert!(text.contains("blur-strength = 0.8"));
-        assert_eq!(load_dock_blur_percent_from(&path).unwrap(), 80);
+        assert_eq!(text.matches("[blur]").count(), 1);
+        assert!(text.contains("strength = 0.8"));
+        assert!(text.contains("opacity = 0.9"));
+        assert_eq!(load_global_blur_from(&path).unwrap(), saved);
     }
 
     #[test]
-    fn later_matching_rules_win_and_invalid_toml_is_rejected() {
+    fn reads_global_values_and_removes_legacy_dock_override() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "[[layer-rule]]\nnamespace = \"rde-*\"\nblur-strength = 0.25\n\
-             [[layer-rule]]\nnamespace = \"other\"\nblur-strength = 0.9\n",
+            "[blur]\nstrength = 0.25\nopacity = 0.5\n\n\
+             [[layer-rule]]\nnamespace = \"rde-dock\"\nblur-strength = 0.9\n",
         )
         .unwrap();
-        assert_eq!(load_dock_blur_percent_from(&path).unwrap(), 25);
+        assert_eq!(
+            load_global_blur_from(&path).unwrap(),
+            GlobalBlurSettings {
+                strength_percent: 25,
+                opacity_percent: 50,
+            }
+        );
 
-        // Uma regra exata anterior não vence uma curinga posterior: gravar
-        // acrescenta uma regra exata no fim para valer de fato.
+        save_global_blur_to(
+            &path,
+            GlobalBlurSettings {
+                strength_percent: 40,
+                opacity_percent: 65,
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("namespace = \"rde-dock\""));
+        assert!(!text.contains("blur-strength"));
+        assert_eq!(
+            load_global_blur_from(&path).unwrap(),
+            GlobalBlurSettings {
+                strength_percent: 40,
+                opacity_percent: 65,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_dock_rule_is_read_before_first_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "[[layer-rule]]\nnamespace = \"rde-dock\"\nblur-strength = 0.3\n\
-             [[layer-rule]]\nnamespace = \"rde-*\"\nblur-strength = 0.7\n",
+            "[[layer-rule]]\nnamespace = \"rde-dock\"\nblur-strength = 0.3\n",
         )
         .unwrap();
-        assert_eq!(load_dock_blur_percent_from(&path).unwrap(), 70);
-        save_dock_blur_percent_to(&path, 50).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
-        assert_eq!(text.matches("namespace = \"rde-dock\"").count(), 2);
-        assert_eq!(load_dock_blur_percent_from(&path).unwrap(), 50);
+        assert_eq!(load_global_blur_from(&path).unwrap().strength_percent, 30);
+    }
+
+    #[test]
+    fn invalid_toml_and_out_of_range_values_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "[[layer-rule]]\nnamespace = \"outro\"\n").unwrap();
+        assert!(
+            save_global_blur_to(
+                &path,
+                GlobalBlurSettings {
+                    strength_percent: 50,
+                    opacity_percent: 70,
+                }
+            )
+            .is_ok()
+        );
 
         fs::write(&path, "isto não é toml = [").unwrap();
-        assert!(save_dock_blur_percent_to(&path, 50).is_err());
+        assert!(save_global_blur_to(&path, GlobalBlurSettings::default()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "isto não é toml = [");
+
+        fs::write(&path, "[blur]\nstrength = 1.5\n").unwrap();
+        assert!(load_global_blur_from(&path).is_err());
+        fs::write(&path, "[blur]\nopacity = 0.0\n").unwrap();
+        assert!(load_global_blur_from(&path).is_err());
     }
 }

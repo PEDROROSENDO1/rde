@@ -44,7 +44,7 @@
 | `tokio` | `rde-platform::recording` | Runtime assíncrono do cliente D-Bus/portal durante a gravação |
 | `evdev` 0.13.2 | `rde-platform::autoclick` | Ponteiro virtual via `/dev/uinput` com eixos absolutos `ABS_X`/`ABS_Y` e botões (AutoClick contínuo e script funcionam em Wayland sem protocolo do compositor) |
 | `toml` | `rde-platform::hotkeys` | Leitura/validação e inserção preservando formato de `~/.config/pila/config.toml` (`[bindings]`) |
-| `toml_edit` | `rde-platform::pila_blur` | Edição preservando comentários da regra `[[layer-rule]]` `rde-dock` (`blur-strength`) em `~/.config/pila/config.toml` |
+| `toml_edit` | `rde-platform::pila_blur` | Edição preservando comentários da seção global `[blur]` (`strength`, `opacity`) em `~/.config/pila/config.toml` |
 | `ffmpeg` (externo) | `rde-platform::capture/recording/thumbnail` | Encoder WebP com perdas (`libwebp`), gravador WebM (`libvpx`/`libvpx-vp9` + `libopus`/`libvorbis`) e frame representativo de miniaturas de vídeo (1 thread, timeout 8 s) |
 | `pdftoppm` / `gs` (externos) | `rde-platform::thumbnail` | Primeira página de PDF em PNG para miniatura (poppler; fallback ghostscript), com timeout e limites de tamanho |
 | `pacman` (externo) | `install-rde` | Instala o catálogo `ARCH_PACKAGE_GROUPS` de dependências oficiais do Arch Linux com `pacman -S --needed --noconfirm` (via `sudo`/`pkexec` quando necessário); `--install-deps` executa só essa etapa e o fluxo normal detecta pacotes ausentes com `pacman -Qq` e pergunta/instala antes dos arquivos |

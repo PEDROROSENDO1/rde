@@ -11,9 +11,9 @@ use crate::view;
 use iced::widget::image;
 use iced::{Size, Task, window};
 use rde_core::{
-    AppCatalog, DOCK_OPACITY_MAX, DOCK_OPACITY_MIN, GreeterConfig, MAX_SCREEN_TIMEOUT_SECS,
-    RdeConfig, SYSTEM_GREETER_CONFIG_PATH, ThemeMode, ThemeTokens, WallpaperConfig, WallpaperFit,
-    config_path, format_hhmm, greeter_config_path, parse_hhmm, temperature_from_intensity,
+    AppCatalog, GreeterConfig, MAX_SCREEN_TIMEOUT_SECS, RdeConfig, SYSTEM_GREETER_CONFIG_PATH,
+    ThemeMode, ThemeTokens, WallpaperConfig, WallpaperFit, config_path, format_hhmm,
+    greeter_config_path, parse_hhmm, temperature_from_intensity,
 };
 use rde_platform::{
     AccountState, AudioState, BluetoothState, DefaultRole, DefaultsState, MediaInfo, Monitor,
@@ -147,16 +147,18 @@ fn normalize_search(input: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppearanceTab {
     Theme,
+    Effects,
     Dock,
     TopBar,
 }
 
 impl AppearanceTab {
-    pub(crate) const ALL: [Self; 3] = [Self::Theme, Self::Dock, Self::TopBar];
+    pub(crate) const ALL: [Self; 4] = [Self::Theme, Self::Effects, Self::Dock, Self::TopBar];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Theme => "Tema",
+            Self::Effects => "Efeitos",
             Self::Dock => "Dock",
             Self::TopBar => "Barra superior",
         }
@@ -292,8 +294,8 @@ pub(crate) enum Message {
 
     DockIconSize(u8),
     DockMargin(u8),
-    DockOpacity(u8),
-    DockBlurStrength(u8),
+    BlurStrength(u8),
+    BlurOpacity(u8),
     TopBarHeight(u8),
     ToggleDockMagnify,
     ToggleDockIndicators,
@@ -443,9 +445,10 @@ pub(crate) enum Message {
 
 pub(crate) struct SettingsApp {
     pub(crate) config: RdeConfig,
-    /// Intensidade do desfoque da dock no Pila (0–100%).
-    pub(crate) dock_blur_percent: u8,
-    dock_blur_dirty: bool,
+    /// Desfoque e opacidade globais do Pila (0–100% e 10–100%).
+    pub(crate) blur_strength_percent: u8,
+    pub(crate) blur_opacity_percent: u8,
+    pila_blur_dirty: bool,
     pub(crate) greeter: GreeterConfig,
     pub(crate) greeter_bg_input: String,
     pub(crate) greeter_sync_status: Option<(bool, String)>,
@@ -536,10 +539,12 @@ pub(crate) struct SettingsApp {
 impl SettingsApp {
     pub(crate) fn boot() -> (Self, Task<Message>) {
         let config = RdeConfig::load();
-        let dock_blur_percent = pila_blur::load_dock_blur_percent().unwrap_or_else(|err| {
-            tracing::warn!(%err, "não foi possível ler o desfoque da dock no Pila");
-            pila_blur::DEFAULT_DOCK_BLUR_PERCENT
+        let blur_settings = pila_blur::load_global_blur().unwrap_or_else(|err| {
+            tracing::warn!(%err, "não foi possível ler o desfoque global do Pila");
+            pila_blur::GlobalBlurSettings::default()
         });
+        let blur_strength_percent = blur_settings.strength_percent;
+        let blur_opacity_percent = blur_settings.opacity_percent;
         let greeter = GreeterConfig::load_user();
         let greeter_bg_input = greeter.background_image.clone().unwrap_or_default();
         let nightlight_start_input = config.night_light.start_time.clone();
@@ -566,8 +571,9 @@ impl SettingsApp {
         (
             Self {
                 config,
-                dock_blur_percent,
-                dock_blur_dirty: false,
+                blur_strength_percent,
+                blur_opacity_percent,
+                pila_blur_dirty: false,
                 greeter,
                 greeter_bg_input,
                 greeter_sync_status: None,
@@ -817,17 +823,20 @@ impl SettingsApp {
                 self.config.dock.margin = f32::from(margin.min(64));
                 self.draft = true;
             }
-            Message::DockOpacity(percent) => {
-                let percent = percent.clamp(
-                    (DOCK_OPACITY_MIN * 100.0) as u8,
-                    (DOCK_OPACITY_MAX * 100.0) as u8,
+            Message::BlurStrength(percent) => {
+                self.blur_strength_percent = percent.clamp(
+                    pila_blur::MIN_STRENGTH_PERCENT,
+                    pila_blur::MAX_STRENGTH_PERCENT,
                 );
-                self.config.dock.opacity = f32::from(percent) / 100.0;
+                self.pila_blur_dirty = true;
                 self.draft = true;
             }
-            Message::DockBlurStrength(percent) => {
-                self.dock_blur_percent = percent.min(100);
-                self.dock_blur_dirty = true;
+            Message::BlurOpacity(percent) => {
+                self.blur_opacity_percent = percent.clamp(
+                    pila_blur::MIN_OPACITY_PERCENT,
+                    pila_blur::MAX_OPACITY_PERCENT,
+                );
+                self.pila_blur_dirty = true;
                 self.draft = true;
             }
             Message::TopBarHeight(height) => {
@@ -2062,11 +2071,14 @@ impl SettingsApp {
         let revision = self.revision;
         let config = self.config.clone();
         let mut tasks = vec![Task::perform(save_config(config, revision), Message::Saved)];
-        if self.dock_blur_dirty {
-            self.dock_blur_dirty = false;
-            let percent = self.dock_blur_percent;
+        if self.pila_blur_dirty {
+            self.pila_blur_dirty = false;
+            let settings = pila_blur::GlobalBlurSettings {
+                strength_percent: self.blur_strength_percent,
+                opacity_percent: self.blur_opacity_percent,
+            };
             tasks.push(Task::perform(
-                async move { pila_blur::save_dock_blur_percent_revision(percent, revision) },
+                async move { pila_blur::save_global_blur_revision(settings, revision) },
                 Message::Saved,
             ));
         }

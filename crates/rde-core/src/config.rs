@@ -240,11 +240,6 @@ pub struct WallpaperConfig {
     pub original_name: Option<String>,
 }
 
-/// Faixa segura da opacidade do fundo da dock.
-pub const DOCK_OPACITY_MIN: f32 = 0.1;
-pub const DOCK_OPACITY_MAX: f32 = 1.0;
-pub const DOCK_OPACITY_DEFAULT: f32 = 0.72;
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DockConfig {
@@ -253,8 +248,6 @@ pub struct DockConfig {
     pub show_running_indicators: bool,
     /// Margem entre o fim da tela e a dock.
     pub margin: f32,
-    /// Opacidade do fundo translúcido da pílula (0.1–1.0).
-    pub opacity: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -437,7 +430,6 @@ impl Default for DockConfig {
             magnify: true,
             show_running_indicators: true,
             margin: 10.0,
-            opacity: DOCK_OPACITY_DEFAULT,
         }
     }
 }
@@ -460,12 +452,6 @@ impl DockConfig {
     fn normalize(&mut self) {
         self.icon_size = clamp_finite(self.icon_size, 36.0, 54.0, 46.0);
         self.margin = clamp_finite(self.margin, 0.0, 64.0, 10.0);
-        self.opacity = clamp_finite(
-            self.opacity,
-            DOCK_OPACITY_MIN,
-            DOCK_OPACITY_MAX,
-            DOCK_OPACITY_DEFAULT,
-        );
     }
 }
 
@@ -1470,7 +1456,6 @@ mod tests {
 
         assert_eq!(config.schema_version, Some(CONFIG_SCHEMA_VERSION));
         assert_eq!(config.dock.icon_size, 54.0);
-        assert_eq!(config.dock.opacity, DOCK_OPACITY_DEFAULT);
         assert_eq!(config.top_bar.height, 24.0);
         assert_eq!(config.autoclick, AutoClickConfig::default());
         assert_eq!(config.pinned_apps, vec!["a"]);
@@ -1562,13 +1547,11 @@ mod tests {
         let mut config = RdeConfig::default();
         config.dock.icon_size = 9_000.0;
         config.dock.margin = f32::NAN;
-        config.dock.opacity = 0.0;
         config.save_to(&path).unwrap();
 
         let saved: RdeConfig = ron::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved.dock.icon_size, 54.0);
         assert_eq!(saved.dock.margin, RdeConfig::default().dock.margin);
-        assert_eq!(saved.dock.opacity, DOCK_OPACITY_MIN);
         assert_eq!(saved.schema_version, Some(CONFIG_SCHEMA_VERSION));
     }
 }
