@@ -5,6 +5,11 @@
 //! [`CURRENT_COMMIT`] (via `build.rs`) e compara com o último commit da
 //! branch `main`.
 //!
+//! Por padrão a consulta usa o feed Atom público (`/commits.atom`) em vez da
+//! API REST do GitHub: chamadas anônimas à API têm cota por IP (60/h) e um
+//! IP compartilhado recebe HTTP 403 quando ela se esgota. `RDE_UPDATE_API_URL`
+//! e `RDE_RPILA_API_URL` continuam aceitando uma URL JSON alternativa.
+//!
 //! O download e a instalação acontecem numa thread própria. O progresso é
 //! gravado atomicamente em `~/.cache/rocket/rde/update-progress.json` para que
 //! o shell (que mostra a tela preta de atualização) e o app de Configurações
@@ -467,6 +472,103 @@ pub fn is_same_commit(current: &str, latest: &str) -> bool {
     latest.starts_with(current) || current.starts_with(latest)
 }
 
+/// Decodifica as entidades XML mais comuns de um campo do feed Atom.
+fn decode_xml_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find(';') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let entity = &after[..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(character) = decoded {
+            out.push(character);
+        } else {
+            out.push('&');
+            out.push_str(entity);
+            out.push(';');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Conteúdo de uma tag simples (sem atributos no nome) dentro de `block`.
+fn tag_content<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}");
+    let start = block.find(&open)?;
+    let open_end = block[start..].find('>')? + start + 1;
+    let close = format!("</{tag}>");
+    let close_start = block[open_end..].find(&close)? + open_end;
+    Some(&block[open_end..close_start])
+}
+
+/// Primeira linha não vazia do texto de um campo, já sem tags HTML do `<pre>`.
+fn first_line_text(text: &str) -> Option<String> {
+    let text = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    Some(text.to_string())
+}
+
+/// Extrai o primeiro commit de um feed Atom de commits do GitHub.
+fn parse_atom_latest_commit(xml: &str) -> Result<(String, String, Option<String>), String> {
+    let entry_start = xml
+        .find("<entry>")
+        .ok_or_else(|| "nenhum commit encontrado no feed do GitHub".to_string())?;
+    let entry = &xml[entry_start..];
+    let entry = entry.split("</entry>").next().unwrap_or(entry);
+    let id = tag_content(entry, "id")
+        .map(str::trim)
+        .ok_or_else(|| "feed do GitHub sem ID de commit".to_string())?;
+    let sha = id.rsplit('/').next().unwrap_or("").trim();
+    if sha.is_empty() {
+        return Err("feed do GitHub sem SHA do commit".to_string());
+    }
+
+    let title = tag_content(entry, "title")
+        .map(decode_xml_entities)
+        .and_then(|text| first_line_text(&text))
+        .unwrap_or_default();
+    let summary = tag_content(entry, "content")
+        .map(decode_xml_entities)
+        .and_then(|html| {
+            let text = if let Some(pre) = html.find("<pre") {
+                let open_end = html[pre..].find('>').map(|pos| pre + pos + 1)?;
+                let close = html[open_end..].find("</pre>").map(|pos| open_end + pos)?;
+                &html[open_end..close]
+            } else {
+                html.as_str()
+            };
+            first_line_text(&decode_xml_entities(text))
+        })
+        .filter(|line| !line.is_empty())
+        .unwrap_or(title);
+    let published_at = tag_content(entry, "updated")
+        .map(decode_xml_entities)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    Ok((sha.to_string(), summary, published_at))
+}
+
 fn parse_latest_commit(json: &str) -> Result<(String, String, Option<String>), String> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| format!("resposta inválida do GitHub: {err}"))?;
@@ -515,9 +617,16 @@ fn fetch_latest_commit(
     api_override: Option<String>,
 ) -> Result<(String, String, Option<String>), String> {
     let curl = curl_program()?;
-    let url = api_override
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| format!("https://api.github.com/repos/{repo}/commits?per_page=1"));
+    let api_override = api_override
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let json_override = api_override.is_some();
+    let url = api_override.unwrap_or_else(|| format!("https://github.com/{repo}/commits.atom"));
+    let accept = if json_override {
+        "application/vnd.github+json"
+    } else {
+        "application/atom+xml"
+    };
     let output = cmd::run(
         curl,
         &[
@@ -529,7 +638,7 @@ fn fetch_latest_commit(
             "-H",
             "User-Agent: rde-updater",
             "-H",
-            "Accept: application/vnd.github+json",
+            &format!("Accept: {accept}"),
             &url,
         ],
         None,
@@ -541,7 +650,11 @@ fn fetch_latest_commit(
             output.message()
         ));
     }
-    parse_latest_commit(&output.stdout)
+    if json_override {
+        parse_latest_commit(&output.stdout)
+    } else {
+        parse_atom_latest_commit(&output.stdout)
+    }
 }
 
 /// Consulta os repositórios remotos do `rde` e do `rpila` e retorna se há
@@ -1990,6 +2103,29 @@ mod tests {
         assert_eq!(summary, "Add updater");
         assert_eq!(date.as_deref(), Some("2026-12-25T12:00:00Z"));
         assert!(parse_latest_commit("[]").is_err());
+    }
+
+    #[test]
+    fn parses_github_atom_commit_feed() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Recent Commits to rde:main</title>
+  <entry>
+    <id>tag:github.com,2008:Grit::Commit/0123456789abcdef0123456789abcdef01234567</id>
+    <title>
+        Add &amp; fix updater
+    </title>
+    <updated>2026-12-25T12:00:00Z</updated>
+    <content type="html">
+      &lt;pre style=&#39;white-space:pre-wrap&#39;&gt;Add &amp;amp; fix updater&lt;/pre&gt;
+    </content>
+  </entry>
+</feed>"#;
+        let (sha, summary, date) = parse_atom_latest_commit(xml).unwrap();
+        assert_eq!(sha, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(summary, "Add & fix updater");
+        assert_eq!(date.as_deref(), Some("2026-12-25T12:00:00Z"));
+        assert!(parse_atom_latest_commit("<feed></feed>").is_err());
     }
 
     #[test]
