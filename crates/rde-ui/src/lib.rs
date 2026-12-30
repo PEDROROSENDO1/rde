@@ -17,13 +17,14 @@ pub mod widgets;
 pub use blur::{apply_window_blur, apply_window_blur_with_bottom_inset};
 pub use components::{
     AppTileProps, BAR_CONTROL_HEIGHT, ButtonTone, HEADER_BAR_HEIGHT, HeaderBarAction,
-    HeaderBarProps, MenuItemProps, SIDEBAR_WIDTH, SidebarGroup, SidebarItem, SidebarProps,
-    TabBarProps, TabItem, app_icon, app_icon_resolved, app_icon_source_px, app_tile,
-    bar_content_button, bar_pill, button_align, divider, divider_sized, header_bar, icon_badge,
-    icon_button, icon_pill, level_slider, level_slider_range, menu_divider, menu_divider_spaced,
-    menu_item, metric, panel, popover_header, pressable, progress_bar, scrim, scrim_alpha,
-    section_label, sidebar, status_pill, strong, subtle_card, tab_bar, text, text_button,
-    toggle_switch, wide_action_button,
+    HeaderBarProps, MenuItemProps, SIDEBAR_SEPARATOR_WIDTH, SIDEBAR_TOTAL_WIDTH, SIDEBAR_WIDTH,
+    SidebarGroup, SidebarItem, SidebarProps, TabBarProps, TabItem, app_icon, app_icon_resolved,
+    app_icon_source_px, app_tile, bar_content_button, bar_pill, button_align, divider,
+    divider_sized, header_bar, icon_badge, icon_button, icon_pill, level_slider,
+    level_slider_range, menu_divider, menu_divider_spaced, menu_item, metric, panel,
+    popover_header, pressable, progress_bar, scrim, scrim_alpha, section_label, sidebar,
+    status_pill, strong, subtle_card, tab_bar, text, text_button, toggle_switch,
+    wide_action_button,
 };
 pub use fonts::{BUNDLED_FONTS, bold_font, ui_font};
 pub use iced_shadcn;
@@ -35,13 +36,14 @@ pub mod prelude {
     pub use crate::blur::{apply_window_blur, apply_window_blur_with_bottom_inset};
     pub use crate::components::{
         AppTileProps, BAR_CONTROL_HEIGHT, ButtonTone, HEADER_BAR_HEIGHT, HeaderBarAction,
-        HeaderBarProps, MenuItemProps, SIDEBAR_WIDTH, SidebarGroup, SidebarItem, SidebarProps,
-        TabBarProps, TabItem, app_icon, app_icon_resolved, app_icon_source_px, app_tile,
-        bar_content_button, bar_pill, button_align, divider, divider_sized, header_bar, icon_badge,
-        icon_button, icon_pill, level_slider, level_slider_range, menu_divider,
-        menu_divider_spaced, menu_item, metric, panel, popover_header, pressable, progress_bar,
-        scrim, scrim_alpha, section_label, sidebar, status_pill, strong, subtle_card, tab_bar,
-        text, text_button, toggle_switch, wide_action_button,
+        HeaderBarProps, MenuItemProps, SIDEBAR_SEPARATOR_WIDTH, SIDEBAR_TOTAL_WIDTH, SIDEBAR_WIDTH,
+        SidebarGroup, SidebarItem, SidebarProps, TabBarProps, TabItem, app_icon, app_icon_resolved,
+        app_icon_source_px, app_tile, bar_content_button, bar_pill, button_align, divider,
+        divider_sized, header_bar, icon_badge, icon_button, icon_pill, level_slider,
+        level_slider_range, menu_divider, menu_divider_spaced, menu_item, metric, panel,
+        popover_header, pressable, progress_bar, scrim, scrim_alpha, section_label, sidebar,
+        status_pill, strong, subtle_card, tab_bar, text, text_button, toggle_switch,
+        wide_action_button,
     };
     pub use crate::fonts::{bold_font, ui_font};
     pub use crate::icons;

@@ -1,7 +1,7 @@
 //! Helper de desfoque de fundo (Wayland `ext-background-effect-v1`) para
 //! janelas de aplicativos do RocketDesktop.
 
-use crate::components::{HEADER_BAR_HEIGHT, SIDEBAR_WIDTH};
+use crate::components::{HEADER_BAR_HEIGHT, SIDEBAR_TOTAL_WIDTH};
 use iced::{Size, Task, window};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use rde_platform::window_blur::{BlurRect, set_wayland_blur_rects};
@@ -28,7 +28,7 @@ pub fn apply_window_blur_with_bottom_inset<Message: Send + 'static>(
     let width = size.width.ceil().max(1.0) as i32;
     let height = size.height.ceil().max(1.0) as i32;
     let header_h = HEADER_BAR_HEIGHT.ceil() as i32;
-    let sidebar_w = SIDEBAR_WIDTH.ceil() as i32;
+    let sidebar_w = SIDEBAR_TOTAL_WIDTH.ceil() as i32;
     let inset_h = bottom_inset.max(0.0).ceil() as i32;
     let sidebar_bottom = (height - inset_h).max(header_h);
 

@@ -13,8 +13,18 @@ use std::borrow::Cow;
 
 use super::controls::{pressable, section_label, text};
 
-/// Largura fixa do painel da barra lateral (sem o separador de 1 px).
+/// Largura fixa do painel da barra lateral (sem o separador).
 pub const SIDEBAR_WIDTH: f32 = 224.0;
+
+/// Largura do separador vertical desenhado à direita da barra lateral.
+///
+/// A região de blur precisa cobrir também esta coluna: o separador é
+/// translúcido, e deixá-lo fora do desfoque abre uma linha sem fundo ao lado
+/// da barra lateral.
+pub const SIDEBAR_SEPARATOR_WIDTH: f32 = 1.0;
+
+/// Largura total ocupada pela barra lateral, incluindo o separador vertical.
+pub const SIDEBAR_TOTAL_WIDTH: f32 = SIDEBAR_WIDTH + SIDEBAR_SEPARATOR_WIDTH;
 
 /// Item navegável da barra lateral.
 pub struct SidebarItem<'a, Message> {
@@ -151,7 +161,7 @@ pub fn sidebar<'a, Message: Clone + 'a>(
         });
 
     let separator = container(Space::new())
-        .width(Length::Fixed(1.0))
+        .width(Length::Fixed(SIDEBAR_SEPARATOR_WIDTH))
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(alpha(theme.text_primary(), 0.08))),
