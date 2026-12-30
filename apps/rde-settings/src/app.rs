@@ -836,6 +836,8 @@ impl SettingsApp {
                     pila_blur::MIN_OPACITY_PERCENT,
                     pila_blur::MAX_OPACITY_PERCENT,
                 );
+                self.theme
+                    .set_blur_opacity(f32::from(self.blur_opacity_percent) / 100.0);
                 self.pila_blur_dirty = true;
                 self.draft = true;
             }
@@ -2091,6 +2093,7 @@ impl SettingsApp {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
+        let opened = window::open_events().map(|id| Message::WindowResolved(Some(id)));
         let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         let focus = iced::event::listen_with(|event, _status, id| match event {
             iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id, true)),
@@ -2099,7 +2102,7 @@ impl SettingsApp {
             }
             _ => None,
         });
-        let mut subscriptions = vec![resize, focus];
+        let mut subscriptions = vec![opened, resize, focus];
         if matches!(self.section, Section::Accessibility) {
             subscriptions.push(iced::Subscription::run(watch_night_light_clock));
         }

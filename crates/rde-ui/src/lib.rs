@@ -14,7 +14,7 @@ pub mod style;
 pub mod theme;
 pub mod widgets;
 
-pub use blur::apply_window_blur;
+pub use blur::{apply_window_blur, apply_window_blur_with_bottom_inset};
 pub use components::{
     AppTileProps, BAR_CONTROL_HEIGHT, ButtonTone, HEADER_BAR_HEIGHT, HeaderBarAction,
     HeaderBarProps, MenuItemProps, SIDEBAR_WIDTH, SidebarGroup, SidebarItem, SidebarProps,
@@ -32,7 +32,7 @@ pub use widgets::{Pressable, RightClickArea, TrafficButton};
 
 /// Itens usados por praticamente toda superfície.
 pub mod prelude {
-    pub use crate::blur::apply_window_blur;
+    pub use crate::blur::{apply_window_blur, apply_window_blur_with_bottom_inset};
     pub use crate::components::{
         AppTileProps, BAR_CONTROL_HEIGHT, ButtonTone, HEADER_BAR_HEIGHT, HeaderBarAction,
         HeaderBarProps, MenuItemProps, SIDEBAR_WIDTH, SidebarGroup, SidebarItem, SidebarProps,

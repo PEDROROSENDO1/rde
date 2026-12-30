@@ -13,6 +13,7 @@ use rde_core::{Rgb, Rgba, ThemeTokens};
 pub struct RdeTheme {
     pub tokens: ThemeTokens,
     shadcn: ShadcnTheme,
+    blur_opacity: f32,
 }
 
 impl RdeTheme {
@@ -30,7 +31,23 @@ impl RdeTheme {
             lg: tokens.spacing.lg,
         };
         let shadcn = ShadcnTheme::from_parts(palette, radius, spacing, ThemeStyles::default());
-        Self { tokens, shadcn }
+        let blur_opacity = rde_platform::pila_blur::load_global_blur()
+            .map(|s| f32::from(s.opacity_percent) / 100.0)
+            .unwrap_or(f32::from(rde_platform::pila_blur::DEFAULT_OPACITY_PERCENT) / 100.0)
+            .clamp(0.1, 1.0);
+        Self {
+            tokens,
+            shadcn,
+            blur_opacity,
+        }
+    }
+
+    pub fn blur_opacity(&self) -> f32 {
+        self.blur_opacity
+    }
+
+    pub fn set_blur_opacity(&mut self, opacity: f32) {
+        self.blur_opacity = opacity.clamp(0.1, 1.0);
     }
 
     /// Tema pronto para as funções `button`, `tooltip`, `separator`, etc.

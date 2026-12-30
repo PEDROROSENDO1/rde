@@ -842,13 +842,14 @@ impl FilesApp {
             }
             _ => None,
         });
+        let opened = window::open_events().map(|id| Message::WindowResolved(Some(id)));
         let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         let devices = Subscription::run(watch_devices).map(|()| Message::DevicesChanged);
         let operations = Subscription::run(operation_events).map(Message::Operation);
         let thumbnails = Subscription::run(thumbnail_events).map(Message::Thumb);
 
         Subscription::batch([
-            directory, appearance, events, resize, devices, operations, thumbnails,
+            directory, appearance, events, opened, resize, devices, operations, thumbnails,
         ])
     }
 

@@ -291,6 +291,8 @@ impl EditorApp {
             }
             _ => None,
         });
+        let opened = iced::window::open_events()
+            .map(|id| Message::App(AppAction::WindowResolved(Some(id))));
         let resize = iced::window::resize_events()
             .map(|(id, size)| Message::App(AppAction::WindowResized(id, size)));
         let session = if app.session_dirty {
@@ -300,7 +302,7 @@ impl EditorApp {
         };
         let close = iced::window::close_requests()
             .map(|id| Message::App(AppAction::WindowCloseRequested(id)));
-        Subscription::batch([keys, resize, session, close])
+        Subscription::batch([keys, opened, resize, session, close])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {

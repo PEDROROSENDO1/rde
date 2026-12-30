@@ -136,6 +136,17 @@ pub fn dock_background(theme: &RdeTheme) -> iced::Color {
     theme.panel()
 }
 
+/// Fundo translúcido de HeaderBar e Sidebar em janelas de aplicativos: aplica
+/// a opacidade global `[blur] opacity` do Pila apenas nessas regiões, mantendo
+/// o restante da janela opaco (`opacity = 1.0` no compositor).
+pub fn window_chrome_background(theme: &RdeTheme) -> iced::Color {
+    let base = theme.panel();
+    iced::Color {
+        a: (base.a * theme.blur_opacity()).clamp(0.05, 1.0),
+        ..base
+    }
+}
+
 /// Pílula flutuante da dock.
 pub fn dock(theme: &RdeTheme) -> container::Style {
     container::Style {

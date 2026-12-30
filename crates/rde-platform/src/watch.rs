@@ -29,9 +29,9 @@ const MAX_DEBOUNCE: Duration = Duration::from_secs(1);
 /// enquanto o diretório observado está sem eventos (evita threads órfãs).
 const WATCH_IDLE_TICK: Duration = Duration::from_secs(1);
 
-/// Stream que emite quando `config.ron`/`theme.ron` mudam.
+/// Stream que emite quando `config.ron`/`theme.ron` ou `pila/config.toml` mudam.
 pub fn config_watch() -> impl Stream<Item = ()> {
-    let targets = match config_dir() {
+    let mut targets = match config_dir() {
         Some(dir) => {
             // Garante que o diretório exista para o inotify conseguir observar.
             let _ = std::fs::create_dir_all(&dir);
@@ -39,6 +39,11 @@ pub fn config_watch() -> impl Stream<Item = ()> {
         }
         None => Vec::new(),
     };
+    if let Some(pila_dir) = crate::hotkeys::pila_config_path().parent() {
+        if pila_dir.is_dir() {
+            targets.push((pila_dir.to_path_buf(), RecursiveMode::NonRecursive));
+        }
+    }
 
     watch_paths(targets, is_config_file, DEBOUNCE)
 }
@@ -165,7 +170,7 @@ fn push_dir(
 fn is_config_file(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
-        Some("config.ron" | "theme.ron")
+        Some("config.ron" | "theme.ron" | "config.toml")
     )
 }
 

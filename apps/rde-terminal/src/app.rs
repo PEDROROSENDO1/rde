@@ -398,8 +398,9 @@ fn global_events_subscription() -> Subscription<Message> {
         }
         _ => None,
     });
+    let opened = window::open_events().map(|id| Message::WindowResolved(Some(id)));
     let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
-    Subscription::batch([events, resize])
+    Subscription::batch([events, opened, resize])
 }
 
 fn spawn_terminal(id: u64, palette: ColorPalette) -> Result<(Terminal, String), String> {

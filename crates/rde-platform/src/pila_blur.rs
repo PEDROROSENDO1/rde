@@ -21,6 +21,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 /// Namespace usado pela versão anterior para uma regra só da dock; ao salvar,
 /// o `blur-strength` dessa regra é removido para a configuração global valer.
 const LEGACY_DOCK_NAMESPACE: &str = "rde-dock";
+const RDE_APPS_PATTERN: &str = "rde-*";
 
 pub const MIN_STRENGTH_PERCENT: u8 = 0;
 pub const MAX_STRENGTH_PERCENT: u8 = 100;
@@ -216,11 +217,53 @@ pub fn save_global_blur_to(path: &Path, settings: GlobalBlurSettings) -> Result<
         }
     }
 
+    if ensure_rde_apps_window_rule(&mut doc) {
+        changed = true;
+    }
+
     if !changed {
         return Ok(());
     }
     write_atomic(path, &doc.to_string())
         .map_err(|err| format!("não foi possível gravar {}: {err}", path.display()))
+}
+
+/// Garante que janelas `rde-*` tenham `opacity = 1.0` no Pila para que o
+/// compositor mantenha o conteúdo opaco e aplique blur apenas nas regiões
+/// pedidas por `ext-background-effect-v1` (HeaderBar e Sidebar).
+fn ensure_rde_apps_window_rule(doc: &mut DocumentMut) -> bool {
+    if let Some(rules) = doc
+        .get_mut("window-rule")
+        .and_then(Item::as_array_of_tables_mut)
+    {
+        for table in rules.iter_mut() {
+            if table.get("app-id").and_then(Item::as_str) != Some(RDE_APPS_PATTERN) {
+                continue;
+            }
+            let same = table
+                .get("opacity")
+                .and_then(number)
+                .is_some_and(|v| (v - 1.0).abs() < 1e-9);
+            if !same {
+                table["opacity"] = value(1.0);
+                return true;
+            }
+            return false;
+        }
+        let mut table = Table::new();
+        table["app-id"] = value(RDE_APPS_PATTERN);
+        table["opacity"] = value(1.0);
+        rules.push(table);
+        return true;
+    }
+
+    let mut array = toml_edit::ArrayOfTables::new();
+    let mut table = Table::new();
+    table["app-id"] = value(RDE_APPS_PATTERN);
+    table["opacity"] = value(1.0);
+    array.push(table);
+    doc.insert("window-rule", Item::ArrayOfTables(array));
+    true
 }
 
 #[cfg(test)]

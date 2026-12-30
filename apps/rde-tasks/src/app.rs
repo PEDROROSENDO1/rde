@@ -285,10 +285,12 @@ impl TasksApp {
             }) => Some(Message::KeyPressed { key, modifiers }),
             _ => None,
         });
+        let opened = window::open_events().map(|id| Message::WindowResolved(Some(id)));
         let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         Subscription::batch([
             appearance,
             events,
+            opened,
             resize,
             iced::time::every(SAMPLE_INTERVAL).map(|_| Message::Tick),
         ])
@@ -443,7 +445,7 @@ impl TasksApp {
             }
             Message::WindowResized(id, size) => {
                 self.window = Some(id);
-                rde_ui::apply_window_blur(id, size, true)
+                rde_ui::apply_window_blur_with_bottom_inset(id, size, true, 29.0)
             }
             Message::WindowFocused(id, focused) => {
                 self.window = Some(id);

@@ -217,7 +217,7 @@ pub fn header_bar<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fixed(HEADER_BAR_HEIGHT))
         .style(move |_| container::Style {
-            background: Some(Background::Color(style::dock_background(theme))),
+            background: Some(Background::Color(style::window_chrome_background(theme))),
             text_color: Some(theme.text_primary()),
             ..container::Style::default()
         })
