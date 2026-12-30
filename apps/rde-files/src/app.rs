@@ -57,7 +57,7 @@ pub(crate) const GRID_SPACING: f32 = 8.0;
 pub(crate) const GRID_PADDING_TOP: f32 = 4.0;
 pub(crate) const GRID_PADDING_X: f32 = 20.0;
 pub(crate) const GRID_MIN_CELL_WIDTH: f32 = 158.0;
-const SIDEBAR_WIDTH: f32 = rde_ui::SIDEBAR_TOTAL_WIDTH;
+const SIDEBAR_WIDTH: f32 = rde_ui::SIDEBAR_WIDTH;
 const CHROME_HEIGHT: f32 = 177.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

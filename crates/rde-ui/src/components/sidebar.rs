@@ -13,18 +13,14 @@ use std::borrow::Cow;
 
 use super::controls::{pressable, section_label, text};
 
-/// Largura fixa do painel da barra lateral (sem o separador).
+/// Largura total da barra lateral, incluindo o separador vertical.
 pub const SIDEBAR_WIDTH: f32 = 224.0;
 
-/// Largura do separador vertical desenhado à direita da barra lateral.
+/// Largura do separador vertical desenhado na borda direita da barra lateral.
 ///
-/// A região de blur precisa cobrir também esta coluna: o separador é
-/// translúcido, e deixá-lo fora do desfoque abre uma linha sem fundo ao lado
-/// da barra lateral.
+/// O separador fica dentro da largura da sidebar, sobre o fundo desfocado,
+/// em vez de ocupar uma coluna extra fora da região de blur.
 pub const SIDEBAR_SEPARATOR_WIDTH: f32 = 1.0;
-
-/// Largura total ocupada pela barra lateral, incluindo o separador vertical.
-pub const SIDEBAR_TOTAL_WIDTH: f32 = SIDEBAR_WIDTH + SIDEBAR_SEPARATOR_WIDTH;
 
 /// Item navegável da barra lateral.
 pub struct SidebarItem<'a, Message> {
@@ -153,18 +149,25 @@ pub fn sidebar<'a, Message: Clone + 'a>(
     }
 
     let panel = container(body)
-        .width(Length::Fixed(SIDEBAR_WIDTH))
+        .width(Length::Fixed(SIDEBAR_WIDTH - SIDEBAR_SEPARATOR_WIDTH))
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(style::window_chrome_background(theme))),
             ..container::Style::default()
         });
 
-    let separator = container(Space::new())
+    let separator_line = container(Space::new())
         .width(Length::Fixed(SIDEBAR_SEPARATOR_WIDTH))
         .height(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(alpha(theme.text_primary(), 0.08))),
+            ..container::Style::default()
+        });
+    let separator = container(separator_line)
+        .width(Length::Fixed(SIDEBAR_SEPARATOR_WIDTH))
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(style::window_chrome_background(theme))),
             ..container::Style::default()
         });
 
