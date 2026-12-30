@@ -73,6 +73,9 @@ pub struct LayerState {
     pub(super) sync_key: Option<LayerSyncKey>,
 }
 
+/// Folga transparente abaixo da barra superior para a sombra esfumaçar.
+pub(super) const TOP_BAR_SHADOW_ROOM: u32 = 16;
+
 use super::*;
 use iced::widget::{Space, container};
 
@@ -202,11 +205,15 @@ impl Shell {
                 if self.layer.applied_top_height != Some(top_height) {
                     tasks.push(Task::done(Message::SizeChange {
                         id,
-                        size: (0, top_height),
+                        size: (0, top_height + TOP_BAR_SHADOW_ROOM),
                     }));
                     tasks.push(Task::done(Message::ExclusiveZoneChange {
                         id,
                         zone_size: top_height as i32,
+                    }));
+                    tasks.push(Task::done(Message::SetInputRegion {
+                        id,
+                        callback: top_bar_input_region(top_height as i32),
                     }));
                     self.layer.applied_top_height = Some(top_height);
                 }
@@ -428,7 +435,7 @@ impl Shell {
                     }
                 } else if self.dock.update_hidden {
                     let callback = if dock_full {
-                        full_input_region()
+                        dock_pill_input_region(height)
                     } else {
                         dock_reveal_region(height)
                     };
@@ -436,11 +443,11 @@ impl Shell {
                     self.dock.update_hidden = false;
                     self.dock.input_full = dock_full;
                 } else if dock_full != self.dock.input_full {
-                    // Com o ponteiro sobre a dock a região já é a superfície
-                    // inteira: isso evita o ponteiro "sair" da faixa de 8 px
-                    // enquanto a dock sobe (que causava subir/descer em loop).
+                    // Com o ponteiro sobre a dock a região cobre a pílula e a
+                    // margem inferior, deixando a folga da sombra clicável para
+                    // o que estiver atrás sem causar subir/descer em loop.
                     let callback = if dock_full {
-                        full_input_region()
+                        dock_pill_input_region(height)
                     } else {
                         dock_reveal_region(height)
                     };
@@ -701,6 +708,19 @@ pub(super) fn full_input_region() -> ActionCallback {
 /// Região de input vazia: a superfície fica transparente a cliques.
 pub(super) fn empty_input_region() -> ActionCallback {
     ActionCallback::new(|_| {})
+}
+
+/// Região de input que cobre apenas a barra superior (deixa a folga da sombra
+/// abaixo dela transparente a cliques).
+pub(super) fn top_bar_input_region(height: i32) -> ActionCallback {
+    ActionCallback::new(move |region| region.add(0, 0, 1_000_000, height.max(1)))
+}
+
+/// Região de input da dock visível: exclui a folga superior da sombra.
+pub(super) fn dock_pill_input_region(height: i32) -> ActionCallback {
+    let top = ui::dock::SHADOW_TOP_ROOM.floor() as i32;
+    let body = (height - top).max(1);
+    ActionCallback::new(move |region| region.add(0, top, 1_000_000, body))
 }
 
 /// Faixa de 4 px na base da superfície: é o que resta clicável quando a dock

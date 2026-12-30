@@ -30,12 +30,17 @@ fn main() -> iced::Result {
                 iced::Theme::Light
             }
         })
+        .style(|app: &EditorApp, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: app.theme.text_primary(),
+        })
         .window(window::Settings {
             size: Size::new(1080.0, 700.0),
             min_size: Some(Size::new(760.0, 480.0)),
             position: window::Position::Centered,
             // CSD: barra de título desenhada pelo app (header_bar.rs).
             decorations: false,
+            transparent: true,
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "rde-editor".to_string(),
                 ..Default::default()

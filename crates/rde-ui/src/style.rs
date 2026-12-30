@@ -116,6 +116,11 @@ pub fn top_bar(theme: &RdeTheme) -> container::Style {
             width: 0.0,
             radius: 0.0.into(),
         },
+        shadow: Shadow {
+            color: alpha(iced::Color::BLACK, 0.24),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 14.0,
+        },
         ..container::Style::default()
     }
 }
@@ -142,9 +147,9 @@ pub fn dock(theme: &RdeTheme) -> container::Style {
             radius: dock_radius(theme).into(),
         },
         shadow: Shadow {
-            color: alpha(iced::Color::BLACK, 0.42),
-            offset: Vector::new(0.0, 10.0),
-            blur_radius: 28.0,
+            color: alpha(iced::Color::BLACK, 0.28),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 22.0,
         },
         ..container::Style::default()
     }
@@ -161,9 +166,9 @@ pub fn popover(theme: &RdeTheme) -> container::Style {
             radius: theme.radius_window().into(),
         },
         shadow: Shadow {
-            color: alpha(iced::Color::BLACK, 0.38),
-            offset: Vector::new(0.0, 8.0),
-            blur_radius: 22.0,
+            color: alpha(iced::Color::BLACK, 0.28),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 24.0,
         },
         ..container::Style::default()
     }

@@ -146,7 +146,7 @@ pub fn sidebar<'a, Message: Clone + 'a>(
         .width(Length::Fixed(SIDEBAR_WIDTH))
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(alpha(theme.text_primary(), 0.035))),
+            background: Some(Background::Color(style::dock_background(theme))),
             ..container::Style::default()
         });
 

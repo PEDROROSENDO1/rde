@@ -26,12 +26,17 @@ fn main() -> iced::Result {
                 iced::Theme::Light
             }
         })
+        .style(|app: &TerminalApp, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: app.theme.text_primary(),
+        })
         .window(window::Settings {
             size: Size::new(960.0, 620.0),
             min_size: Some(Size::new(680.0, 420.0)),
             position: window::Position::Centered,
             // CSD: barra de título desenhada pelo app (header_bar.rs).
             decorations: false,
+            transparent: true,
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "rde-terminal".to_string(),
                 ..Default::default()

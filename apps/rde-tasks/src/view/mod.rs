@@ -37,28 +37,35 @@ pub fn view(app: &TasksApp) -> Element<'_, Message> {
         },
     );
 
-    let body = row![
-        sidebar::view(theme, app),
-        content::view(theme, app),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let main_content = container(content::view(theme, app))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color_rgba(
+                theme.tokens.surfaces.window_bg_rgba,
+            ))),
+            text_color: Some(theme.text_primary()),
+            ..container::Style::default()
+        });
 
-    let base: Element<'_, Message> = container(
-        column![header, body, status_bar(theme, app)]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(color_rgba(
-            theme.tokens.surfaces.window_bg_rgba,
-        ))),
-        text_color: Some(theme.text_primary()),
-        ..container::Style::default()
-    })
-    .into();
+    let body = row![sidebar::view(theme, app), main_content]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+    let footer = container(status_bar(theme, app))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color_rgba(
+                theme.tokens.surfaces.window_bg_rgba,
+            ))),
+            text_color: Some(theme.text_primary()),
+            ..container::Style::default()
+        });
+
+    let base: Element<'_, Message> = column![header, body, footer]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
 
     if let Some(overlay) = modals::view(theme, app) {
         return stack([base, overlay]).into();

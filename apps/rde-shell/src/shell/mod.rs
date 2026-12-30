@@ -140,6 +140,7 @@ fn run_preview() -> iced::Result {
 fn run_layershell() -> iced_layershell::Result {
     let config = RdeConfig::load();
     let top_height = config.top_bar.height.clamp(24.0, 64.0).ceil() as u32;
+    let top_surface_height = top_height + super::shell::layer::TOP_BAR_SHADOW_ROOM;
 
     let mut application = iced_layershell::build_pattern::daemon(
         Shell::boot,
@@ -157,7 +158,7 @@ fn run_layershell() -> iced_layershell::Result {
             anchor: Anchor::Top | Anchor::Left | Anchor::Right,
             layer: Layer::Top,
             exclusive_zone: top_height as i32,
-            size: Some((0, top_height)),
+            size: Some((0, top_surface_height)),
             margin: (0, 0, 0, 0),
             keyboard_interactivity: KeyboardInteractivity::OnDemand,
             start_mode: StartMode::Active,

@@ -218,7 +218,7 @@ impl Shell {
 
         let metrics = ui::dock::DockMetrics::new(self.config.dock.icon_size);
         let width = metrics.dock_width(self.dock.items.len());
-        let height = metrics.layer_height(self.config.dock.margin);
+        let height = metrics.pill_height() + self.config.dock.margin.max(4.0);
         let dock_left = output.x as f32 + (output.width as f32 - width) / 2.0;
         let dock_right = dock_left + width;
         let output_bottom = output.y as f32 + output.height as f32;

@@ -27,12 +27,17 @@ fn main() -> iced::Result {
                 iced::Theme::Light
             }
         })
+        .style(|app: &TasksApp, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: app.theme.text_primary(),
+        })
         .window(window::Settings {
             size: Size::new(1180.0, 760.0),
             min_size: Some(Size::new(900.0, 520.0)),
             position: window::Position::Centered,
             // CSD: a barra de título é desenhada pelo app (header_bar.rs).
             decorations: false,
+            transparent: true,
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "rde-tasks".to_string(),
                 ..Default::default()

@@ -277,7 +277,7 @@ pub(crate) enum Message {
     WindowResolved(Option<window::Id>),
     /// Redimensionamento da janela: garante o id mesmo se `oldest()` tiver
     /// rodado antes de a janela existir.
-    WindowResized(window::Id),
+    WindowResized(window::Id, Size),
     /// Foco da janela mudou (botões do Pila coloridos/cinza).
     WindowFocused(window::Id, bool),
 
@@ -697,10 +697,12 @@ impl SettingsApp {
             Message::WindowResolved(id) => {
                 if let Some(id) = id {
                     self.window = Some(id);
+                    return window::size(id).map(move |size| Message::WindowResized(id, size));
                 }
             }
-            Message::WindowResized(id) => {
+            Message::WindowResized(id, size) => {
                 self.window = Some(id);
+                return rde_ui::apply_window_blur(id, size, true);
             }
             Message::WindowFocused(id, focused) => {
                 self.window = Some(id);
@@ -2089,7 +2091,7 @@ impl SettingsApp {
     }
 
     fn subscription(&self) -> iced::Subscription<Message> {
-        let resize = window::resize_events().map(|(id, _size)| Message::WindowResized(id));
+        let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         let focus = iced::event::listen_with(|event, _status, id| match event {
             iced::Event::Window(window::Event::Focused) => Some(Message::WindowFocused(id, true)),
             iced::Event::Window(window::Event::Unfocused) => {
@@ -2307,6 +2309,10 @@ pub fn run() -> iced::Result {
     let mut application = iced::application(SettingsApp::boot, SettingsApp::update, view::view)
         .title("Configurações — RocketDesktop")
         .theme(|_: &SettingsApp| iced::Theme::Dark)
+        .style(|state, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: state.theme.text_primary(),
+        })
         .subscription(SettingsApp::subscription)
         .window(window::Settings {
             size: Size::new(980.0, 640.0),
@@ -2315,6 +2321,7 @@ pub fn run() -> iced::Result {
             // CSD: a barra de título é desenhada pelo app (header_bar.rs).
             // No Pila/Wayland isso faz o winit pedir decoração client-side.
             decorations: false,
+            transparent: true,
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "rde-settings".to_string(),
                 ..Default::default()

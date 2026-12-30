@@ -29,6 +29,7 @@
 use super::controls::icon_badge;
 use crate::fonts::bold_font;
 use crate::icons;
+use crate::style;
 use crate::theme::{RdeTheme, alpha};
 use crate::widgets::TrafficButton;
 use iced::widget::svg;
@@ -216,7 +217,7 @@ pub fn header_bar<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fixed(HEADER_BAR_HEIGHT))
         .style(move |_| container::Style {
-            background: Some(Background::Color(alpha(theme.text_primary(), 0.035))),
+            background: Some(Background::Color(style::dock_background(theme))),
             text_color: Some(theme.text_primary()),
             ..container::Style::default()
         })

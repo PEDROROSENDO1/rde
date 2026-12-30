@@ -43,21 +43,21 @@ pub fn view(app: &EditorApp) -> Element<'_, Message> {
         .push(editor_area(theme, app))
         .push(status_bar(theme, app));
 
-    let base: Element<'_, Message> = container(
-        column![header, layout]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(color_rgba(
-            theme.tokens.surfaces.window_bg_rgba,
-        ))),
-        text_color: Some(theme.text_primary()),
-        ..container::Style::default()
-    })
-    .into();
+    let body = container(layout)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color_rgba(
+                theme.tokens.surfaces.window_bg_rgba,
+            ))),
+            text_color: Some(theme.text_primary()),
+            ..container::Style::default()
+        });
+
+    let base: Element<'_, Message> = column![header, body]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
 
     match &app.dialog {
         Some(dialog) => {

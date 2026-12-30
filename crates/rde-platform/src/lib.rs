@@ -40,6 +40,7 @@ pub mod users;
 pub mod vdisk;
 pub mod wallpaper;
 pub mod watch;
+pub mod window_blur;
 pub mod windows;
 pub mod workspaces;
 

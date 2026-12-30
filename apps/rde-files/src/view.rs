@@ -73,25 +73,24 @@ pub(crate) fn view(app: &FilesApp) -> Element<'_, Message> {
             on_close: Message::HeaderBar(rde_ui::HeaderBarAction::Close),
         },
     );
-    let body = row![sidebar_view(theme, app), main]
+    let main_content = container(main)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color_rgba(
+                theme.tokens.surfaces.window_bg_rgba,
+            ))),
+            text_color: Some(theme.text_primary()),
+            ..container::Style::default()
+        });
+    let body = row![sidebar_view(theme, app), main_content]
         .width(Length::Fill)
         .height(Length::Fill);
 
-    let base: Element<'_, Message> = container(
-        column![header, body]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(color_rgba(
-            theme.tokens.surfaces.window_bg_rgba,
-        ))),
-        text_color: Some(theme.text_primary()),
-        ..container::Style::default()
-    })
-    .into();
+    let base: Element<'_, Message> = column![header, body]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
 
     match &app.dialog {
         Some(dialog) => {

@@ -895,6 +895,7 @@ impl FilesApp {
             Message::WindowResolved(id) => {
                 if let Some(id) = id {
                     self.window = Some(id);
+                    return window::size(id).map(move |size| Message::WindowResized(id, size));
                 }
             }
             Message::WindowFocused(id, focused) => {
@@ -910,6 +911,7 @@ impl FilesApp {
                 self.scroll_viewport_width = 0.0;
                 self.thumb_window = None;
                 self.refresh_thumbnail_requests();
+                return rde_ui::apply_window_blur(id, size, true);
             }
             Message::Navigate(path) => {
                 self.status = None;
@@ -4156,12 +4158,17 @@ pub fn run() -> iced::Result {
                 iced::Theme::Light
             }
         })
+        .style(|app: &FilesApp, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: app.theme.text_primary(),
+        })
         .window(window::Settings {
             size: Size::new(1120.0, 720.0),
             min_size: Some(Size::new(820.0, 520.0)),
             position: window::Position::Centered,
             // CSD: barra de título desenhada pelo app (header_bar.rs).
             decorations: false,
+            transparent: true,
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "rde-files".to_string(),
                 ..Default::default()

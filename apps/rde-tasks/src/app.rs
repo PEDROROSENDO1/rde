@@ -127,6 +127,7 @@ pub enum Message {
     Tab(Tab),
     HeaderBar(rde_ui::HeaderBarAction),
     WindowResolved(Option<window::Id>),
+    WindowResized(window::Id, iced::Size),
     WindowFocused(window::Id, bool),
     AppearanceChanged,
     KeyPressed { key: Key, modifiers: Modifiers },
@@ -284,9 +285,11 @@ impl TasksApp {
             }) => Some(Message::KeyPressed { key, modifiers }),
             _ => None,
         });
+        let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
         Subscription::batch([
             appearance,
             events,
+            resize,
             iced::time::every(SAMPLE_INTERVAL).map(|_| Message::Tick),
         ])
     }
@@ -434,8 +437,13 @@ impl TasksApp {
             Message::WindowResolved(id) => {
                 if let Some(id) = id {
                     self.window = Some(id);
+                    return window::size(id).map(move |size| Message::WindowResized(id, size));
                 }
                 Task::none()
+            }
+            Message::WindowResized(id, size) => {
+                self.window = Some(id);
+                rde_ui::apply_window_blur(id, size, true)
             }
             Message::WindowFocused(id, focused) => {
                 self.window = Some(id);

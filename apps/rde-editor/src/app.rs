@@ -152,6 +152,7 @@ pub enum AppAction {
     WindowCloseRequested(iced::window::Id),
     HeaderBar(rde_ui::HeaderBarAction),
     WindowResolved(Option<iced::window::Id>),
+    WindowResized(iced::window::Id, iced::Size),
     WindowFocused(iced::window::Id, bool),
 }
 
@@ -291,7 +292,7 @@ impl EditorApp {
             _ => None,
         });
         let resize = iced::window::resize_events()
-            .map(|(id, _)| Message::App(AppAction::WindowResolved(Some(id))));
+            .map(|(id, size)| Message::App(AppAction::WindowResized(id, size)));
         let session = if app.session_dirty {
             iced::time::every(SESSION_DEBOUNCE).map(|_| Message::App(AppAction::SessionFlush))
         } else {
@@ -330,7 +331,16 @@ impl EditorApp {
             }
             AppAction::WindowResolved(id) => {
                 self.window = id;
-                Task::none()
+                if let Some(id) = id {
+                    iced::window::size(id)
+                        .map(move |size| Message::App(AppAction::WindowResized(id, size)))
+                } else {
+                    Task::none()
+                }
+            }
+            AppAction::WindowResized(id, size) => {
+                self.window = Some(id);
+                rde_ui::apply_window_blur(id, size, false)
             }
             AppAction::WindowFocused(id, focused) => {
                 self.window = Some(id);

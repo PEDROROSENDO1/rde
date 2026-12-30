@@ -8,5 +8,7 @@ rust-version.workspace = true
 freedesktop-icons = "0.4.0"
 iced.workspace = true
 iced-shadcn.workspace = true
+raw-window-handle = "0.6"
 rde-core.workspace = true
+rde-platform.workspace = true
 ttf-parser.workspace = true

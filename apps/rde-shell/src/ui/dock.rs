@@ -32,6 +32,8 @@ const SLOT_INSET: f32 = 4.0;
 /// 4 px de padding de cada lado em `divider_sized` + 2 px de padding externo
 /// de cada lado em `vertical_separator`.
 const SEPARATOR_WIDTH: f32 = 13.0;
+/// Folga transparente acima da pílula para a sombra esfumaçar sem recorte.
+pub const SHADOW_TOP_ROOM: f32 = 24.0;
 /// Duração total de um pulo de lançamento (ativo + pausa).
 const LAUNCH_HOP_CYCLE: f32 = 0.78;
 /// Parte ativa do ciclo (o restante é a pausa no chão).
@@ -67,9 +69,9 @@ impl DockMetrics {
         2.0 + self.tile_height() + 8.0
     }
 
-    /// Altura da faixa da dock: pílula + margem.
+    /// Altura da faixa da dock: folga da sombra + pílula + margem.
     pub fn layer_height(self, margin: f32) -> f32 {
-        self.pill_height() + margin.max(4.0)
+        SHADOW_TOP_ROOM + self.pill_height() + margin.max(4.0)
     }
 
     /// Região arredondada da pílula no espaço da superfície da dock.
@@ -485,7 +487,7 @@ mod tests {
             assert!(x >= 0 && y >= 0);
             assert!(x + w <= 1920 && y + h <= metrics.layer_height(12.0).ceil() as i32);
             assert!(w <= width);
-            if y == 0 || y == blur.height - 1 {
+            if y == blur.y || y == blur.y + blur.height - 1 {
                 assert!(w < width);
             }
         }

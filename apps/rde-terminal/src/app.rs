@@ -61,6 +61,7 @@ pub enum Message {
     ThemeToggled,
     HeaderBar(rde_ui::HeaderBarAction),
     WindowResolved(Option<window::Id>),
+    WindowResized(window::Id, iced::Size),
     WindowFocused(window::Id, bool),
 }
 
@@ -141,7 +142,15 @@ impl TerminalApp {
             }
             Message::WindowResolved(id) => {
                 self.window = id;
-                Task::none()
+                if let Some(id) = id {
+                    window::size(id).map(move |size| Message::WindowResized(id, size))
+                } else {
+                    Task::none()
+                }
+            }
+            Message::WindowResized(id, size) => {
+                self.window = Some(id);
+                rde_ui::apply_window_blur(id, size, false)
             }
             Message::WindowFocused(id, focused) => {
                 self.window = Some(id);
@@ -389,7 +398,7 @@ fn global_events_subscription() -> Subscription<Message> {
         }
         _ => None,
     });
-    let resize = window::resize_events().map(|(id, _)| Message::WindowResolved(Some(id)));
+    let resize = window::resize_events().map(|(id, size)| Message::WindowResized(id, size));
     Subscription::batch([events, resize])
 }
 

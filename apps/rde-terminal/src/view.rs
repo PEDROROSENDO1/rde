@@ -30,21 +30,21 @@ pub fn view(app: &TerminalApp) -> Element<'_, Message> {
         },
     );
 
-    let base: Element<'_, Message> = container(
-        column![header, tabs(theme, app), terminal_body(theme, app)]
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(color_rgba(
-            theme.tokens.surfaces.window_bg_rgba,
-        ))),
-        text_color: Some(theme.text_primary()),
-        ..container::Style::default()
-    })
-    .into();
+    let body = container(column![tabs(theme, app), terminal_body(theme, app)])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color_rgba(
+                theme.tokens.surfaces.window_bg_rgba,
+            ))),
+            text_color: Some(theme.text_primary()),
+            ..container::Style::default()
+        });
+
+    let base: Element<'_, Message> = column![header, body]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
 
     match &app.rename {
         Some(dialog) => {

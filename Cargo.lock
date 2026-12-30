@@ -4524,7 +4524,9 @@ dependencies = [
  "freedesktop-icons",
  "iced",
  "iced-shadcn",
+ "raw-window-handle",
  "rde-core",
+ "rde-platform",
  "ttf-parser",
 ]
 
