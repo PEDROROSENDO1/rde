@@ -442,6 +442,10 @@ fn appearance_effects<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<
         rde_platform::pila_blur::MIN_STRENGTH_PERCENT,
         rde_platform::pila_blur::MAX_STRENGTH_PERCENT,
     );
+    let noise = app.blur_noise_percent.clamp(
+        rde_platform::pila_blur::MIN_NOISE_PERCENT,
+        rde_platform::pila_blur::MAX_NOISE_PERCENT,
+    );
 
     column![
         section_label(theme, "DESFOQUE E TRANSPARÊNCIA"),
@@ -476,6 +480,22 @@ fn appearance_effects<'a>(theme: &'a RdeTheme, app: &'a SettingsApp) -> Element<
                         0,
                         100,
                         Message::BlurStrength,
+                        Message::Commit,
+                    ),
+                ),
+                Space::new().height(4),
+                menu_divider(theme),
+                slider_setting(
+                    theme,
+                    "Ruído do desfoque (aspecto fosco)",
+                    "Granulado sutil aplicado ao vidro desfocado, dando o aspecto de vidro fosco (0% desliga).",
+                    format!("{noise}%"),
+                    level_slider_range(
+                        theme,
+                        noise,
+                        0,
+                        100,
+                        Message::BlurNoise,
                         Message::Commit,
                     ),
                 ),

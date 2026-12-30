@@ -8,11 +8,13 @@
 //! [blur]
 //! strength = 0.5   # 0.0 a 1.0; 0 desliga o desfoque
 //! opacity = 0.72   # 0.1 a 1.0; opacidade das superfícies com desfoque
+//! noise = 0.0      # 0.0 a 1.0; granulado do vidro fosco
 //! ```
 //!
-//! A página de Configurações ajusta esses valores em porcentagem (0–100% e
-//! 10–100%). Regras individuais `[[window-rule]]`/`[[layer-rule]]` ainda podem
-//! sobrescrever `opacity` e `blur-strength` no próprio `config.toml`.
+//! A página de Configurações ajusta esses valores em porcentagem (0–100%,
+//! 10–100% e 0–100%). Regras individuais `[[window-rule]]`/`[[layer-rule]]`
+//! ainda podem sobrescrever `opacity` e `blur-strength` no próprio
+//! `config.toml`.
 
 use rde_core::write_atomic;
 use std::{fs, path::Path, sync::Mutex};
@@ -29,6 +31,9 @@ pub const DEFAULT_STRENGTH_PERCENT: u8 = 50;
 pub const MIN_OPACITY_PERCENT: u8 = 10;
 pub const MAX_OPACITY_PERCENT: u8 = 100;
 pub const DEFAULT_OPACITY_PERCENT: u8 = 72;
+pub const MIN_NOISE_PERCENT: u8 = 0;
+pub const MAX_NOISE_PERCENT: u8 = 100;
+pub const DEFAULT_NOISE_PERCENT: u8 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalBlurSettings {
@@ -36,6 +41,8 @@ pub struct GlobalBlurSettings {
     pub strength_percent: u8,
     /// Opacidade das superfícies com desfoque em porcentagem (10–100%).
     pub opacity_percent: u8,
+    /// Granulado do vidro fosco em porcentagem (0–100%).
+    pub noise_percent: u8,
 }
 
 impl Default for GlobalBlurSettings {
@@ -43,6 +50,7 @@ impl Default for GlobalBlurSettings {
         Self {
             strength_percent: DEFAULT_STRENGTH_PERCENT,
             opacity_percent: DEFAULT_OPACITY_PERCENT,
+            noise_percent: DEFAULT_NOISE_PERCENT,
         }
     }
 }
@@ -83,6 +91,11 @@ fn parse_global_blur(text: &str, path: &Path) -> Result<GlobalBlurSettings, Stri
             let value = number(item)
                 .ok_or_else(|| format!("blur.opacity inválido em {}", path.display()))?;
             settings.opacity_percent = percent(value, 0.1, 1.0, "blur.opacity", path)?;
+        }
+        if let Some(item) = table.get("noise") {
+            let value =
+                number(item).ok_or_else(|| format!("blur.noise inválido em {}", path.display()))?;
+            settings.noise_percent = percent(value, 0.0, 1.0, "blur.noise", path)?;
         }
     }
     // Compatibilidade com a regra específica da dock gravada pela versão
@@ -150,8 +163,12 @@ pub fn save_global_blur_to(path: &Path, settings: GlobalBlurSettings) -> Result<
     let opacity_percent = settings
         .opacity_percent
         .clamp(MIN_OPACITY_PERCENT, MAX_OPACITY_PERCENT);
+    let noise_percent = settings
+        .noise_percent
+        .clamp(MIN_NOISE_PERCENT, MAX_NOISE_PERCENT);
     let strength = f64::from(strength_percent) / 100.0;
     let opacity = f64::from(opacity_percent) / 100.0;
+    let noise = f64::from(noise_percent) / 100.0;
 
     let text = if path.exists() {
         fs::read_to_string(path)
@@ -190,6 +207,14 @@ pub fn save_global_blur_to(path: &Path, settings: GlobalBlurSettings) -> Result<
             .is_some_and(|value| (value - opacity).abs() < 1e-9);
         if !same {
             table["opacity"] = value(opacity);
+            changed = true;
+        }
+        let same = table
+            .get("noise")
+            .and_then(number)
+            .is_some_and(|value| (value - noise).abs() < 1e-9);
+        if !same {
+            table["noise"] = value(noise);
             changed = true;
         }
     }
@@ -280,6 +305,7 @@ mod tests {
         );
         assert_eq!(GlobalBlurSettings::default().strength_percent, 50);
         assert_eq!(GlobalBlurSettings::default().opacity_percent, 72);
+        assert_eq!(GlobalBlurSettings::default().noise_percent, 0);
     }
 
     #[test]
@@ -295,6 +321,7 @@ mod tests {
         let saved = GlobalBlurSettings {
             strength_percent: 35,
             opacity_percent: 60,
+            noise_percent: 25,
         };
         save_global_blur_to(&path, saved).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -303,17 +330,20 @@ mod tests {
         assert!(text.contains("opacity = 0.4"));
         assert!(text.contains("strength = 0.35"));
         assert!(text.contains("opacity = 0.6"));
+        assert!(text.contains("noise = 0.25"));
         assert_eq!(load_global_blur_from(&path).unwrap(), saved);
 
         let saved = GlobalBlurSettings {
             strength_percent: 80,
             opacity_percent: 90,
+            noise_percent: 55,
         };
         save_global_blur_to(&path, saved).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("[blur]").count(), 1);
         assert!(text.contains("strength = 0.8"));
         assert!(text.contains("opacity = 0.9"));
+        assert!(text.contains("noise = 0.55"));
         assert_eq!(load_global_blur_from(&path).unwrap(), saved);
     }
 
@@ -323,7 +353,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
-            "[blur]\nstrength = 0.25\nopacity = 0.5\n\n\
+            "[blur]\nstrength = 0.25\nopacity = 0.5\nnoise = 0.4\n\n\
              [[layer-rule]]\nnamespace = \"rde-dock\"\nblur-strength = 0.9\n",
         )
         .unwrap();
@@ -332,6 +362,7 @@ mod tests {
             GlobalBlurSettings {
                 strength_percent: 25,
                 opacity_percent: 50,
+                noise_percent: 40,
             }
         );
 
@@ -340,6 +371,7 @@ mod tests {
             GlobalBlurSettings {
                 strength_percent: 40,
                 opacity_percent: 65,
+                noise_percent: 0,
             },
         )
         .unwrap();
@@ -351,6 +383,7 @@ mod tests {
             GlobalBlurSettings {
                 strength_percent: 40,
                 opacity_percent: 65,
+                noise_percent: 0,
             }
         );
     }
@@ -378,6 +411,7 @@ mod tests {
                 GlobalBlurSettings {
                     strength_percent: 50,
                     opacity_percent: 70,
+                    noise_percent: 0,
                 }
             )
             .is_ok()
@@ -390,6 +424,8 @@ mod tests {
         fs::write(&path, "[blur]\nstrength = 1.5\n").unwrap();
         assert!(load_global_blur_from(&path).is_err());
         fs::write(&path, "[blur]\nopacity = 0.0\n").unwrap();
+        assert!(load_global_blur_from(&path).is_err());
+        fs::write(&path, "[blur]\nnoise = 1.5\n").unwrap();
         assert!(load_global_blur_from(&path).is_err());
     }
 }

@@ -294,6 +294,7 @@ pub(crate) enum Message {
     DockMargin(u8),
     BlurStrength(u8),
     BlurOpacity(u8),
+    BlurNoise(u8),
     TopBarHeight(u8),
     ToggleDockMagnify,
     ToggleDockIndicators,
@@ -443,9 +444,10 @@ pub(crate) enum Message {
 
 pub(crate) struct SettingsApp {
     pub(crate) config: RdeConfig,
-    /// Desfoque e opacidade globais do Pila (0–100% e 10–100%).
+    /// Desfoque, opacidade e ruído globais do Pila (0–100%, 10–100% e 0–100%).
     pub(crate) blur_strength_percent: u8,
     pub(crate) blur_opacity_percent: u8,
+    pub(crate) blur_noise_percent: u8,
     pila_blur_dirty: bool,
     pub(crate) greeter: GreeterConfig,
     pub(crate) greeter_bg_input: String,
@@ -543,6 +545,7 @@ impl SettingsApp {
         });
         let blur_strength_percent = blur_settings.strength_percent;
         let blur_opacity_percent = blur_settings.opacity_percent;
+        let blur_noise_percent = blur_settings.noise_percent;
         let greeter = GreeterConfig::load_user();
         let greeter_bg_input = greeter.background_image.clone().unwrap_or_default();
         let nightlight_start_input = config.night_light.start_time.clone();
@@ -571,6 +574,7 @@ impl SettingsApp {
                 config,
                 blur_strength_percent,
                 blur_opacity_percent,
+                blur_noise_percent,
                 pila_blur_dirty: false,
                 greeter,
                 greeter_bg_input,
@@ -838,6 +842,12 @@ impl SettingsApp {
                 );
                 self.theme
                     .set_blur_opacity(f32::from(self.blur_opacity_percent) / 100.0);
+                self.pila_blur_dirty = true;
+                self.draft = true;
+            }
+            Message::BlurNoise(percent) => {
+                self.blur_noise_percent =
+                    percent.clamp(pila_blur::MIN_NOISE_PERCENT, pila_blur::MAX_NOISE_PERCENT);
                 self.pila_blur_dirty = true;
                 self.draft = true;
             }
@@ -2078,6 +2088,7 @@ impl SettingsApp {
             let settings = pila_blur::GlobalBlurSettings {
                 strength_percent: self.blur_strength_percent,
                 opacity_percent: self.blur_opacity_percent,
+                noise_percent: self.blur_noise_percent,
             };
             tasks.push(Task::perform(
                 async move { pila_blur::save_global_blur_revision(settings, revision) },
