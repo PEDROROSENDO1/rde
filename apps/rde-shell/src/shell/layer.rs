@@ -319,7 +319,9 @@ impl Shell {
 
     /// Região de blur da pílula da dock para o estado atual.
     fn desired_dock_blur(&self, update_active: bool) -> Option<ui::dock::DockBlur> {
-        if update_active {
+        // Durante a atualização ou com o Launchpad aberto a dock standalone
+        // fica escondida (o Launchpad embute a própria dock).
+        if update_active || self.launcher.open {
             return None;
         }
         let surface_width = self
@@ -363,6 +365,7 @@ impl Shell {
         let update_active = matches!(self.overlays.surface, Overlay::Updating(_));
         let dim_active = self.session.dimmed && !self.session.locked && !update_active;
         let dock_full = !update_active
+            && !self.launcher.open
             && (self.dock.hovered
                 || self.animations.dock_reveal.value() > 0.005
                 || !self.dock.autohide);
@@ -423,8 +426,10 @@ impl Shell {
         if let Some(id) = dock_id {
             if self.dock.io_ready {
                 let height = ui::dock::layer_height(&self.config.dock).ceil() as i32;
-                if update_active {
-                    // Tela preta de atualização: dock invisível e sem input.
+                if update_active || self.launcher.open {
+                    // Tela preta de atualização ou Launchpad aberto: a dock
+                    // standalone fica invisível e sem input (o Launchpad já
+                    // desenha a própria dock no rodapé; evita dock duplicada).
                     if !self.dock.update_hidden || self.dock.input_full {
                         tasks.push(Task::done(Message::SetInputRegion {
                             id,
@@ -615,7 +620,9 @@ impl Shell {
         let updating = matches!(self.overlays.surface, Overlay::Updating(_));
         match self.layer.windows.get(&id) {
             Some(WindowKind::Dock) => {
-                if updating {
+                // Com o Launchpad aberto a dock standalone some: a dock visível
+                // ali é a embutida na superfície do Launchpad (sem duplicar).
+                if updating || self.launcher.open {
                     Space::new().width(Length::Fill).height(Length::Fill).into()
                 } else {
                     container(ui::dock::view(

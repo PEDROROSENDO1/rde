@@ -61,6 +61,9 @@ use std::time::{Duration, Instant};
 /// Ponto de entrada do shell (Chamado por `main.rs`).
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
+    if let Err(err) = rde_platform::pila_blur::ensure_rde_opacity_rules() {
+        tracing::warn!(%err, "não foi possível atualizar as regras de opacidade do Pila");
+    }
     ensure_polkit_agent();
     ensure_wallpaper_daemon();
 
@@ -737,7 +740,10 @@ impl Shell {
                 None => iced_layershell::damage::mark_all(),
             }
         }
-        if mask.dock {
+        // A dock standalone é escondida/mostrada conforme o Launchpad abre e
+        // fecha; o redesenho precisa acontecer mesmo quando a mensagem não
+        // pediu explicitamente `mask.dock`.
+        if mask.dock || was_launcher != self.launcher.open {
             if let Some((id, _)) = self
                 .layer
                 .windows

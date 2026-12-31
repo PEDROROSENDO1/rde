@@ -34,7 +34,7 @@ impl LauncherState {
 }
 
 use super::*;
-use iced::widget::container;
+use iced::widget::{container, mouse_area};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl Shell {
@@ -201,11 +201,16 @@ impl Shell {
     pub(super) fn launcher_element(&self) -> Element<'_, Message> {
         // A faixa da dock tem a altura exata da pílula + margem; dentro do
         // Launchpad ela fica sempre visível (reveal = 1) e não reage a
-        // entrar/sair (o auto-hide é da dock standalone).
-        let dock = container(ui::dock::view(&self.theme, &self.dock_view(1.0, false)))
-            .width(Length::Fill)
-            .height(Length::Fixed(ui::dock::layer_height(&self.config.dock)))
-            .align_y(iced::Alignment::End);
+        // entrar/sair (o auto-hide é da dock standalone). O wrapper absorve o
+        // press na área da dock para que clicar nela não feche o Launchpad.
+        let dock: Element<'_, Message> = mouse_area(
+            container(ui::dock::view(&self.theme, &self.dock_view(1.0, false)))
+                .width(Length::Fill)
+                .height(Length::Fixed(ui::dock::layer_height(&self.config.dock)))
+                .align_y(iced::Alignment::End),
+        )
+        .on_press(Message::Noop)
+        .into();
 
         let open_folder = self.launcher.folder_open.as_deref().and_then(|folder_id| {
             self.config

@@ -24,6 +24,7 @@ use toml_edit::{DocumentMut, Item, Table, value};
 /// o `blur-strength` dessa regra é removido para a configuração global valer.
 const LEGACY_DOCK_NAMESPACE: &str = "rde-dock";
 const RDE_APPS_PATTERN: &str = "rde-*";
+const RDE_LAYERS_PATTERN: &str = "rde-*";
 
 pub const MIN_STRENGTH_PERCENT: u8 = 0;
 pub const MAX_STRENGTH_PERCENT: u8 = 100;
@@ -245,12 +246,45 @@ pub fn save_global_blur_to(path: &Path, settings: GlobalBlurSettings) -> Result<
     if ensure_rde_apps_window_rule(&mut doc) {
         changed = true;
     }
+    if ensure_rde_layers_layer_rule(&mut doc) {
+        changed = true;
+    }
 
     if !changed {
         return Ok(());
     }
     write_atomic(path, &doc.to_string())
         .map_err(|err| format!("não foi possível gravar {}: {err}", path.display()))
+}
+
+/// Garante no `config.toml` do Pila as regras que mantêm opacas as janelas e
+/// camadas do RDE (`rde-*`). O conteúdo (ícones, texto, controles) fica com
+/// brilho total; a transparência dos elementos com blur é aplicada pelo próprio
+/// RDE apenas no fundo das superfícies. Retorna `true` se o arquivo mudou.
+pub fn ensure_rde_opacity_rules() -> Result<bool, String> {
+    ensure_rde_opacity_rules_at(&crate::hotkeys::pila_config_path())
+}
+
+pub fn ensure_rde_opacity_rules_at(path: &Path) -> Result<bool, String> {
+    let text = if path.exists() {
+        fs::read_to_string(path)
+            .map_err(|err| format!("não foi possível ler {}: {err}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut doc = if text.trim().is_empty() {
+        DocumentMut::new()
+    } else {
+        text.parse::<DocumentMut>()
+            .map_err(|err| format!("TOML inválido em {}: {err}", path.display()))?
+    };
+    let mut changed = ensure_rde_apps_window_rule(&mut doc);
+    changed |= ensure_rde_layers_layer_rule(&mut doc);
+    if changed {
+        write_atomic(path, &doc.to_string())
+            .map_err(|err| format!("não foi possível gravar {}: {err}", path.display()))?;
+    }
+    Ok(changed)
 }
 
 /// Garante que janelas `rde-*` tenham `opacity = 1.0` no Pila para que o
@@ -288,6 +322,44 @@ fn ensure_rde_apps_window_rule(doc: &mut DocumentMut) -> bool {
     table["opacity"] = value(1.0);
     array.push(table);
     doc.insert("window-rule", Item::ArrayOfTables(array));
+    true
+}
+
+/// Garante que camadas `rde-*` (dock, Launchpad, overlay etc.) tenham
+/// `opacity = 1.0` no Pila. Sem isso o Pila aplicaria `[blur] opacity` à
+/// superfície inteira, apagando também ícones e textos dentro do blur.
+fn ensure_rde_layers_layer_rule(doc: &mut DocumentMut) -> bool {
+    if let Some(rules) = doc
+        .get_mut("layer-rule")
+        .and_then(Item::as_array_of_tables_mut)
+    {
+        for table in rules.iter_mut() {
+            if table.get("namespace").and_then(Item::as_str) != Some(RDE_LAYERS_PATTERN) {
+                continue;
+            }
+            let same = table
+                .get("opacity")
+                .and_then(number)
+                .is_some_and(|v| (v - 1.0).abs() < 1e-9);
+            if !same {
+                table["opacity"] = value(1.0);
+                return true;
+            }
+            return false;
+        }
+        let mut table = Table::new();
+        table["namespace"] = value(RDE_LAYERS_PATTERN);
+        table["opacity"] = value(1.0);
+        rules.push(table);
+        return true;
+    }
+
+    let mut array = toml_edit::ArrayOfTables::new();
+    let mut table = Table::new();
+    table["namespace"] = value(RDE_LAYERS_PATTERN);
+    table["opacity"] = value(1.0);
+    array.push(table);
+    doc.insert("layer-rule", Item::ArrayOfTables(array));
     true
 }
 
@@ -398,6 +470,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(load_global_blur_from(&path).unwrap().strength_percent, 30);
+    }
+
+    #[test]
+    fn ensures_opaque_rules_for_rde_windows_and_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[blur]\nstrength = 0.5\nopacity = 0.72\n\n\
+             [[layer-rule]]\nnamespace = \"rde-*\"\nanimations = false\nopacity = 0.4\n",
+        )
+        .unwrap();
+
+        assert!(ensure_rde_opacity_rules_at(&path).unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("app-id = \"rde-*\""));
+        assert!(text.contains("animations = false"));
+        assert!(text.contains("namespace = \"rde-*\""));
+        assert_eq!(text.matches("opacity = 1.0").count(), 2);
+        // Idempotente: uma segunda chamada não altera o arquivo.
+        assert!(!ensure_rde_opacity_rules_at(&path).unwrap());
+
+        // Sem regras prévias, cria as duas tabelas.
+        let fresh = dir.path().join("fresh.toml");
+        assert!(ensure_rde_opacity_rules_at(&fresh).unwrap());
+        let text = fs::read_to_string(&fresh).unwrap();
+        assert!(text.contains("[[window-rule]]"));
+        assert!(text.contains("[[layer-rule]]"));
+        assert_eq!(text.matches("opacity = 1.0").count(), 2);
     }
 
     #[test]

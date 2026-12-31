@@ -143,7 +143,9 @@ pub fn view<'a>(
         };
 
         let pager: Element<'a, Message> = if total_pages > 1 {
-            page_dots(theme, page, total_pages)
+            mouse_area(page_dots(theme, page, total_pages))
+                .on_press(Message::Noop)
+                .into()
         } else {
             Space::new().height(Length::Fixed(24.0)).into()
         };
@@ -155,7 +157,9 @@ pub fn view<'a>(
                     .iter()
                     .filter(|id| !config.is_app_hidden(id) && catalog.index_of(id).is_some())
                     .count();
-                folder_header_view(theme, folder, folder_edit, visible_apps)
+                mouse_area(folder_header_view(theme, folder, folder_edit, visible_apps))
+                    .on_press(Message::Noop)
+                    .into()
             })
         } else {
             None
@@ -196,18 +200,22 @@ pub fn view<'a>(
         .height(Length::Fill)
         .align_x(Alignment::Center);
 
+    // O fundo do Launchpad tem opacidade própria (derivada de `[blur]
+    // opacity`); a camada fica opaca no compositor para que ícones e rótulos
+    // não percam brilho. O blur do Pila aparece atrás desse fundo translúcido.
+    let backdrop = style::with_blur_opacity(
+        theme,
+        mix(
+            color_rgba(theme.tokens.surfaces.window_bg_rgba),
+            theme.accent(),
+            0.05,
+        ),
+    );
     let content = container(content)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            // Fundo opaco desde o primeiro frame: um fade deixaria o desktop
-            // (papel de parede e saudação) aparecer atrás da grade durante a
-            // abertura. A animação fica só no conteúdo.
-            background: Some(Background::Color(mix(
-                color_rgba(theme.tokens.surfaces.window_bg_rgba),
-                theme.accent(),
-                0.05,
-            ))),
+            background: Some(Background::Color(backdrop)),
             ..container::Style::default()
         });
 
@@ -215,13 +223,18 @@ pub fn view<'a>(
 
     // Em arrasto, rastreia o ponteiro na superfície para o ghost do app
     // acompanhar o cursor (o `on_move` só existe durante o arrasto, então não
-    // há mensagens extras em hover normal).
+    // há mensagens extras em hover normal). Clicar no vazio (fora de tiles,
+    // busca, cabeçalho de pasta, paginação e dock) fecha o Launchpad: esses
+    // widgets capturam o press antes que ele chegue a esta área de fundo.
     let content = if dragging.is_some() {
         mouse_area(content)
+            .on_press(Message::CloseOverlays)
             .on_move(Message::DragPointer)
             .on_release(Message::DragEnd)
     } else {
-        mouse_area(content).on_release(Message::DragEnd)
+        mouse_area(content)
+            .on_press(Message::CloseOverlays)
+            .on_release(Message::DragEnd)
     };
 
     // O ghost fica numa camada acima de tudo (inclusive da dock embutida). Ele

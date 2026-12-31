@@ -130,21 +130,28 @@ pub fn dock_radius(theme: &RdeTheme) -> f32 {
     (theme.radius_panel() + 6.0).min(28.0)
 }
 
-/// Fundo da pílula da dock. A transparência global dos elementos com blur é
-/// aplicada pelo Pila conforme `[blur] opacity`.
+/// Aplica a opacidade global `[blur] opacity` do Pila diretamente a uma cor de
+/// fundo. As superfícies com blur do RDE mantêm a camada/janela opaca no
+/// compositor (`opacity = 1.0` via regra `rde-*`) para que ícones e texto não
+/// percam brilho; só o fundo translúcido deixa o blur aparecer.
+pub fn with_blur_opacity(theme: &RdeTheme, color: iced::Color) -> iced::Color {
+    iced::Color {
+        a: (color.a * theme.blur_opacity()).clamp(0.05, 1.0),
+        ..color
+    }
+}
+
+/// Fundo da pílula da dock com a transparência global dos elementos com blur
+/// aplicada só ao fundo (os ícones continuam opacos).
 pub fn dock_background(theme: &RdeTheme) -> iced::Color {
-    theme.panel()
+    with_blur_opacity(theme, theme.panel())
 }
 
 /// Fundo translúcido de HeaderBar e Sidebar em janelas de aplicativos: aplica
 /// a opacidade global `[blur] opacity` do Pila apenas nessas regiões, mantendo
 /// o restante da janela opaco (`opacity = 1.0` no compositor).
 pub fn window_chrome_background(theme: &RdeTheme) -> iced::Color {
-    let base = theme.panel();
-    iced::Color {
-        a: (base.a * theme.blur_opacity()).clamp(0.05, 1.0),
-        ..base
-    }
+    with_blur_opacity(theme, theme.panel())
 }
 
 /// Pílula flutuante da dock.

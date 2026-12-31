@@ -104,6 +104,12 @@ redesenha todas as superfícies com blur na hora. Regras individuais
 `[[window-rule]]`/`[[layer-rule]]` ainda podem sobrescrever `opacity` e
 `blur-strength` para uma janela ou camada específica.
 
+O RDE mantém automaticamente no `config.toml` regras `rde-*` com
+`opacity = 1.0` para janelas e camadas (dock, Launchpad, overlays). Assim o
+Pila não apaga ícones e textos junto com o fundo: a transparência global é
+aplicada pelo próprio RDE apenas no fundo translúcido das superfícies que
+usam blur.
+
 ### Papel de parede
 
 Normalmente o `wallpaper` é preenchido pela página **Papel de parede** de
